@@ -271,3 +271,13 @@ def test_wait_tunnel_dns_doh_and_fallback(monkeypatch: pytest.MonkeyPatch) -> No
     assert gpu_launch.wait_tunnel_dns("https://abc-xyz.trycloudflare.com", timeout_s=5.0) is False
     assert slept == [3.5]
 
+
+def test_launcher_defaults_and_start_vast_cleanup() -> None:
+    assert gpu_launch.DEFAULT_HEALTH_TIMEOUT_S == 300.0
+    vast_sh = (GPU_SERVER_DIR / "start_vast.sh").read_text(encoding="utf-8")
+    assert 'HEALTH_TIMEOUT="${HEALTH_TIMEOUT:-300}"' in vast_sh
+    assert "--health-timeout" in vast_sh
+    assert "pkill -TERM -f" in vast_sh
+    assert "pkill -KILL -f" in vast_sh
+
+

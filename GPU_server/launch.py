@@ -20,6 +20,7 @@ import platform
 import re
 import secrets
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -35,6 +36,40 @@ from typing import Any, Optional
 
 HERE = Path(__file__).resolve().parent
 URL_RE = re.compile(r"https://[a-z0-9-]+\.(?:trycloudflare\.com|lhr\.life|localhost\.run)")
+DEFAULT_HEALTH_TIMEOUT_S = 300.0
+
+
+def _stop_proc_tree(proc: Optional[subprocess.Popen[Any]], wait_s: float = 3.0) -> None:
+    """Terminate a spawned process and its process group cleanly, killing if still alive."""
+    if proc is None or proc.poll() is not None:
+        return
+    used_pg = False
+    if os.name != "nt":
+        try:
+            pgid = os.getpgid(proc.pid)
+            if pgid == proc.pid:
+                os.killpg(pgid, signal.SIGTERM)
+                used_pg = True
+        except OSError:
+            pass
+    if not used_pg:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=wait_s)
+    except subprocess.TimeoutExpired:
+        if used_pg and os.name != "nt":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        try:
+            proc.kill()
+            proc.wait(timeout=2.0)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _download(urls: list[str], dst: Path, tries: int = 3) -> bool:
@@ -429,6 +464,12 @@ def main() -> None:
     ap.add_argument("--no-preload", action="store_true")
     ap.add_argument("--mode", choices=("tracking", "tracking_seg", "full"), default=None)
     ap.add_argument("--local", action="store_true")
+    ap.add_argument(
+        "--health-timeout",
+        type=float,
+        default=float(os.environ.get("EF_HEALTH_TIMEOUT", str(DEFAULT_HEALTH_TIMEOUT_S))),
+        help="Seconds to wait for /internal/health before timing out (default: 300)",
+    )
     args = ap.parse_args()
 
     tunnel_mode = "none" if args.no_tunnel else args.tunnel
@@ -457,9 +498,9 @@ def main() -> None:
     log_file = Path(args.log_file).resolve() if args.log_file else (data_dir / "worker.log")
     log_file.parent.mkdir(parents=True, exist_ok=True)
 
-    procs: list[subprocess.Popen] = []
+    procs: list[subprocess.Popen[Any]] = []
     stop_ev = threading.Event()
-    atexit.register(lambda: [p.terminate() for p in procs if p.poll() is None])
+    atexit.register(lambda: [_stop_proc_tree(p, wait_s=2.0) for p in reversed(procs)])
 
     if port_in_use(args.port):
         new_port = free_port()
@@ -484,11 +525,20 @@ def main() -> None:
     env.setdefault("OMP_WAIT_POLICY", "PASSIVE")
 
     log_fh = open(log_file, "a", encoding="utf-8")
-    srv = subprocess.Popen(cmd, cwd=HERE, env=env, stdout=log_fh, stderr=subprocess.STDOUT)
+    srv = subprocess.Popen(
+        cmd,
+        cwd=HERE,
+        env=env,
+        stdout=log_fh,
+        stderr=subprocess.STDOUT,
+        start_new_session=(os.name != "nt"),
+    )
     procs.append(srv)
 
     health: dict[str, Any] = {}
-    for _ in range(120):
+    health_timeout = max(5.0, float(args.health_timeout))
+    deadline = time.monotonic() + health_timeout
+    while time.monotonic() < deadline:
         if srv.poll() is not None:
             print(f"GPU worker exited early (code {srv.returncode}). Check log: {log_file}", flush=True)
             sys.exit(1)
@@ -498,7 +548,11 @@ def main() -> None:
         except Exception:  # noqa: BLE001
             time.sleep(0.5)
     else:
-        print(f"Timed out waiting for GPU worker /internal/health. Check log: {log_file}", flush=True)
+        print(
+            f"Timed out waiting for GPU worker /internal/health after {int(health_timeout)}s. Check log: {log_file}",
+            flush=True,
+        )
+        _stop_proc_tree(srv)
         sys.exit(1)
 
     local_url = f"http://127.0.0.1:{args.port}"
@@ -592,8 +646,7 @@ def main() -> None:
     finally:
         stop_ev.set()
         for p in (tun, srv):
-            if p is not None and p.poll() is None:
-                p.terminate()
+            _stop_proc_tree(p, wait_s=3.0)
         try:
             log_fh.close()
         except Exception:  # noqa: BLE001

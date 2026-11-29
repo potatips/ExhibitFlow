@@ -26,6 +26,7 @@ TUNNEL="${TUNNEL:-quick}"
 LOCAL="${LOCAL:-}"
 DATA_DIR="${DATA_DIR:-/workspace/gpu_data}"
 LOG_FILE="${LOG_FILE:-$SCRIPT_DIR/.make/worker.log}"
+HEALTH_TIMEOUT="${HEALTH_TIMEOUT:-300}"
 
 export HF_HOME="${HF_HOME:-/workspace/.hf_home}"
 export HF_XET_HIGH_PERFORMANCE="${HF_XET_HIGH_PERFORMANCE:-1}"
@@ -33,14 +34,23 @@ export EF_WEIGHTS_DIR="${EF_WEIGHTS_DIR:-$SCRIPT_DIR/weights}"
 export EXHIBITFLOW_WORK="${EXHIBITFLOW_WORK:-$SCRIPT_DIR/.make/work}"
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 
+echo "[vast] Cleaning up any leftover worker / model / tunnel processes..."
+if [ -f "$SCRIPT_DIR/.make/worker.pid" ] && kill -0 "$(cat "$SCRIPT_DIR/.make/worker.pid")" 2>/dev/null; then
+    echo "[vast] Stopping previous background worker..."
+    make stop PY="$PY" || true
+fi
+STALE_PATTERN='python.*-m worker\.app|llama-server.*--port|exhibitflow_gpu\.tracker_worker|cloudflared.*(--url|run --token)'
+if pgrep -f "$STALE_PATTERN" >/dev/null 2>&1; then
+    pkill -TERM -f "$STALE_PATTERN" 2>/dev/null || true
+    sleep 1
+    pkill -KILL -f "$STALE_PATTERN" 2>/dev/null || true
+    sleep 0.5
+fi
+
 echo "[vast] Checking GPU & idempotent setup (deps, externals, weights, llama, mapmodels)..."
 make setup PY="$PY"
 
 mkdir -p "$DATA_DIR" "$(dirname "$LOG_FILE")"
-if [ -f "$SCRIPT_DIR/.make/worker.pid" ] && kill -0 "$(cat "$SCRIPT_DIR/.make/worker.pid")" 2>/dev/null; then
-    echo "[vast] Stopping previous background worker..."
-    make stop PY="$PY"
-fi
 
 ARGS=(
     launch.py
@@ -50,6 +60,7 @@ ARGS=(
     --tunnel "$TUNNEL"
     --data-dir "$DATA_DIR"
     --log-file "$LOG_FILE"
+    --health-timeout "$HEALTH_TIMEOUT"
 )
 if [ -n "$LOCAL" ]; then
     ARGS+=(--local)

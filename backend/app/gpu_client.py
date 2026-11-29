@@ -203,7 +203,7 @@ class GPUClient:
             resp = await self._client.get(
                 self._url("/internal/health"),
                 headers=self._headers(),
-                timeout=4.0,
+                timeout=8.0,
             )
             if resp.status_code >= 400:
                 return {
@@ -245,7 +245,7 @@ class GPUClient:
                 "demo": False,
                 "models": {"state": "unknown", "msg": ""},
                 "vlm": {"state": "unknown"},
-                "error": str(exc) or "Connection failed",
+                "error": str(exc) or f"Connection failed ({type(exc).__name__})",
                 "url": self.base_url,
             }
 
