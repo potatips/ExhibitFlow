@@ -34,62 +34,62 @@
   const QUADRANT_META = {
     star: {
       key: "star",
-      label: "Ngôi sao",
-      short: "Thu hút & giữ chân tốt",
+      label: "Star",
+      short: "High attraction & holding",
       color: "#3DDC97",
-      advice: "Hiện vật chủ lực — cân nhắc giãn luồng nếu quá đông.",
+      advice: "Anchor exhibit — consider crowd spacing if congested.",
     },
     skim: {
       key: "skim",
-      label: "Lướt nhanh",
-      short: "Nhiều người dừng nhưng xem ngắn",
+      label: "Skim",
+      short: "Many passers stop briefly",
       color: "#FFB020",
-      advice: "Bổ sung thuyết minh, ánh sáng điểm nhấn hoặc câu chuyện tương tác.",
+      advice: "Add interpretation, accent lighting, or interactive storytelling.",
     },
     hidden_gem: {
       key: "hidden_gem",
-      label: "Viên ngọc ẩn",
-      short: "Ít người dừng nhưng xem rất kỹ",
+      label: "Hidden Gem",
+      short: "Fewer stops, deep viewing",
       color: "#5B9BEA",
-      advice: "Tăng biển chỉ dẫn, ánh sáng dẫn hướng hoặc điều chỉnh vị trí đặt.",
+      advice: "Improve signage, directional lighting, or placement visibility.",
     },
     cold: {
       key: "cold",
-      label: "Vùng lạnh",
-      short: "Ít thu hút & dừng ngắn",
+      label: "Cold Zone",
+      short: "Low attraction & short dwell",
       color: "#94A0AC",
-      advice: "Xem xét thay đổi cách trưng bày hoặc hoán đổi vị trí.",
+      advice: "Consider refreshing the display or relocating the exhibit.",
     },
   };
 
   const ARCHETYPE_META = {
     ant: {
       key: "ant",
-      label: "Kiến (Ant)",
-      short: "Xem kỹ toàn phòng",
+      label: "Ant",
+      short: "Thorough room exploration",
       color: "#3DDC97",
-      desc: "Đi phủ rộng không gian, dừng lâu và di chuyển chậm rãi.",
+      desc: "Covers most of the gallery slowly with long stops.",
     },
     butterfly: {
       key: "butterfly",
-      label: "Bướm (Butterfly)",
-      short: "Lướt rộng, dừng chọn lọc",
+      label: "Butterfly",
+      short: "Wide roaming, selective stops",
       color: "#FFB020",
-      desc: "Di chuyển rộng khắp phòng, dừng ngắn tại nhiều hiện vật.",
+      desc: "Moves broadly across the room with brief stops at many exhibits.",
     },
     fish: {
       key: "fish",
-      label: "Cá (Fish)",
-      short: "Đi xuyên nhanh",
+      label: "Fish",
+      short: "Fast center pass-through",
       color: "#5B9BEA",
-      desc: "Lướt qua trung tâm hành lang nhanh, rất ít khi dừng lại.",
+      desc: "Moves quickly through central corridors and rarely stops.",
     },
     grasshopper: {
       key: "grasshopper",
-      label: "Châu chấu (Grasshopper)",
-      short: "Nhắm thẳng vài điểm",
+      label: "Grasshopper",
+      short: "Targeted exhibit hops",
       color: "#B388FF",
-      desc: "Đi thẳng tới một số hiện vật cụ thể, bỏ qua phần lớn khu vực khác.",
+      desc: "Heads directly to a few specific exhibits, skipping most areas.",
     },
   };
 
@@ -144,7 +144,7 @@
         if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
         out.push({
           id: a.id != null ? a.id : i + 1,
-          name: a.name || a.label || `Hiện vật ${a.id != null ? a.id : i + 1}`,
+          name: a.name || a.label || `Exhibit ${a.id != null ? a.id : i + 1}`,
           x,
           y,
           radius: Number.isFinite(a.radius) && a.radius > 0 ? a.radius : null,
@@ -185,7 +185,7 @@
         }
         auto.push({
           id: `Z${auto.length + 1}`,
-          name: `Vùng #${auto.length + 1}${camTag}`,
+          name: `Zone #${auto.length + 1}${camTag}`,
           x: h.x,
           y: h.y,
           radius: null,

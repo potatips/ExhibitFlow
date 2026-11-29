@@ -181,19 +181,19 @@ test("Fix 4: filters static ghost #29 while keeping real visitors and separating
   // Presence peak: Exhibit B (8, 8) where visitor #1 spent 20s
   assert.ok(H.modes.presence.peak);
   assert.ok(Math.hypot(H.modes.presence.peak.x - 8.0, H.modes.presence.peak.y - 8.0) < 1.2);
-  assert.equal(H.modes.presence.meta.peakLabel, "Tập trung nhất");
+  assert.equal(H.modes.presence.meta.peakLabel, "Highest density");
 
   // Visitors peak: Zone A (~5, 2) where 6 distinct visitors walked through
   assert.ok(H.modes.visitors.peak);
   assert.ok(Math.hypot(H.modes.visitors.peak.x - 5.2, H.modes.visitors.peak.y - 2.0) < 1.5);
   assert.equal(H.modes.visitors.peak.uniqueVisitors, 6);
-  assert.equal(H.modes.visitors.meta.peakLabel, "Đông khách nhất");
+  assert.equal(H.modes.visitors.meta.peakLabel, "Most visitors");
 
   // Dwell peak: Exhibit B (8, 8) where visitor #1 stopped for ~20s
   assert.ok(H.modes.dwell.peak);
   assert.ok(Math.hypot(H.modes.dwell.peak.x - 8.0, H.modes.dwell.peak.y - 8.0) < 1.2);
   assert.ok(H.modes.dwell.peak.dwellSec >= 17, `expected dwellSec >= 17s, got ${H.modes.dwell.peak.dwellSec}`);
-  assert.equal(H.modes.dwell.meta.peakLabel, "Dừng lâu nhất");
+  assert.equal(H.modes.dwell.meta.peakLabel, "Longest dwell");
 });
 
 test("Edge cases: empty, single-frame, degenerate bounds, NaN coords, and all-ghost frames", () => {

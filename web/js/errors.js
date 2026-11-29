@@ -7,7 +7,7 @@
   if (typeof module === "object" && module.exports) module.exports = api;
   if (root && typeof root === "object") root.EFErr = api;
 })(typeof globalThis !== "undefined" ? globalThis : this, function () {
-  const RETRY = "Có lỗi xảy ra, xin thử lại.";
+  const RETRY = "An error occurred, please try again.";
   const USER_STATUS = [400, 409, 413, 501];
   // lỗi của job chạy nền mà người dùng sửa được: hiệu chuẩn, video, server bận
   const KNOWN = /khác tỉ lệ khung|hiệu chuẩn|không nhìn thấy phần sàn|Không mở được video|đang nạp|đang chạy|đang phân tích/i;

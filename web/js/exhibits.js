@@ -47,13 +47,13 @@
   }
 
   function kind(row) {
-    if (row.pedestal || /pedestal|display|case|plinth/i.test(row.label)) return "Bục trưng bày";
-    return /paint|picture|frame/i.test(row.label) ? "Tranh treo tường" : row.label || "Hiện vật";
+    if (row.pedestal || /pedestal|display|case|plinth/i.test(row.label)) return "Pedestal";
+    return /paint|picture|frame/i.test(row.label) ? "Wall painting" : row.label || "Exhibit";
   }
 
   function level(row, rows) {
-    if (!row.totalSec) return "Chưa ai dừng";
-    return rows.length && row.totalSec >= rows[0].totalSec ? "Được chú ý nhất" : "Có khách dừng";
+    if (!row.totalSec) return "No stops yet";
+    return rows.length && row.totalSec >= rows[0].totalSec ? "Most attention" : "Visited";
   }
 
   return { REACH, STILL, MIN_STOP, stats, kind, level };

@@ -21,7 +21,7 @@ test("very short pauses are ignored and rows are described for a curator", () =>
   const short = frames.slice(0, 4);
   assert.strictEqual(X.stats(short, exhibits).rows.every((r) => !r.visitors.length), true);
   const { rows } = X.stats(frames, exhibits);
-  assert.deepStrictEqual(rows.map((r) => X.level(r, rows)), ["Được chú ý nhất", "Chưa ai dừng", "Chưa ai dừng"]);
-  assert.deepStrictEqual(rows.map(X.kind), ["Tranh treo tường", "Tranh treo tường", "Bục trưng bày"]);
-  assert.strictEqual(X.kind({ label: "pedestal", pedestal: false }), "Bục trưng bày");
+  assert.deepStrictEqual(rows.map((r) => X.level(r, rows)), ["Most attention", "No stops yet", "No stops yet"]);
+  assert.deepStrictEqual(rows.map(X.kind), ["Wall painting", "Wall painting", "Pedestal"]);
+  assert.strictEqual(X.kind({ label: "pedestal", pedestal: false }), "Pedestal");
 });

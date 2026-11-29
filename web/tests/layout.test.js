@@ -4,7 +4,7 @@ const assert = require("node:assert");
 const fs = require("node:fs");
 const path = require("node:path");
 
-test("v-dash places Cảnh báo hành vi left of Dừng chân theo hiện vật and Lịch sử phân tích at bottom", () => {
+test("v-dash places Behavior Alerts left of Dwell by Exhibit and Analysis History at bottom", () => {
   const html = fs.readFileSync(path.join(__dirname, "..", "index.html"), "utf8");
   const css = fs.readFileSync(path.join(__dirname, "..", "css", "style.css"), "utf8");
 
@@ -23,9 +23,9 @@ test("v-dash places Cảnh báo hành vi left of Dừng chân theo hiện vật 
 
   const idxGrid = dash.indexOf('class="grid2"');
   const idxJobs = dash.indexOf('id="jobsCard"');
-  assert.ok(idxJobs > idxGrid, "Expected #jobsCard (Lịch sử phân tích) at the bottom after .grid2");
+  assert.ok(idxJobs > idxGrid, "Expected #jobsCard (Analysis History) at the bottom after .grid2");
 
-  assert.doesNotMatch(gridBody, /id=["']alertScopeSel["']|Toàn lịch sử/);
+  assert.doesNotMatch(gridBody, /id=["']alertScopeSel["']|Toàn lịch sử|All History/i);
   assert.match(css, /\.grid2\s*\{[^}]*display:\s*grid[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/s);
 });
 

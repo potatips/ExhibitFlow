@@ -33,9 +33,9 @@
   ];
 
   const MODE_META = {
-    presence: { label: "Mật độ", peakLabel: "Tập trung nhất", unit: "s" },
-    visitors: { label: "Lượt khách", peakLabel: "Đông khách nhất", unit: "khách" },
-    dwell: { label: "Dừng chân", peakLabel: "Dừng lâu nhất", unit: "s dừng" },
+    presence: { label: "Density", peakLabel: "Highest density", unit: "s" },
+    visitors: { label: "Visitors", peakLabel: "Most visitors", unit: "visitors" },
+    dwell: { label: "Dwell", peakLabel: "Longest dwell", unit: "s dwell" },
   };
 
   function heatColor(v) {

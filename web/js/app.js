@@ -5,8 +5,8 @@ const fmt=t=>{t=Math.max(0,t|0);return Math.floor(t/60)+':'+String(t%60).padStar
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const UI_FONT='"Be Vietnam Pro",system-ui,-apple-system,sans-serif';
 const BEH={
-  touching:{c:'#A36800',t:'Chạm hiện vật'}, holding:{c:'#C95214',t:'Cầm / nhấc'}, stealing:{c:'#C2272D',t:'Nghi lấy cắp'},
-  candidate:{c:'#5542C4',t:'Cần xác nhận'}, normal:{c:'#636C74',t:'Bình thường'}
+  touching:{c:'#A36800',t:'Touching exhibit'}, holding:{c:'#C95214',t:'Holding / lifting'}, stealing:{c:'#C2272D',t:'Suspected theft'},
+  candidate:{c:'#5542C4',t:'Needs review'}, normal:{c:'#636C74',t:'Normal'}
 };
 const evColor=e=>e.decision==='ANOMALY'?(BEH[e.behavior]||BEH.stealing).c:e.decision==='CANDIDATE'?BEH.candidate.c:BEH.normal.c;
 const evLabel=e=>e.decision==='ANOMALY'?(BEH[e.behavior]||BEH.stealing).t:e.decision==='CANDIDATE'?BEH.candidate.t:BEH.normal.t;
@@ -14,8 +14,8 @@ const evLabel=e=>e.decision==='ANOMALY'?(BEH[e.behavior]||BEH.stealing).t:e.deci
 /* ---------- Dữ liệu mẫu (cùng schema backend sẽ trả) ---------- */
 function makeMock(D=60){
   const k=D/60, S=v=>v*k;
-  const arts=[{id:1,name:'Bình gốm Bát Tràng',fx:.2,fy:.35},{id:2,name:'Tượng Chăm',fx:.78,fy:.3},
-              {id:3,name:'Tranh sơn mài',fx:.25,fy:.78},{id:4,name:'Trống đồng',fx:.75,fy:.75}];
+  const arts=[{id:1,name:'Bat Trang ceramic vase',fx:.2,fy:.35},{id:2,name:'Cham statue',fx:.78,fy:.3},
+              {id:3,name:'Lacquer painting',fx:.25,fy:.78},{id:4,name:'Bronze drum',fx:.75,fy:.75}];
   const P={
     1:[[0,.5,.97],[8,.5,.6],[20,.55,.55],[36,.8,.65],[40,.75,.82],[43,.75,.82],[52,.5,.7],[60,.15,.97]],
     2:[[2,.05,.9],[10,.2,.6],[14,.2,.42],[19,.2,.42],[28,.45,.4],[36,.6,.3],[44,.95,.5]],
@@ -27,11 +27,11 @@ function makeMock(D=60){
   const tracks=Object.entries(P).map(([id,w])=>({id:+id,pts:w.map(p=>[S(p[0]),p[1],p[2]])}));
   const ev=(id,track,art,a,b,behavior,decision,conf,reason)=>({id,track,art,start:S(a),end:S(b),behavior,decision,conf,reason,review:null});
   const events=[
-    ev(1,2,1,14,19,'touching','ANOMALY',.91,'Bàn tay phải đặt lên thân bình gốm khoảng 5 giây; khu vực không có biển cho phép chạm.'),
-    ev(2,4,3,31,38,'holding','ANOMALY',.87,'Khách nhấc khung tranh khỏi giá treo bằng hai tay trong nhiều giây.'),
-    ev(3,5,2,47,53,'stealing','ANOMALY',.93,'Khách đưa vật nhỏ vào túi áo khoác, nhìn quanh trước khi rời đi nhanh.'),
-    ev(4,3,4,22,26,'uncertain','CANDIDATE',.52,'Tay ở gần trống đồng nhưng bị che một phần, chưa đủ chắc chắn để kết luận.'),
-    ev(5,1,4,40,43,'normal','NORMAL',.88,'Chỉ đứng xem và chỉ tay về phía hiện vật, không có tiếp xúc.')];
+    ev(1,2,1,14,19,'touching','ANOMALY',.91,'Right hand placed on ceramic vase body for about 5 seconds; no touch-allowed signage in zone.'),
+    ev(2,4,3,31,38,'holding','ANOMALY',.87,'Visitor lifted the painting frame off the mount with both hands for several seconds.'),
+    ev(3,5,2,47,53,'stealing','ANOMALY',.93,'Visitor placed a small object into a jacket pocket, looking around before leaving quickly.'),
+    ev(4,3,4,22,26,'uncertain','CANDIDATE',.52,'Hand is near the bronze drum but partially occluded; insufficient certainty to conclude.'),
+    ev(5,1,4,40,43,'normal','NORMAL',.88,'Standing and pointing toward the exhibit without physical contact.')];
   return {meta:{sequence_id:'demo_01',camera_id:'cam_01',duration:D,fps:25,floor:{w:8,h:6,unit:'m'}},arts,tracks,events};
 }
 
@@ -75,26 +75,26 @@ function renderExStats(){
   const {stats:d,isMetric,duration}=info;
   $('#exRows').innerHTML=d.rows.filter(r=>r.totalSec).map(r=>`<tr><td><b>#${r.id}</b><small>${esc(EFExhibits.kind(r))}</small></td><td>${r.visitors.length} · ${Math.round(r.share*100)}%<small>${r.visitors.map(v=>'#'+v).join(', ')}</small></td><td class="num">${r.totalSec.toFixed(1)} s</td><td class="num">${r.avgSec.toFixed(1)} s</td><td>${EFExhibits.level(r,d.rows)}</td></tr>`).join('');
   const none=d.rows.filter(r=>!r.totalSec).map(r=>'#'+r.id);
-  if(!d.rows.some(r=>r.totalSec))$('#exRows').innerHTML='<tr class="none"><td colspan="5">Chưa có khách nào dừng trước hiện vật.</td></tr>';
-  $('#exNone').textContent=none.length?`Chưa ai dừng (${none.length} hiện vật): ${none.join(', ')}`:'';
-  const scopeDesc=isMetric?`trong ${EFExhibits.REACH} m trước hiện vật`:`quanh hiện vật trên map 2D`;
-  $('#exNote').textContent=`Ước tính từ vị trí trên map: khách đứng yên ${scopeDesc} từ ${EFExhibits.MIN_STOP} giây (không biết hướng nhìn) · ${d.visitors} khách, video ${duration.toFixed(0)} s.`;
+  if(!d.rows.some(r=>r.totalSec))$('#exRows').innerHTML='<tr class="none"><td colspan="5">No visitors have stopped in front of exhibits yet.</td></tr>';
+  $('#exNone').textContent=none.length?`No stops yet (${none.length} exhibits): ${none.join(', ')}`:'';
+  const scopeDesc=isMetric?`within ${EFExhibits.REACH} m in front of the exhibit`:`around the exhibit on the 2D map`;
+  $('#exNote').textContent=`Estimated from map position: visitor stationary ${scopeDesc} for at least ${EFExhibits.MIN_STOP} s (gaze direction unknown) · ${d.visitors} visitors, video ${duration.toFixed(0)} s.`;
 }
 if($('#exCsv'))$('#exCsv').onclick=()=>{
   const info=exData();if(!info)return;
   const d=info.stats;
-  const rows=[['hien_vat','loai','so_khach_dung','khach','ti_le_khach','tong_giay','trung_binh_giay','muc_chu_y'],
+  const rows=[['exhibit','type','stop_visitors','visitors','visitor_share','total_sec','avg_sec','attention_level'],
     ...d.rows.map(r=>[r.id,EFExhibits.kind(r),r.visitors.length,r.visitors.join(' '),r.share.toFixed(2),r.totalSec.toFixed(1),r.avgSec.toFixed(1),EFExhibits.level(r,d.rows)])];
   const csv='\ufeff'+rows.map(r=>r.map(v=>'"'+String(v).replace(/"/g,'""')+'"').join(',')).join('\n');
-  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv;charset=utf-8'}));a.download='exhibitflow_dung_chan.csv';a.click();
+  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv;charset=utf-8'}));a.download='exhibitflow_dwell.csv';a.click();
 };
 
-/* ---------- Chuyển result.json của pipeline sang dữ liệu web ---------- */
+/* ---------- Convert pipeline result.json to web data ---------- */
 function fromResult(res,imgFor){
   const v=res.video,fps=v.fps||25,nw=Math.min((((res.config||{}).thresholds||{}).CFG||{}).width||960,v.width);
-  const arts=(res.artifacts||[]).map(a=>({id:a.id,name:a.label||('Hiện vật '+a.id),box:a.box,pedestal:!!a.pedestal}));
+  const arts=(res.artifacts||[]).map(a=>({id:a.id,name:a.label||('Exhibit '+a.id),box:a.box,pedestal:!!a.pedestal}));
   const al=Object.fromEntries((res.alerts||[]).map(a=>[a.event_id,a]));
-  const why={NORMAL:'VLM đánh giá hành vi bình thường.',CANDIDATE:'VLM chưa đủ chắc chắn để kết luận.',ANOMALY:'VLM kết luận có hành vi bất thường.'};
+  const why={NORMAL:'VLM judged behavior normal.',CANDIDATE:'VLM has insufficient certainty to conclude.',ANOMALY:'VLM concluded anomalous behavior.'};
   const events=(res.events||[]).map(e=>{const a=al[e.event_id];
     return{id:e.event_id,track:e.track_id,art:e.artifact_id,start:e.start_time_s,end:e.end_time_s,onset:EFPlay.alarmOnset(e,a),
       behavior:e.decision==='CANDIDATE'?'uncertain':e.behavior,decision:e.decision,conf:e.vlm_confidence==null?(a?a.confidence:null):e.vlm_confidence,
@@ -141,7 +141,7 @@ function drawReal(t){
   const M=DATA.meta,hasVid=!!S.videoURL,vw=(hasVid&&vid.videoWidth)||M.width,vh=(hasVid&&vid.videoHeight)||M.height;
   const sc=Math.min(w/vw,h/vh),ox=(w-vw*sc)/2,oy=(h-vh*sc)/2,k=vw*sc/M.nw;
   if(!hasVid){x.fillStyle='#141A20';x.fillRect(ox,oy,vw*sc,vh*sc);x.fillStyle='#A9B4BA';x.font='500 13px '+UI_FONT;x.textAlign='center';
-    x.fillText('Chưa chọn video — chỉ hiển thị cảnh báo và vị trí hiện vật',w/2,h/2);x.textAlign='left'}
+    x.fillText('No video selected — showing alerts and exhibit positions only',w/2,h/2);x.textAlign='left'}
   const aev=activeEvents(t);
   for(const a of DATA.arts){const e=aev.find(e=>e.art===a.id&&e.decision!=='NORMAL'),n=aev.find(e=>e.art===a.id);
     if((!S.layers.art&&!e)||(a.pedestal&&!e))continue;
@@ -297,10 +297,10 @@ const API={
       this._connState='auth';
       disconnectGlobalSSE();
       updateChipAndBanner({ok:true,auth_required:true,authenticated:false});
-      const bmsg=$('#beMsg');if(bmsg){bmsg.textContent='yêu cầu mã truy cập';bmsg.style.color='var(--steal)'}
-      const gmsg=$('#gpuMsg');if(gmsg){gmsg.textContent='chờ xác thực backend';gmsg.style.color='var(--muted)'}
+      const bmsg=$('#beMsg');if(bmsg){bmsg.textContent='access key required';bmsg.style.color='var(--steal)'}
+      const gmsg=$('#gpuMsg');if(gmsg){gmsg.textContent='waiting for backend auth';gmsg.style.color='var(--muted)'}
       if(typeof loadSites==='function')loadSites();
-      throw EFErr.httpError(401,'Chưa xác thực: Cần nhập Mã truy cập Backend (API Key)');
+      throw EFErr.httpError(401,'Unauthenticated: Backend Access Key (API Key) required');
     }
     if(!r.ok)throw EFErr.httpError(r.status,await errText(r));
     return r;
@@ -386,13 +386,13 @@ const API={
       this._gpuUrl='';
       this._sitesNeedRetry=false;
       c.classList.remove('ok','warn','bad');
-      c.classList.add('bad');c.querySelector('span').textContent='Mất kết nối Backend';
-      c.title='Mở Cài đặt để kết nối backend';
+      c.classList.add('bad');c.querySelector('span').textContent='Backend disconnected';
+      c.title='Open Settings to connect backend';
       if(bmsg){
-        bmsg.textContent=this.direct?'Backend cùng origin không phản hồi':(this.base?'không kết nối được':'chưa kết nối (nhập URL Backend)');
+        bmsg.textContent=this.direct?'Same-origin backend not responding':(this.base?'unable to connect':'not connected (enter Backend URL)');
         bmsg.style.color='var(--muted)';
       }
-      const gmsg=$('#gpuMsg');if(gmsg){gmsg.textContent='chưa kết nối backend';gmsg.style.color='var(--muted)'}
+      const gmsg=$('#gpuMsg');if(gmsg){gmsg.textContent='backend not connected';gmsg.style.color='var(--muted)'}
       disconnectGlobalSSE();
       updateChipAndBanner(null);
       if((stateChanged||forceRefresh)&&typeof loadSites==='function')loadSites();
@@ -405,17 +405,17 @@ const API={
       this._gpuUrl='';
       this._sitesNeedRetry=false;
       c.classList.remove('ok','warn','bad');
-      c.classList.add('bad');c.querySelector('span').textContent='Cần xác thực Backend';
-      c.title='Mở Cài đặt để nhập Mã truy cập Backend (API Key)';
-      if(bmsg){bmsg.textContent='yêu cầu mã truy cập';bmsg.style.color='var(--steal)'}
-      const gmsg=$('#gpuMsg');if(gmsg){gmsg.textContent='chờ xác thực backend';gmsg.style.color='var(--muted)'}
+      c.classList.add('bad');c.querySelector('span').textContent='Backend auth required';
+      c.title='Open Settings to enter Backend Access Key (API Key)';
+      if(bmsg){bmsg.textContent='access key required';bmsg.style.color='var(--steal)'}
+      const gmsg=$('#gpuMsg');if(gmsg){gmsg.textContent='waiting for backend auth';gmsg.style.color='var(--muted)'}
       disconnectGlobalSSE();
       updateChipAndBanner(health);
       if((stateChanged||forceRefresh)&&typeof loadSites==='function')loadSites();
       if((stateChanged||forceRefresh)&&typeof loadJobs==='function')loadJobs();
     }else{
       const gpuStale=this._gpuSeq!==startGpuSeq;
-      if(bmsg){bmsg.textContent='đã kết nối ✓';bmsg.style.color='var(--ok)'}
+      if(bmsg){bmsg.textContent='connected ✓';bmsg.style.color='var(--ok)'}
       let gpuCameOnline=false;
       if(!gpuStale){
         gpuCameOnline=syncGpuStatus(health.gpu);
@@ -448,24 +448,24 @@ function updateChipAndBanner(health){
 
   if(!API.ok||!health){
     c.className='chip bad';
-    c.querySelector('span').textContent='Mất kết nối Backend';
-    c.title='Mở Cài đặt để kết nối backend';
+    c.querySelector('span').textContent='Backend disconnected';
+    c.title='Open Settings to connect backend';
     if(banner){
       banner.hidden=false;
       banner.className='conn-banner bad';
-      if(bText)bText.textContent='Mất kết nối Backend hoặc URL Cloudflare Tunnel đã đổi. Hãy kiểm tra terminal chạy backend/launch.py, sao chép URL HTTPS mới và dán vào Cài đặt.';
+      if(bText)bText.textContent='Backend disconnected or Cloudflare Tunnel URL changed. Check the backend/launch.py terminal, copy the new HTTPS URL, and paste it in Settings.';
     }
     return;
   }
 
   if(API.authRequired&&!API.authenticated){
     c.className='chip bad';
-    c.querySelector('span').textContent='Cần xác thực Backend';
-    c.title='Mở Cài đặt để nhập Mã truy cập Backend (API Key)';
+    c.querySelector('span').textContent='Backend auth required';
+    c.title='Open Settings to enter Backend Access Key (API Key)';
     if(banner){
       banner.hidden=false;
       banner.className='conn-banner bad';
-      if(bText)bText.textContent='Máy chủ Backend yêu cầu xác thực. Vui lòng nhập Mã truy cập Backend (API Key) trong Cài đặt.';
+      if(bText)bText.textContent='Backend server requires authentication. Please enter the Backend Access Key (API Key) in Settings.';
     }
     return;
   }
@@ -479,64 +479,64 @@ function updateChipAndBanner(health){
 
   if(!isGpuOnline){
     c.classList.add('warn');
-    c.querySelector('span').textContent='Backend sẵn sàng · GPU ngoại tuyến';
-    c.title='Xem lại lịch sử và cảnh báo vẫn hoạt động khi GPU ngoại tuyến. Bấm để cấu hình GPU.';
+    c.querySelector('span').textContent='Backend ready · GPU offline';
+    c.title='History review and alerts still work while GPU is offline. Click to configure GPU.';
     if(banner){
       banner.hidden=false;
       banner.className='conn-banner warn';
-      if(bText)bText.textContent='GPU Worker đang ngoại tuyến hoặc đã đổi URL. Lịch sử phân tích & cảnh báo vẫn hoạt động bình thường. Để phân tích video mới, kiểm tra GPU worker hoặc cập nhật URL trong Cài đặt.';
+      if(bText)bText.textContent='GPU Worker is offline or its URL changed. Analysis history and alerts still work normally. To analyze new videos, check the GPU worker or update its URL in Settings.';
     }
   }else if(gpu.busy&&modelsState!=='error'){
     c.classList.add('ok');
-    c.querySelector('span').textContent='Backend + GPU sẵn sàng (GPU đang bận)';
-    c.title=`GPU Worker đang xử lý tác vụ tại ${gpu.url||'remote'}`;
+    c.querySelector('span').textContent='Backend + GPU ready (GPU busy)';
+    c.title=`GPU Worker is processing a task at ${gpu.url||'remote'}`;
     if(banner)banner.hidden=true;
   }else if(!isGpuReady){
     c.classList.add('warn');
     const mMsg=(gpu.models&&gpu.models.msg)||'';
     if(modelsState==='loading'){
-      c.querySelector('span').textContent='Backend sẵn sàng · GPU đang nạp model';
-      c.title=`GPU Worker: ${mMsg||'đang tải & warm-up mô hình'}`;
+      c.querySelector('span').textContent='Backend ready · GPU loading models';
+      c.title=`GPU Worker: ${mMsg||'downloading & warming up models'}`;
       if(banner){
         banner.hidden=false;
         banner.className='conn-banner warn';
-        if(bText)bText.textContent=`GPU Worker đang tải mô hình (${mMsg||'vui lòng chờ…'}).`;
+        if(bText)bText.textContent=`GPU Worker is loading models (${mMsg||'please wait…'}).`;
       }
     }else if(modelsState==='idle'){
-      c.querySelector('span').textContent='Backend sẵn sàng · GPU chờ nạp model';
-      c.title='GPU Worker đã trực tuyến nhưng mô hình chưa được nạp';
+      c.querySelector('span').textContent='Backend ready · GPU idle (models unloaded)';
+      c.title='GPU Worker is online but models have not been loaded yet';
       if(banner){
         banner.hidden=false;
         banner.className='conn-banner warn';
-        if(bText)bText.textContent='GPU Worker chưa nạp mô hình (đang ở trạng thái chờ).';
+        if(bText)bText.textContent='GPU Worker has not loaded models yet (idle state).';
       }
     }else{
-      c.querySelector('span').textContent='Backend sẵn sàng · GPU lỗi model';
-      c.title=`GPU Worker: ${mMsg||'lỗi nạp mô hình'}`;
+      c.querySelector('span').textContent='Backend ready · GPU model error';
+      c.title=`GPU Worker: ${mMsg||'model loading error'}`;
       if(banner){
         banner.hidden=false;
         banner.className='conn-banner warn';
-        if(bText)bText.textContent=`GPU Worker lỗi nạp mô hình (${mMsg||'kiểm tra log GPU_server'}).`;
+        if(bText)bText.textContent=`GPU Worker failed to load models (${mMsg||'check GPU_server logs'}).`;
       }
     }
   }else{
     c.classList.add('ok');
-    let txt='Backend + GPU sẵn sàng';
-    if(gpu.busy)txt='Backend + GPU sẵn sàng (GPU đang bận)';
-    else if(gpu.demo)txt='Backend + GPU sẵn sàng (Demo)';
+    let txt='Backend + GPU ready';
+    if(gpu.busy)txt='Backend + GPU ready (GPU busy)';
+    else if(gpu.demo)txt='Backend + GPU ready (Demo)';
     c.querySelector('span').textContent=txt;
-    c.title=`GPU Worker trực tuyến tại ${gpu.url||'remote'}`+(health.queue_length!=null?` · Hàng đợi: ${health.queue_length}`:'');
+    c.title=`GPU Worker online at ${gpu.url||'remote'}`+(health.queue_length!=null?` · Queue: ${health.queue_length}`:'');
     if(banner)banner.hidden=true;
   }
 
   const msg=$('#gpuMsg');
   if(msg){
     if(isGpuOnline){
-      msg.textContent='đang hoạt động ✓'+(gpu.demo?' (demo)':gpu.busy?' (bận)':'')+(gpu.url?' · '+gpu.url:'');
+      msg.textContent='online ✓'+(gpu.demo?' (demo)':gpu.busy?' (busy)':'')+(gpu.url?' · '+gpu.url:'');
       msg.style.color='var(--ok)';
     }else{
       const errTxt=formatGpuError(gpu.error);
-      msg.textContent='ngoại tuyến ✗'+(errTxt?' ('+errTxt+')':'');
+      msg.textContent='offline ✗'+(errTxt?' ('+errTxt+')':'');
       msg.style.color='var(--warn)';
     }
   }
@@ -551,12 +551,12 @@ function formatGpuError(raw){
     const cfCode=(s.match(/errorCode:\s*(\d+)/i)||s.match(/<span[^>]*>\s*Error\s*<\/span>\s*<span[^>]*>\s*(\d+)\s*<\/span>/i)||[])[1];
     if(cfCode||/cloudflare tunnel/i.test(s)){
       return cfCode
-        ?`Cloudflare Tunnel ngắt kết nối (Error ${cfCode} — GPU Worker offline hoặc URL tunnel cũ)`
-        :'Cloudflare Tunnel lỗi kết nối tới GPU Worker';
+        ?`Cloudflare Tunnel disconnected (Error ${cfCode} — GPU Worker offline or stale tunnel URL)`
+        :'Cloudflare Tunnel failed to reach GPU Worker';
     }
     const titleMatch=s.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
     const title=titleMatch?titleMatch[1].replace(/\s+/g,' ').trim():'';
-    return title?title.slice(0,140):'GPU Worker trả về trang lỗi HTML';
+    return title?title.slice(0,140):'GPU Worker returned an HTML error page';
   }
   const clean=s.replace(/\s+/g,' ').trim();
   return clean.length>220?clean.slice(0,217)+'...':clean;
@@ -577,7 +577,7 @@ async function loadGpuConfig(){
       urlInput.dataset.syncedUrl=nextVal;
     }
     if(tokInput){
-      tokInput.placeholder=cfg.has_token?'đã lưu (nhập mới để đổi)':'Mã token bảo mật GPU';
+      tokInput.placeholder=cfg.has_token?'saved (enter new value to change)':'GPU security token';
       tokInput.value='';
     }
   }catch{}
@@ -667,22 +667,22 @@ function applyAlertReviewLive(evData){
 const noisyLog=l=>/\d+%\||it\/s|s\/it|^Fetching \d+ files|\[\d+:\d+<|[█▏▎▍▌▋▊▉]/.test(l);
 /* Chỉ hiện tên bước đang chạy (không hiện log thô của pipeline như [DMA] ..., đường dẫn checkpoint) */
 function stageLine(j,seen){const n=(j.stages||[]).length,i=j.stage;if(j.status==='running'&&n&&i>=0&&i<n&&!seen.has('s'+i)){seen.add('s'+i);logLine(`[${i+1}/${n}] ${j.stages[i]}`)}}
-function logLine(m,isErr){const el=$('#srcmsg');el.textContent=m;el.className='srcmsg'+((isErr||/^(LỖI|Chưa|Camera chưa)/.test(m))?' err':'')}
+function logLine(m,isErr){const el=$('#srcmsg');el.textContent=m;el.className='srcmsg'+((isErr||/^(Error|No |Camera |Missing|Failed)/i.test(m))?' err':'')}
 function setStatus(t){$('#vstat').textContent=t}
-function setBusy(b){S.running=b;$('#modeSel').classList.toggle('lock',b);$('#runBtn').disabled=b;$('#stopBtn').disabled=!b;$('#uploadBtn').disabled=b;$('#src').disabled=b;$('#camSel').disabled=b;$('#camUrl').disabled=b;if(b)$('#runBtn').textContent='Đang chạy…';else{applySourceUI();if(typeof renderExStats==='function')renderExStats()}if(typeof renderCalBox==='function')renderCalBox()}
+function setBusy(b){S.running=b;$('#modeSel').classList.toggle('lock',b);$('#runBtn').disabled=b;$('#stopBtn').disabled=!b;$('#uploadBtn').disabled=b;$('#src').disabled=b;$('#camSel').disabled=b;$('#camUrl').disabled=b;if(b)$('#runBtn').textContent='Running…';else{applySourceUI();if(typeof renderExStats==='function')renderExStats()}if(typeof renderCalBox==='function')renderCalBox()}
 
 /* ---------- System status ---------- */
 let SYS=null;const sim={cpu:6,ram:2.4,gpu:0,vram:.3};
 const ring=(pct,main,sub,label,col)=>`<div class="ring"><svg viewBox="0 0 80 80"><circle cx="40" cy="40" r="34" class="rbg"/><circle cx="40" cy="40" r="34" class="rfg" style="stroke:${col};stroke-dasharray:${(clamp(pct,0,100)/100*213.6).toFixed(1)} 213.6"/></svg><div class="rtxt"><b>${main}</b><small>${esc(sub)}</small></div><span>${label}</span></div>`;
 function renderSystem(){
-  if(!$('#rings'))return;                    // thẻ System status đã bỏ khỏi trang
+  if(!$('#rings'))return;                    // System status card removed from page
   const c=SYS&&SYS.cpu,r=SYS&&SYS.ram,g=SYS&&SYS.gpus&&SYS.gpus[0],na='—';
   $('#rings').innerHTML=[
     ring(c?c.pct:0,c?c.pct.toFixed(1)+'%':na,c?'load '+c.load:'','CPU','#5B9BEA'),
     ring(r?r.used_gb/r.total_gb*100:0,r?r.used_gb+' GB':na,r?'/ '+r.total_gb+' GB':'','RAM','#7B6CE0'),
     ring(g?g.util:0,g?Math.round(g.util)+'%':na,g?g.name:'','GPU','#2E9B6A'),
     ring(g?g.mem_used_gb/g.mem_total_gb*100:0,g?g.mem_used_gb+' GB':na,g?'/ '+g.mem_total_gb+' GB':'','VRAM','#E0601C')].join('');
-  $('#sysTag').textContent=SYS?(API.ok?'':'mô phỏng'):'chưa có dữ liệu'}
+  $('#sysTag').textContent=SYS?(API.ok?'':'simulated'):'no data yet'}
 async function pollSystem(){
   if(!$('#rings'))return;
   if(API.isReady()){try{SYS=await API.system()}catch{SYS=null}}
@@ -692,24 +692,24 @@ async function pollSystem(){
   else SYS=null;
   renderSystem()}
 
-/* ---------- Hiển thị dữ liệu ---------- */
-const LEVEL={stealing:['Cao','hi'],holding:['Trung bình','mid'],touching:['Thấp','lo']};
+/* ---------- Data rendering ---------- */
+const LEVEL={stealing:['High','hi'],holding:['Medium','mid'],touching:['Low','lo']};
 function listEvents(){if(!S.liveSim)return DATA.events;
-  return DATA.events.filter(e=>e.start<=S.t).map(e=>e.end<=S.t?e:{...e,decision:'CANDIDATE',behavior:'uncertain',conf:null,reason:'Đang chạm (chờ VLM kết luận)',provisional:true})}
+  return DATA.events.filter(e=>e.start<=S.t).map(e=>e.end<=S.t?e:{...e,decision:'CANDIDATE',behavior:'uncertain',conf:null,reason:'Touching (waiting for VLM verdict)',provisional:true})}
 function renderKpis(){
   const ev=listEvents(),an=ev.filter(e=>e.decision==='ANOMALY').length,cand=ev.filter(e=>e.decision==='CANDIDATE').length;
   const pct=clamp(Math.round(S.progress),0,100);
-  const srcText=S.srcName||'Chưa chọn nguồn';
-  const evSub=ev.length?(cand?`${an} bất thường · ${cand} cần xác nhận`:`${an} bất thường trong phiên`):'Chưa ghi nhận sự kiện';
-  let alertTag='<span class="kpi-tag idle">Chờ phân tích</span>',alertSub='Chưa có dữ liệu phiên';
-  if(an){alertTag='<span class="kpi-tag">Cần kiểm duyệt</span>';alertSub='Hành vi xâm phạm hiện vật'}
-  else if(S.running){alertTag='<span class="kpi-tag warn">Đang xử lý</span>';alertSub='Đang quét khung hình'}
-  else if(S.loaded){alertTag='<span class="kpi-tag">Ổn định</span>';alertSub='Không có hành vi bất thường'}
+  const srcText=S.srcName||'No source selected';
+  const evSub=ev.length?(cand?`${an} anomalies · ${cand} need review`:`${an} anomalies in session`):'No events recorded yet';
+  let alertTag='<span class="kpi-tag idle">Pending</span>',alertSub='No session data yet';
+  if(an){alertTag='<span class="kpi-tag">Needs review</span>';alertSub='Exhibit tampering detected'}
+  else if(S.running){alertTag='<span class="kpi-tag warn">Processing</span>';alertSub='Scanning frames'}
+  else if(S.loaded){alertTag='<span class="kpi-tag">Normal</span>';alertSub='No anomalous behavior'}
   $('#kpis').innerHTML=[
-    `<div class="kpi"><div class="kpi-head"><small>Nguồn video</small></div><b class="kpi-val sm${S.srcName?'':' muted'}" title="${esc(srcText)}">${esc(srcText)}</b><span class="kpi-sub">${S.mode==='rt'?'Chế độ trực tiếp (Realtime)':'Chế độ xử lý tệp video'}</span></div>`,
-    `<div class="kpi"><div class="kpi-head"><small>Tiến độ xử lý</small></div><b class="kpi-val">${pct}%</b><div class="kpi-bar"><i style="width:${pct}%"></i></div></div>`,
-    `<div class="kpi${an?' red':''}"><div class="kpi-head"><small>Cảnh báo bất thường</small>${alertTag}</div><b class="kpi-val">${an}</b><span class="kpi-sub">${alertSub}</span></div>`,
-    `<div class="kpi"><div class="kpi-head"><small>Tổng sự kiện</small></div><b class="kpi-val">${ev.length}</b><span class="kpi-sub">${evSub}</span></div>`
+    `<div class="kpi"><div class="kpi-head"><small>Video Source</small></div><b class="kpi-val sm${S.srcName?'':' muted'}" title="${esc(srcText)}">${esc(srcText)}</b><span class="kpi-sub">${S.mode==='rt'?'Realtime mode':'Video file mode'}</span></div>`,
+    `<div class="kpi"><div class="kpi-head"><small>Processing Progress</small></div><b class="kpi-val">${pct}%</b><div class="kpi-bar"><i style="width:${pct}%"></i></div></div>`,
+    `<div class="kpi${an?' red':''}"><div class="kpi-head"><small>Anomaly Alerts</small>${alertTag}</div><b class="kpi-val">${an}</b><span class="kpi-sub">${alertSub}</span></div>`,
+    `<div class="kpi"><div class="kpi-head"><small>Total Events</small></div><b class="kpi-val">${ev.length}</b><span class="kpi-sub">${evSub}</span></div>`
   ].join('')}
 function thumb(e){const c=document.createElement('canvas');c.width=240;c.height=150;const x=c.getContext('2d'),col=evColor(e);
   x.fillStyle='#18232b';x.fillRect(0,0,240,150);x.fillStyle='#1d2740';x.fillRect(0,0,240,40);
@@ -719,25 +719,25 @@ function thumb(e){const c=document.createElement('canvas');c.width=240;c.height=
   x.strokeStyle=col;x.lineWidth=4;x.beginPath();x.moveTo(108,78);x.lineTo(138,76);x.stroke();return c.toDataURL()}
 let _noImgCache='';
 function noImg(){if(_noImgCache)return _noImgCache;const c=document.createElement('canvas');c.width=240;c.height=150;const x=c.getContext('2d');x.fillStyle='#141A20';x.fillRect(0,0,240,150);
-  x.fillStyle='#9AA4AD';x.font='500 12.5px '+UI_FONT;x.textAlign='center';x.fillText('Không có ảnh bằng chứng',120,78);return (_noImgCache=c.toDataURL())}
-function reviewBadge(rv){return rv==='ok'?'<span class="st ok">✓ Đã xác nhận</span>':'<span class="st no">Đã bỏ qua</span>'}
+  x.fillStyle='#9AA4AD';x.font='500 12.5px '+UI_FONT;x.textAlign='center';x.fillText('No evidence image',120,78);return (_noImgCache=c.toDataURL())}
+function reviewBadge(rv){return rv==='ok'?'<span class="st ok">✓ Confirmed</span>':'<span class="st no">Dismissed</span>'}
 async function renderAlerts(){
   const box=$('#alerts');
   if(!box)return;
   const list=listEvents().filter(e=>S.filter==='all'||e.decision===S.filter);
-  if(!list.length){box.innerHTML='<p class="note empty">Chưa có cảnh báo.</p>';return}
+  if(!list.length){box.innerHTML='<p class="note empty">No alerts yet.</p>';return}
   box.innerHTML=list.map(e=>{
-    const lab=e.provisional?'Đang chạm':evLabel(e),col=e.provisional?'#C98A00':evColor(e);
+    const lab=e.provisional?'Touching':evLabel(e),col=e.provisional?'#C98A00':evColor(e);
     if(!e.img)e.img=DATA.real?noImg():thumb(e);
     const reasonText=(e.reason||'').trim();
     const whyHtml=reasonText?`<div class="why">“${esc(reasonText)}”</div>`:'';
     const t0=eventStart(e);
-    const seekBtn=`<button type="button" class="btn sm" data-seek="${t0}">Xem lại</button>`;
+    const seekBtn=`<button type="button" class="btn sm" data-seek="${t0}">Replay</button>`;
     const rvPart=e.review?reviewBadge(e.review)
-      :(e.decision==='NORMAL'||e.provisional)?'':`<button type="button" class="btn sm" data-rv="ok" data-id="${e.id}">Xác nhận</button><button type="button" class="btn sm" data-rv="no" data-id="${e.id}">Bỏ qua</button>`;
+      :(e.decision==='NORMAL'||e.provisional)?'':`<button type="button" class="btn sm" data-rv="ok" data-id="${e.id}">Confirm</button><button type="button" class="btn sm" data-rv="no" data-id="${e.id}">Dismiss</button>`;
     return`<div class="al" data-id="${e.id}" style="--c:${col}"><img src="${e.img}" data-seek="${t0}" alt="" onerror="this.onerror=null;this.src=noImg()">
       <div><div class="hd"><span class="badge">${lab}</span><b>Visitor #${e.track}</b><span class="meta">→ ${esc(artFull(e.art))}</span></div>
-      <div class="meta">${fmt(t0)}–${fmt(e.end)} · VLM tin cậy ${e.conf==null?'—':((e.conf*100)|0)+'%'}</div>
+      <div class="meta">${fmt(t0)}–${fmt(e.end)} · VLM confidence ${e.conf==null?'—':((e.conf*100)|0)+'%'}</div>
       ${whyHtml}<div class="acts">${seekBtn}${rvPart}</div></div></div>`}).join('');
 }
 function renderTimeline(){const tl=$('#tl');tl.querySelectorAll('.seg').forEach(n=>n.remove());
@@ -761,7 +761,7 @@ function loadData(data,videoURL,opts={}){
   $$('#layers [data-l="art"]').forEach(b=>b.classList.toggle('on',S.layers.art));
   $$('#layers [data-l="labels"]').forEach(b=>b.classList.toggle('on',S.layers.labels));
   $('#map').hidden=false;$('#mapNote').hidden=true;
-  S.srcName=opts.name||(data.real?data.meta.camera_id:(S.file?S.file.name:'Dữ liệu mẫu'));
+  S.srcName=opts.name||(data.real?data.meta.camera_id:(S.file?S.file.name:'Sample data'));
   $$('#filters .tg').forEach(b=>b.classList.toggle('on',b.dataset.f==='all'));
   setPlaying(false);renderAll()}
 function resetData(){resetMap();hideLive();S.liveSim=false;DATA=EMPTY;D=60;derive();S.loaded=false;S.t=0;document.body.classList.remove('real');$('#map').hidden=false;$('#mapNote').hidden=true;renderAll()}
@@ -795,11 +795,11 @@ function drawScenePeople(x,scene,X,Y,ink,metricStroke){
     for(const p of scene.people){x.fillStyle='#3DDC97';x.beginPath();x.arc(X(p.x),Y(p.y),5,0,7);x.fill();
       if(metricStroke){x.strokeStyle='#0B5D3B';x.lineWidth=1.5;x.stroke()}
       x.fillStyle=ink;x.font='600 10px '+UI_FONT;x.textAlign='left';x.fillText('#'+p.id,X(p.x)+8,Y(p.y)+3)}
-    MAP.shown=scene.people.length;MAP.unit='người'}
+    MAP.shown=scene.people.length;MAP.unit='people'}
   else{
     for(const r of scene.trails)drawPersonPath(x,r.pts.map(q=>[X(q[0]),Y(q[1])]),BEHC[r.behavior]||BEHC.stealing,
       String(r.id).startsWith('e')?'':'#'+r.id,ink,S.mlayers.trails);
-    MAP.shown=scene.trails.length;MAP.unit='người bất thường'}}
+    MAP.shown=scene.trails.length;MAP.unit='anomalies'}}
 /* một người trên map: cả đường đi trong suốt video + MỘT chấm ở vị trí cuối cùng của người đó. pts = [[px,py],...] theo điểm ảnh canvas */
 function drawPersonPath(x,pts,col,label,ink,showPath){
   if(!pts.length)return;
@@ -819,7 +819,7 @@ function drawRealMap(c,t){
   drawScenePeople(b.x,EFPlay.sceneAt(m.tracks,m.events,m.t),b.X,b.Y,'#111214',true)}
 const mapOnHold=()=>S.running&&!LIVE&&S.mode==='batch'&&!camMode();
 function drawMapHold(c){const {x,w,h}=fit(c);if(w<30||h<30)return false;x.clearRect(0,0,w,h);x.fillStyle='#F7F8F6';x.fillRect(0,0,w,h);
-  drawCanvasNotice(x,w,h,'Đang xử lý video…');MAP.shown=0;MAP.unit='người';setMapInfo('');return false}
+  drawCanvasNotice(x,w,h,'Processing video…');MAP.shown=0;MAP.unit='people';setMapInfo('');return false}
 function drawMapPanel(t,c=$('#map')){   // true nếu đã vẽ map thật; false thì vẽ khung giữ chỗ như cũ
   if(mapOnHold())return drawMapHold(c);
   if(typeof SITEDATA!=='undefined'&&SITEDATA){drawSiteMap(c,t);return true}
@@ -835,7 +835,7 @@ function drawMapPanel(t,c=$('#map')){   // true nếu đã vẽ map thật; fals
     for(let gx=24;gx<w;gx+=32){x.beginPath();x.moveTo(gx,0);x.lineTo(gx,h);x.stroke()}
     for(let gy=24;gy<h;gy+=32){x.beginPath();x.moveTo(0,gy);x.lineTo(w,gy);x.stroke()}
     x.fillStyle='#555E66';x.font='500 13px '+UI_FONT;x.textAlign='center';
-    x.fillText('Chưa có dữ liệu quỹ đạo — phân tích video để xem lớp này.',w/2,h/2);MAP.shown=0;setMapInfo('');return false}
+    x.fillText('No trajectory data yet — analyze a video to view this layer.',w/2,h/2);MAP.shown=0;setMapInfo('');return false}
   drawMap(c,DATA.real?{live:false,t:0,...S.mlayers}:{live:S.loaded,t,...S.mlayers});setMapInfo('');return false}
 let _infoId='mapInfo';function setMapInfo(s){const el=$('#'+_infoId);if(el&&el.textContent!==s)el.textContent=s}
 /* 4 khung phân tích: vẽ lại cùng các hàm của map chính, mỗi khung một canvas và một dòng chú thích. Nội dung không đổi theo
@@ -870,7 +870,7 @@ function paint(){
   if(LIVE){const {x,w,h}=fit($('#scene'));if(w>=30&&h>=30)x.clearRect(0,0,w,h);
     $('#ph').style.left=(D?t/D*100:0)+'%';$('#time').textContent=fmt(t)+' / '+fmt(D);L.hidden=false;
     if(LIVE.banner&&performance.now()<LIVE.banner.until){L.className='live '+LIVE.banner.cls;L.textContent=LIVE.banner.text}else{L.className='live grn';L.textContent='● LIVE'}
-    {const m=drawMapPanel(t);$('#mapCount').textContent=(m?MAP.shown:0)+' '+(MAP.unit||'người');drawMapPanels(t)}
+    {const m=drawMapPanel(t);$('#mapCount').textContent=(m?MAP.shown:0)+' '+(MAP.unit||'people');drawMapPanels(t)}
     return}
   if(S.loaded)drawScene(t);else{const {x,w,h}=fit($('#scene'));if(w>=30&&h>=30)x.clearRect(0,0,w,h)}
   const hasMap=drawMapPanel(t);
@@ -878,24 +878,24 @@ function paint(){
   if(!S.loaded)L.hidden=true;else{L.hidden=false;
     const aev=activeEvents(t).filter(e=>e.decision!=='NORMAL'),an=aev.find(e=>e.decision==='ANOMALY'),ca=aev.find(e=>e.decision==='CANDIDATE');
     if(an){L.className='live red';L.textContent=bannerText(an)}
-    else if(ca){L.className='live yel';L.textContent=EFPlay.actionText(`Visitor #${ca.track} cần xác nhận`,ca.art,artCam())}
-    else{L.className='live grn';L.textContent='● Bình thường'}}
-  $('#mapCount').textContent=hasMap?MAP.shown+' '+(MAP.unit||'người'):DATA.real?'0 người':(S.loaded?activeAt(t).length:0)+' người';
+    else if(ca){L.className='live yel';L.textContent=EFPlay.actionText(`Visitor #${ca.track} needs review`,ca.art,artCam())}
+    else{L.className='live grn';L.textContent='● Normal'}}
+  $('#mapCount').textContent=hasMap?MAP.shown+' '+(MAP.unit||'people'):DATA.real?'0 people':(S.loaded?activeAt(t).length:0)+' people';
   drawMapPanels(t);
   const act=S.loaded?activeEvents(t):[];
   $$('#alerts .al').forEach(el=>el.classList.toggle('act',act.some(e=>e.id==el.dataset.id&&e.decision!=='NORMAL')))}
 
-/* ---------- Chạy phân tích ---------- */
-const DEMO_STEPS=[['Khởi động & nạp model',['Nạp detector YOLOX','Nạp tracker ByteTrack-DMA-LTC']],['Tách hiện vật',['MM-Grounding-DINO: 4 hiện vật','SAM2.1 tạo mask xong']],
-  ['Nạp VLM',['Qwen3-VL-8B Q4_K_M sẵn sàng']],['Phân tích video',['Tracking: 7 track','Phát hiện 5 sự kiện chạm','VLM: touching 0.91','VLM: holding 0.87','VLM: stealing 0.93','VLM: uncertain 0.52']],['Ghi kết quả',['Xuất result.json']]];
-function stopped(){setStatus('Đã dừng');logLine('Đã dừng.')}
+/* ---------- Run analysis ---------- */
+const DEMO_STEPS=[['Startup & model loading',['Load YOLOX detector','Load ByteTrack-DMA-LTC tracker']],['Exhibit segmentation',['MM-Grounding-DINO: 4 exhibits','SAM2.1 masks ready']],
+  ['Load VLM',['Qwen3-VL-8B Q4_K_M ready']],['Video analysis',['Tracking: 7 tracks','Detected 5 touch events','VLM: touching 0.91','VLM: holding 0.87','VLM: stealing 0.93','VLM: uncertain 0.52']],['Write results',['Export result.json']]];
+function stopped(){setStatus('Stopped');logLine('Stopped.')}
 async function runDemo(){
-  setStatus('Đang chạy (mô phỏng)');logLine('Chế độ demo: kết quả là dữ liệu mẫu.');
+  setStatus('Running (simulation)');logLine('Demo mode: showing sample data.');
   const dur=S.videoURL&&vid.duration?Math.round(vid.duration)||60:60;
   for(let i=0;i<DEMO_STEPS.length;i++){const [name,subs]=DEMO_STEPS[i];logLine(`[${i+1}/${DEMO_STEPS.length}] ${name}`);
     for(let k=0;k<subs.length;k++){if(S.cancel)return stopped();logLine('  '+subs[k]);S.progress=(i+(k+1)/subs.length)/DEMO_STEPS.length*95;renderKpis();await sleep(450)}}
   if(S.cancel)return stopped();
-  S.progress=100;loadData(makeMock(dur),S.videoURL,{name:S.file?S.file.name:'Dữ liệu mẫu'});setStatus('Hoàn tất (dữ liệu mẫu)');logLine('Hoàn tất.')}
+  S.progress=100;loadData(makeMock(dur),S.videoURL,{name:S.file?S.file.name:'Sample data'});setStatus('Completed (sample data)');logLine('Completed.')}
 async function attachLiveStream(streamPath,snapPath,isAlive){
   const img=$('#liveimg');let mjpegFailed=false;
   const framesPoll=async()=>{
@@ -923,13 +923,13 @@ async function runLive(src){
   const liveOnly=!!S.liveStream;
   const fd=new FormData();if(S.file)fd.append('video',S.file);else fd.append('source',src);
   fd.append('options',JSON.stringify({conf:+$('#conf').value,render_live:!liveOnly}));
-  setStatus(liveOnly?'Live: đang khởi động':'Đang gửi yêu cầu');logLine(S.file?'Tải video lên backend…':'Gửi đường dẫn / URL tới backend…');
+  setStatus(liveOnly?'Live: starting':'Submitting request');logLine(S.file?'Uploading video to backend…':'Sending path / URL to backend…');
   const resSubmit=await(await API.f('/api/jobs',{method:'POST',body:fd})).json();
   const id=resSubmit.job_id;S.jobId=id;const seen=new Set();let key=null;
   let stop=false,mine=null;
   resetMap();
   if(liveOnly){
-    prepareLiveView(S.file?S.file.name:(src.split(/[\/]/).pop()||'Video trực tiếp'));
+    prepareLiveView(S.file?S.file.name:(src.split(/[\/]/).pop()||'Live video'));
     LIVE={id,after:0,meta:null,banner:null};mine=LIVE;
     mapLoop(id,()=>!stop&&LIVE===mine);
     attachLiveStream(`/api/jobs/${id}/live/stream`,`/api/jobs/${id}/live`,()=>!stop&&LIVE===mine);
@@ -957,21 +957,21 @@ async function runLive(src){
       }
       if(j){
         if(j.status==='queued'){
-          setStatus(`Hàng đợi (#${j.queue_position||1})`);
-          logLine(`Đang xếp hàng (#${j.queue_position||1}) chờ GPU…`);
+          setStatus(`Queued (#${j.queue_position||1})`);
+          logLine(`Queued (#${j.queue_position||1}) waiting for GPU…`);
           S.progress=5;renderKpis();
         }else if(j.status==='running'){
-          setStatus(liveOnly&&j.stage>=3?'LIVE · đang xử lý':'Đang chạy');
+          setStatus(liveOnly&&j.stage>=3?'LIVE · processing':'Running');
           S.progress=(Math.max(0,j.stage)+(j.progress||0))/((j.stages&&j.stages.length)||5)*100;
           stageLine(j,seen);renderKpis();
         }else if(j.status==='syncing'){
-          setStatus('Đang đồng bộ');
-          logLine('Đang đồng bộ kết quả về máy chủ…');
+          setStatus('Syncing');
+          logLine('Syncing results to backend…');
           S.progress=98;renderKpis();
         }else if(j.status==='done'){
           key=j.key;break;
         }else if(j.status==='error'){
-          throw new Error(j.error||'Xử lý thất bại');
+          throw new Error(j.error||'Processing failed');
         }else if(j.status==='cancelled'){
           stop=true;if(liveOnly)LIVE=null;return stopped();
         }
@@ -1015,7 +1015,7 @@ async function runLive(src){
   }));
 
   loadData(dataObj,videoURL,{liveVideo:!liveOnly,name:S.file?S.file.name:(src.split(/[\/]/).pop()||undefined)});
-  setStatus('Hoàn tất');logLine('Hoàn tất.');
+  setStatus('Completed');logLine('Completed.');
   if(typeof loadJobs==='function')loadJobs();
   return true;
 }
@@ -1023,36 +1023,36 @@ async function runLive(src){
 /* ---------- Realtime ---------- */
 function prepareLiveView(name){
   S.videoURL=null;vid.removeAttribute('src');vid.hidden=true;$('#vmsg').hidden=true;
-  $('#liveimg').hidden=false;$('#rthud').hidden=false;$('#rthud').textContent='LIVE · đang khởi động…';
+  $('#liveimg').hidden=false;$('#rthud').hidden=false;$('#rthud').textContent='LIVE · starting…';
   DATA={real:true,raw:null,meta:{duration:60,camera_id:name,width:960,height:540,nw:960},arts:[],tracks:[],events:[]};D=60;derive();
   S.loaded=true;S.t=0;S.filter='all';document.body.classList.add('real');S.srcName=name;
   $('#map').hidden=false;$('#mapNote').hidden=true;renderAll()}
 function applyLive(le){
   const L=LIVE;if(!L)return;
   if(le.meta&&!L.meta){L.meta=le.meta;
-    DATA.arts=(le.meta.artifacts||[]).map(a=>({id:a.id,name:a.label||('Hiện vật '+a.id),box:a.box,pedestal:!!a.pedestal}));
+    DATA.arts=(le.meta.artifacts||[]).map(a=>({id:a.id,name:a.label||('Exhibit '+a.id),box:a.box,pedestal:!!a.pedestal}));
     D=le.meta.n_frames/le.meta.fps;DATA.meta.duration=D;derive()}
   for(const e of le.events||[]){L.after=Math.max(L.after,e.seq);
     if(e.kind==='contact'){
       DATA.events.push({id:'c'+e.seq,track:e.track,art:e.artifact,start:e.t_s,end:e.t_s+.5,behavior:'uncertain',decision:'CANDIDATE',conf:null,
-        reason:'Đang chạm (chờ VLM kết luận)',provisional:true,review:null,img:null});
-      logLine(`Chạm: Visitor #${e.track} → hiện vật ${e.artifact}`)}
+        reason:'Touching (waiting for VLM verdict)',provisional:true,review:null,img:null});
+      logLine(`Touch: Visitor #${e.track} → exhibit ${e.artifact}`)}
     else if(e.kind==='vlm'){
       const art=(e.artifacts||[])[0],i=DATA.events.findIndex(x=>x.provisional&&x.track===e.track&&x.art===art);
       const row={id:'v'+e.seq,track:e.track,art,start:e.start_s!=null?e.start_s:(i>=0?DATA.events[i].start:S.t),end:e.end_s!=null?e.end_s:S.t,
         behavior:e.decision==='ANOMALY'?(e.behavior||'touching'):e.decision==='CANDIDATE'?'uncertain':'normal',decision:e.decision,conf:e.confidence,
-        reason:e.evidence||(e.decision==='NORMAL'?'VLM đánh giá hành vi bình thường.':e.decision==='ANOMALY'?'VLM kết luận có hành vi bất thường.':'VLM chưa đủ chắc chắn.'),review:null,img:null};
+        reason:e.evidence||(e.decision==='NORMAL'?'VLM judged behavior normal.':e.decision==='ANOMALY'?'VLM concluded anomalous behavior.':'VLM insufficient certainty.'),review:null,img:null};
       if(i>=0)DATA.events.splice(i,1,row);else DATA.events.push(row);
       logLine(`VLM: ${e.label||e.decision}${e.confidence==null?'':' '+e.confidence} (Visitor #${e.track})`);
       if(e.decision==='ANOMALY')L.banner={text:bannerText(row),cls:'red',until:performance.now()+8000}}}
   const st=le.status;
   if(st){S.t=st.t_s||0;S.progress=st.n_frames?Math.max(0,st.frame)/st.n_frames*100:0;
-    $('#rthud').textContent=`LIVE · khung ${Math.max(st.frame,0)}/${st.n_frames} · ${st.live_fps} FPS · bỏ ${st.dropped} khung · VLM chờ ${st.vlm_pending==null?0:st.vlm_pending}`}
+    $('#rthud').textContent=`LIVE · frame ${Math.max(st.frame,0)}/${st.n_frames} · ${st.live_fps} FPS · dropped ${st.dropped} · VLM queue ${st.vlm_pending==null?0:st.vlm_pending}`}
   renderAll()}
 async function runRealtime(src,cam){
   const fd=new FormData();if(!cam&&S.file)fd.append('video',S.file);else fd.append('source',src);
   fd.append('options',JSON.stringify({conf:+$('#conf').value,realtime:true,camera:!!cam}));
-  setStatus('Realtime: đang khởi động');logLine('Realtime: gửi yêu cầu tới backend…');
+  setStatus('Realtime: starting');logLine('Realtime: sending request to backend…');
   const resSubmit=await(await API.f('/api/jobs',{method:'POST',body:fd})).json();
   const id=resSubmit.job_id;S.jobId=id;
   prepareLiveView(cam?camChoice().name:(S.file?S.file.name:src));LIVE={id,after:0,meta:null,banner:null};const mine=LIVE;resetMap();mapLoop(id,()=>LIVE===mine);
@@ -1081,17 +1081,17 @@ async function runRealtime(src,cam){
       }
       if(j){
         if(j.status==='queued'){
-          setStatus(`Hàng đợi (#${j.queue_position||1})`);
-          logLine(`Đang xếp hàng (#${j.queue_position||1}) chờ GPU…`);
+          setStatus(`Queued (#${j.queue_position||1})`);
+          logLine(`Queued (#${j.queue_position||1}) waiting for GPU…`);
         }else if(j.status==='running'){
           stageLine(j,seen);
           if(j.stage>=3||j.status==='done')setStatus('Realtime · LIVE');
         }else if(j.status==='syncing'){
-          setStatus('Đang đồng bộ');logLine('Đang đồng bộ kết quả về máy chủ…');
+          setStatus('Syncing');logLine('Syncing results to backend…');
         }else if(j.status==='done'){
           key=j.key;break;
         }else if(j.status==='error'){
-          throw new Error(j.error||'Xử lý thất bại');
+          throw new Error(j.error||'Processing failed');
         }else if(j.status==='cancelled'){
           stop=true;LIVE=null;return stopped();
         }
@@ -1131,19 +1131,19 @@ async function runRealtime(src,cam){
   }));
 
   loadData(dataObj,videoURL,{liveVideo:false,name:S.file?S.file.name:(src.split(/[\/]/).pop()||undefined)});
-  setStatus('Hoàn tất');logLine('Hoàn tất realtime: đã thay danh sách tạm bằng kết quả cuối.');
+  setStatus('Completed');logLine('Realtime complete: replaced provisional list with final results.');
   if(typeof loadJobs==='function')loadJobs();
 }
 async function runDemoRealtime(cam){
   if(cam){S.videoURL=null;vid.removeAttribute('src')}
-  setStatus(cam?'Camera (mô phỏng)':'Realtime (mô phỏng)');logLine('Chế độ demo: mô phỏng realtime, cảnh báo hiện dần theo thời gian video.');
+  setStatus(cam?'Camera (simulation)':'Realtime (simulation)');logLine('Demo mode: simulating realtime, alerts appear progressively with video time.');
   const dur=S.videoURL&&vid.duration?Math.round(vid.duration)||60:60;
-  loadData(makeMock(dur),S.videoURL,{name:cam?camChoice().name:(S.file?S.file.name:'Dữ liệu mẫu')});
+  loadData(makeMock(dur),S.videoURL,{name:cam?camChoice().name:(S.file?S.file.name:'Sample data')});
   S.liveSim=true;S.progress=0;S.t=0;if(S.videoURL)vid.currentTime=0;setPlaying(true);renderAll();
   while(S.t<D-.05&&!S.cancel){S.progress=S.t/D*100;renderAll();await sleep(500)}
   setPlaying(false);
   if(S.cancel){S.progress=S.t/D*100;renderKpis();return stopped()}
-  S.liveSim=false;S.progress=100;renderAll();setStatus('Hoàn tất (mô phỏng)');logLine('Hoàn tất.')}
+  S.liveSim=false;S.progress=100;renderAll();setStatus('Completed (simulation)');logLine('Completed.')}
 function setMode(m){S.mode=m;try{localStorage.setItem('ef_mode',m)}catch{}
   $$('#modeSel .tg').forEach(b=>b.classList.toggle('on',b.dataset.mode===m));
   applySourceUI();renderCalBox();renderKpis()}
@@ -1152,17 +1152,17 @@ $('#modeSel').onclick=e=>{const b=e.target.closest('[data-mode]');if(b&&!S.runni
 async function startAnalysis(){
   if(S.running)return;
   const cam=camMode(),src=cam?camChoice().url:$('#src').value.trim();
-  if(cam&&!src&&!CFG.demo){setStatus('Chưa có URL camera');logLine('Camera chưa có URL: vào Cài đặt → Danh sách Camera để nhập (vd. rtsp://...).');return}
-  if(!cam&&!S.file&&!src){setStatus('Chưa có video');logLine('Chưa có video: bấm Tải video hoặc nhập đường dẫn / URL.');return}
-  if(API.ok&&API.authRequired&&!API.authenticated){setStatus('Cần xác thực Backend');logLine('Chưa xác thực Backend: vào Cài đặt để nhập Mã truy cập Backend (API Key).');return}
+  if(cam&&!src&&!CFG.demo){setStatus('Missing camera URL');logLine('Camera missing URL: go to Settings → Camera List to enter it (e.g. rtsp://...).');return}
+  if(!cam&&!S.file&&!src){setStatus('No video selected');logLine('No video selected: click Upload Video or enter a path / URL.');return}
+  if(API.ok&&API.authRequired&&!API.authenticated){setStatus('Backend auth required');logLine('Backend not authenticated: go to Settings to enter the Backend Access Key (API Key).');return}
   S.cancel=false;S.progress=0;setBusy(true);renderKpis();
   try{
     if(API.isReady()&&!cam&&S.mode==='batch'&&S.files.length>=1&&($('#siteSel').value||calOn()))await runSite(S.files,$('#siteSel').value||'__custom__');
     else if(API.isReady()&&!cam&&S.mode==='batch'&&S.files.length>1)await runMulti(S.files);
     else if(API.isReady())await(S.mode==='rt'?runRealtime(src,cam):runLive(src));
     else if(CFG.demo)await((S.mode==='rt'||S.liveStream)?runDemoRealtime(cam):runDemo());
-    else{setStatus('Mất kết nối');logLine('Chưa kết nối Backend. Vào Cài đặt để nhập URL máy chủ, hoặc bật "Chạy trực tiếp trên máy chủ backend" nếu trang được mở từ chính server.')}
-  }catch(err){console.error(err);resetMap();hideLive();logLine(EFErr.friendly(err),true);setStatus('Xin thử lại')}
+    else{setStatus('Disconnected');logLine('Backend not connected. Go to Settings to enter the server URL, or enable "Run directly on backend server" if opened from the server itself.')}
+  }catch(err){console.error(err);resetMap();hideLive();logLine(EFErr.friendly(err),true);setStatus('Please try again')}
   finally{setBusy(false);autoPlay();pollSystem()}}
 function autoPlay(){if(S.mode!=='batch'||camMode()||S.cancel||!S.videoURL||S.progress<100)return;seek(0);setPlaying(true)}
 
@@ -1184,9 +1184,9 @@ async function runMulti(files){
     const ok=await runLive('');
     if(!ok||S.cancel)break;
     CAMRES.push(camSnap(files[i].name));CAMIDX=CAMRES.length-1;renderCamTabs()}
-  if(CAMRES.length){showCam(0);setStatus(CAMRES.length>1?`Hoàn tất ${CAMRES.length} camera`:'Hoàn tất');logLine(CAMRES.length>1?`Hoàn tất ${CAMRES.length} camera: bấm CAM 1, CAM 2... để xem từng camera.`:'Hoàn tất.')}}
+  if(CAMRES.length){showCam(0);setStatus(CAMRES.length>1?`Completed ${CAMRES.length} cameras`:'Completed');logLine(CAMRES.length>1?`Completed ${CAMRES.length} cameras: click CAM 1, CAM 2... to view each camera.`:'Completed.')}}
 
-/* ---------- Địa điểm đã hiệu chuẩn: ghép nhiều camera thành MỘT map (multicam-2d-floorplan-tracker) ---------- */
+/* ---------- Calibrated sites: merge multiple cameras into ONE floorplan (multicam-2d-floorplan-tracker) ---------- */
 const SITE_COLORS=['#5B9BEA','#3DDC97','#FFA040','#B388FF','#FF6B8A','#4DD0E1','#FFD54F'];
 let SITES=[],SITEDATA=null,_sitesReqId=0;
 async function loadSites(){const s=$('#siteSel');if(!s)return;
@@ -1194,7 +1194,7 @@ async function loadSites(){const s=$('#siteSel');if(!s)return;
   if(!API.isReady()){
     API._sitesNeedRetry=false;
     SITES=[];
-    s.innerHTML='<option value="">Địa điểm: không (mỗi camera một map)</option>';
+    s.innerHTML='<option value="">Site: none (separate map per camera)</option>';
     s.hidden=true;
     if(s.value!==prevVal&&typeof renderCalBox==='function')renderCalBox();
     return;
@@ -1208,7 +1208,7 @@ async function loadSites(){const s=$('#siteSel');if(!s)return;
   if(reqId!==_sitesReqId||!API.isReady())return;
   API._sitesNeedRetry=false;
   SITES=Array.isArray(next)?next:[];
-  s.innerHTML='<option value="">Địa điểm: không (mỗi camera một map)</option>'+SITES.map(x=>`<option value="${esc(x.site_id)}">${esc(x.name)}</option>`).join('');
+  s.innerHTML='<option value="">Site: none (separate map per camera)</option>'+SITES.map(x=>`<option value="${esc(x.site_id)}">${esc(x.name)}</option>`).join('');
   s.hidden=!SITES.length;
   let saved='';try{saved=localStorage.getItem('ef_site')||''}catch{}
   const pick=prevVal||saved;
@@ -1217,40 +1217,40 @@ async function loadSites(){const s=$('#siteSel');if(!s)return;
 $('#siteSel').onchange=()=>{try{localStorage.setItem('ef_site',$('#siteSel').value)}catch{}renderCalBox()};
 async function loadImg(path){const u=await blobUrl(path);if(!u)return null;return new Promise(r=>{const im=new Image();im.onload=()=>r(im);im.onerror=()=>r(null);im.src=u})}
 async function blobUrl(path){try{return URL.createObjectURL(await(await API.f(path)).blob())}catch{return null}}
-function assignCams(files,site){          // gán video vào camera: theo số trong tên file (cam1, C2...), còn lại theo thứ tự
+function assignCams(files,site){          // assign video files to cameras by filename number (cam1, C2...), then in order
   const free=[...site.cameras],out=[],rest=[];
   for(const f of files){const m=f.name.match(/(?:^|[^a-z0-9])c(?:am)?[ _-]?(\d+)/i),id=m&&'C'+m[1],i=id?free.indexOf(id):-1;
     if(i>=0){out.push({cam:id,file:f});free.splice(i,1)}else rest.push(f)}
   for(const f of rest){if(!free.length)break;out.push({cam:free.shift(),file:f})}
   return out.sort((a,b)=>site.cameras.indexOf(a.cam)-site.cameras.indexOf(b.cam))}
 async function runSite(files,siteId){
-  const custom=siteId==='__custom__';           // hiệu chuẩn tự nhập: camera đặt tên theo thứ tự video
+  const custom=siteId==='__custom__';           // custom calibration: name cameras by video order
   let site,map;
   if(custom){const ids=files.map((_,i)=>'C'+(i+1));
-    site={site_id:siteId,name:'Hiệu chuẩn tự nhập',cameras:ids,labels:Object.fromEntries(files.map((f,i)=>[ids[i],`CAM ${i+1} · ${f.name}`]))};
+    site={site_id:siteId,name:'Custom calibration',cameras:ids,labels:Object.fromEntries(files.map((f,i)=>[ids[i],`CAM ${i+1} · ${f.name}`]))};
     map=files.map((f,i)=>({cam:ids[i],file:f}))}
   else{site=SITES.find(s=>s.site_id===siteId);map=assignCams(files,site)}
-  if(!map.length)throw EFErr.userError('Không gán được video vào camera của địa điểm này');
-  if(files.length>map.length)logLine(`Địa điểm ${site.name} chỉ có ${site.cameras.length} camera: bỏ qua ${files.length-map.length} video thừa.`);
+  if(!map.length)throw EFErr.userError('Could not assign videos to this site’s cameras');
+  if(files.length>map.length)logLine(`Site ${site.name} has only ${site.cameras.length} cameras: skipped ${files.length-map.length} extra video(s).`);
   CAMRES=[];CAMIDX=-1;renderCamTabs();resetMap();
   const fd=new FormData();fd.append('site',siteId);fd.append('events','1');
   if(custom){if(S.cal.all)fd.append('calib_all',S.cal.all);
     map.forEach((m,i)=>{fd.append('cam_'+i,m.file);fd.append('label_'+i,site.labels[m.cam]);if(S.cal.per[i])fd.append('calib_'+i,S.cal.per[i])})}
   else map.forEach(m=>fd.append(m.cam,m.file));
-  logLine(map.map(m=>`${site.labels[m.cam]||m.cam} ← ${m.file.name}`).join(' · '));setStatus('Ghép camera');
+  logLine(map.map(m=>`${site.labels[m.cam]||m.cam} ← ${m.file.name}`).join(' · '));setStatus('Stitching cameras');
   const id=(await(await API.f('/api/site-jobs',{method:'POST',body:fd})).json()).job_id;S.jobId=id;
   let siteLive=null,siteStop=false;
   try{for(;;){
-    if(S.cancel){siteStop=true;if(LIVE===siteLive)LIVE=null;resetMap();logLine('Đã dừng. Server vẫn xử lý xong lượt ghép hiện tại.');return stopped()}
+    if(S.cancel){siteStop=true;if(LIVE===siteLive)LIVE=null;resetMap();logLine('Stopped. Server is still finishing the active stitching batch.');return stopped()}
     const j=await(await API.f('/api/site-jobs/'+id)).json();
     if(j.status==='queued'){
-      setStatus(`Hàng đợi (#${j.queue_position||1})`);
-      logLine(`Đang xếp hàng (#${j.queue_position||1}) chờ GPU…`);
+      setStatus(`Queued (#${j.queue_position||1})`);
+      logLine(`Queued (#${j.queue_position||1}) waiting for GPU…`);
     }else if(j.status==='syncing'){
-      setStatus('Đang đồng bộ');
-      logLine('Đang đồng bộ kết quả ghép camera…');
+      setStatus('Syncing');
+      logLine('Syncing camera stitching results…');
     }else if(j.status==='running'){
-      setStatus(S.liveStream&&j.stage>=2?'LIVE · đang phân tích camera':'Ghép camera');
+      setStatus(S.liveStream&&j.stage>=2?'LIVE · analyzing cameras':'Stitching cameras');
       const stageFrac=(j.stage===2&&j.progress!=null)?(2+j.progress):(j.stage+.5);
       S.progress=stageFrac/(j.stages&&j.stages.length?j.stages.length:3)*100;renderKpis();
       if(j.stages&&j.stages[j.stage])logLine(`[${j.stage+1}/${j.stages.length}] ${j.stages[j.stage]}`);
@@ -1258,7 +1258,7 @@ async function runSite(files,siteId){
         prepareLiveView(site.name);LIVE={id,after:0,meta:null,banner:null};siteLive=LIVE;
         attachLiveStream(`/api/site-jobs/${id}/live/stream`,`/api/site-jobs/${id}/live`,()=>!siteStop&&LIVE===siteLive);
       }
-      if(siteLive&&j.stage===2&&$('#rthud'))$('#rthud').textContent=`LIVE · đang phân tích sự kiện (${Math.round((j.progress||0)*100)}%)`;
+      if(siteLive&&j.stage===2&&$('#rthud'))$('#rthud').textContent=`LIVE · analyzing events (${Math.round((j.progress||0)*100)}%)`;
     }
     if(j.status==='error')throw new Error(j.error);
     if(j.status==='done')break;
@@ -1270,21 +1270,21 @@ async function runSite(files,siteId){
   const dur=res.frames.length/(res.fps||1);
   for(const m of map){
     const evs=SITEDATA.events.filter(e=>e.cams.includes(m.cam)).map(e=>({id:e.id,track:e.person_id!=null?e.person_id:'?',art:e.artifact!=null?e.artifact:'?',start:e.t0,end:e.t1,
-      behavior:e.behavior,decision:'ANOMALY',conf:e.conf,reason:e.evidence||'Engine phát hiện hành vi bất thường.',review:null,img:null}));
+      behavior:e.behavior,decision:'ANOMALY',conf:e.conf,reason:e.evidence||'Engine detected anomalous behavior.',review:null,img:null}));
     let data={real:true,raw:null,meta:{duration:dur,camera_id:m.file.name,width:1920,height:1080,nw:960},arts:[],tracks:[],events:evs};
     try{
       const camRes=await(await API.f(`/api/site-jobs/${id}/result/${m.cam}`)).json(),imgs={};
       await Promise.all((camRes.events||[]).filter(e=>e.task).map(async e=>{imgs[e.event_id]=await API.mediaUrl(`/api/site-jobs/${id}/files/${m.cam}/vlm_inputs/${e.task}/sheet.jpg`)}));
       data=fromResult(camRes,e=>imgs[e.event_id]);
-    }catch(err){console.warn('Không đọc được result.json của',m.cam,err)}
+    }catch(err){console.warn('Could not read result.json for',m.cam,err)}
     const camVideoURL=await API.mediaUrl(`/api/site-jobs/${id}/video/${m.cam}`);
     CAMRES.push({name:m.file.name,label:site.labels[m.cam]||m.cam,cam:m.cam,data,videoURL:camVideoURL,map:MAP})}
   S.progress=100;
-  showCam(0);setStatus(`Hoàn tất ${CAMRES.length} camera`);
+  showCam(0);setStatus(`Completed ${CAMRES.length} cameras`);
   const ids=new Set(res.frames.flatMap(f=>f.people.map(p=>p.id)));
-  const eng=SITEDATA.engine.map(e=>`${(site.labels[e.cam]||e.cam).split(' · ')[0]}: ${e.tracks} người theo dõi, ${e.contact_s}s chạm, ${e.alerts} bất thường`).join(' · ');
-  logLine(`Hoàn tất: ${CAMRES.length} camera ghép thành một map chung, ${ids.size} người (ID chung)`+(res.events!==undefined?`, ${SITEDATA.events.length} hành vi bất thường.`:'.')
-    +(eng&&!SITEDATA.events.length?` Engine thấy → ${eng}.`:'')+(SITEDATA.err?` Lưu ý: ${SITEDATA.err}`:'')+(res.map_source==='fallback'?` Lưu ý: repo không dựng được mặt bằng nên đang vẽ lưới${res.map_note?' ('+String(res.map_note).slice(0,90)+')':''}.`:''));
+  const eng=SITEDATA.engine.map(e=>`${(site.labels[e.cam]||e.cam).split(' · ')[0]}: ${e.tracks} tracked, ${e.contact_s}s contact, ${e.alerts} anomalies`).join(' · ');
+  logLine(`Completed: merged ${CAMRES.length} cameras into one shared map, ${ids.size} visitors (shared IDs)`+(res.events!==undefined?`, ${SITEDATA.events.length} anomalous behaviors.`:'.')
+    +(eng&&!SITEDATA.events.length?` Engine stats → ${eng}.`:'')+(SITEDATA.err?` Note: ${SITEDATA.err}`:'')+(res.map_source==='fallback'?` Note: could not reconstruct floorplan, drawing grid${res.map_note?' ('+String(res.map_note).slice(0,90)+')':''}.`:''));
   if(typeof loadJobs==='function')loadJobs();
   return true}
 function siteTime(t){return S.videoURL?t:Infinity}
@@ -1353,27 +1353,27 @@ function drawSiteMap(c,t){
   siteCams(B,false);
   const scene=EFPlay.sceneAt(D_.tracks,D_.evs,T);
   drawScenePeople(x,scene,X,Y,B.ink,!!D_.mapImg);
-  if(D_.err){x.fillStyle='#555E66';x.font='500 13px '+UI_FONT;x.textAlign='center';x.fillText('Không phân tích được hành vi, xin thử lại',w/2,h-18)}
-  setMapInfo(scene.filtered?`${scene.trails.length} người bất thường · ${D_.events.length} hành vi`
-    :D_.err?'Chưa phân tích được hành vi, xin thử lại':`${scene.people.length} người${D_.events.length?'':' · chưa thấy hành vi bất thường'}`)}
+  if(D_.err){x.fillStyle='#555E66';x.font='500 13px '+UI_FONT;x.textAlign='center';x.fillText('Behavior analysis failed, please try again',w/2,h-18)}
+  setMapInfo(scene.filtered?`${scene.trails.length} anomalies · ${D_.events.length} behaviors`
+    :D_.err?'Behavior analysis unavailable, please try again':`${scene.people.length} people${D_.events.length?'':' · no anomalous behavior'}`)}
 
-/* ---------- Heatmap: phân tích mật độ, lượt khách & điểm dừng chân (xem js/heatmap.js) ---------- */
+/* ---------- Heatmap: density, visitor count & dwell analysis (see js/heatmap.js) ---------- */
 const HEATRAMP=EFHeat.HEATRAMP;
 const heatColor=EFHeat.heatColor;
 function heatLegend(x,w,h,modeData){const gx=16,gy=h-24,gw=152;const gr=x.createLinearGradient(gx,0,gx+gw,0);HEATRAMP.forEach(([p,c])=>gr.addColorStop(p,`rgb(${c})`));
-  const label=modeData&&modeData.meta?modeData.meta.label:'Mật độ';
+  const label=modeData&&modeData.meta?modeData.meta.label:'Density';
   x.fillStyle='rgba(18,21,24,.84)';rr(x,gx-8,gy-19,gw+16,34,5);x.fill();
   x.fillStyle=gr;rr(x,gx,gy,gw,6,3);x.fill();
-  x.fillStyle='#F4F6F5';x.font='600 10px '+UI_FONT;x.textAlign='left';x.fillText('Ít',gx,gy-6);
+  x.fillStyle='#F4F6F5';x.font='600 10px '+UI_FONT;x.textAlign='left';x.fillText('Low',gx,gy-6);
   x.textAlign='center';x.fillStyle='#B5BEC6';x.fillText(label,gx+gw/2,gy-6);
-  x.textAlign='right';x.fillStyle='#F4F6F5';x.fillText('Nhiều',gx+gw,gy-6)}
+  x.textAlign='right';x.fillStyle='#F4F6F5';x.fillText('High',gx,gy-6)}
 function heatPeakSummary(modeName,pk,coordText,cams,filteredCount){
   const parts=[`${EFHeat.MODE_META[modeName].peakLabel} ≈ ${coordText}`];
-  if(cams&&cams.length)parts.push('vùng '+cams.join(', '));
-  if(modeName==='visitors')parts.push(`${pk.uniqueVisitors} lượt khách · ~${Math.round(pk.presenceSec)}s`);
-  else if(modeName==='dwell')parts.push(`${pk.uniqueVisitors} khách · ~${Math.round(pk.dwellSec)}s dừng (TB ${pk.avgDwellSec.toFixed(1)}s/khách)`);
-  else parts.push(`${pk.uniqueVisitors} khách · ~${Math.round(pk.presenceSec)}s hiện diện`);
-  if(filteredCount>0)parts.push(`đã lọc ${filteredCount} nhiễu tĩnh`);
+  if(cams&&cams.length)parts.push('zone '+cams.join(', '));
+  if(modeName==='visitors')parts.push(`${pk.uniqueVisitors} visitors · ~${Math.round(pk.presenceSec)}s`);
+  else if(modeName==='dwell')parts.push(`${pk.uniqueVisitors} visitors · ~${Math.round(pk.dwellSec)}s dwell (avg ${pk.avgDwellSec.toFixed(1)}s/visitor)`);
+  else parts.push(`${pk.uniqueVisitors} visitors · ~${Math.round(pk.presenceSec)}s presence`);
+  if(filteredCount>0)parts.push(`filtered ${filteredCount} static noise`);
   return parts.join(' · ')}
 function drawHotspotMarkers(x,w,hotspots,toX,toY,ink){      // chỉ vòng đánh dấu, không ghi chữ trên bản đồ (chú thích nằm ở dòng dưới tab)
   hotspots.forEach((hs,idx)=>{
@@ -1410,22 +1410,22 @@ function computeSiteView(){                   // khung nhìn thu gọn quanh ng�
 function pointInPoly(px,py,P){let ins=false;for(let i=0,j=P.length-1;i<P.length;j=i++){const[a,b]=P[i],[c,d]=P[j];if((b>py)!==(d>py)&&px<(c-a)*(py-b)/(d-b)+a)ins=!ins}return ins}
 function heatEmptyMsg(H,modeName){
   const filt=H&&H.analytics&&H.analytics.filteredStaticIds?H.analytics.filteredStaticIds.length:0;
-  if(H&&H.people===0&&filt>0)return `Đã lọc ${filt} track tĩnh đứng yên (không có khách di chuyển)`;
-  return modeName==='dwell'?'Chưa ghi nhận điểm dừng chân đủ lâu':'Chưa có người nào được ghi nhận để vẽ heatmap'}
+  if(H&&H.people===0&&filt>0)return `Filtered ${filt} static tracks (no moving visitors)`;
+  return modeName==='dwell'?'No sustained dwell stops recorded yet':'No visitors recorded yet to plot heatmap'}
 function drawSiteHeat(B,T){
   const modeName=S.heatMode||'presence';
   if(modeName==='deadzone'){drawSiteOverlay(B,'deadzone',Infinity);return}
   const {x,w,h,X,Y,ox,oy,sc,D_}=B,H=siteHeatAt(T).heat,M=H&&H.modes&&H.modes[modeName],[x0,y0]=(H&&H.bounds)||D_.bounds,[vx0,vy0,vx1,vy1]=D_.view||D_.bounds;
   if(!H||!M||!M.canvas||!M.peak){siteCams(B,true);x.fillStyle='#555E66';x.font='500 13px '+UI_FONT;x.textAlign='center';
     const msg=heatEmptyMsg(H,modeName);x.fillText(msg,w/2,h/2);
-    MAP.shown=H?H.people:0;MAP.unit='người';setMapInfo(H&&H.people===0&&H.analytics.filteredStaticIds.length?msg:'');return}
+    MAP.shown=H?H.people:0;MAP.unit='people';setMapInfo(H&&H.people===0&&H.analytics.filteredStaticIds.length?msg:'');return}
   x.save();x.beginPath();x.roundRect(ox,oy,(vx1-vx0)*sc,(vy1-vy0)*sc,6);x.clip();x.imageSmoothingEnabled=true;
   x.drawImage(M.canvas,X(x0),Y(y0+H.ny*H.cell),H.nx*H.cell*sc,H.ny*H.cell*sc);x.restore();
   siteCams(B,true);
   drawHotspotMarkers(x,w,M.hotspots,X,Y,B.ink);
   heatLegend(x,w,h,M);
   const cams=D_.cams.filter(cm=>pointInPoly(M.peak.x,M.peak.y,cm.fov)).map(cm=>cm.id);
-  MAP.shown=H.people;MAP.unit='người';
+  MAP.shown=H.people;MAP.unit='people';
   setMapInfo(heatPeakSummary(modeName,M.peak,`(${M.peak.x.toFixed(1)}; ${M.peak.y.toFixed(1)}) m`,cams,H.analytics.filteredStaticIds.length))}
 const FRAME_HEAT={cell:1/64,sigma:.03,peakRadius:.05,yUp:false,isMetric:false};
 function realHeatAt(t){
@@ -1448,16 +1448,16 @@ function drawRealHeat(c,t){                // map 1 camera của dashboard (to�
   const b=drawRealBase(c);if(!b)return;
   const {x,w,h,iw,ih,ox,oy,X,Y}=b,cur=realHeatAt(t);
   if(!cur){x.fillStyle='#555E66';x.font='500 13px '+UI_FONT;x.textAlign='center';
-    x.fillText('Đang chờ vị trí người đầu tiên…',w/2,h/2);MAP.shown=0;MAP.unit='người';setMapInfo('');return}
+    x.fillText('Waiting for first person position…',w/2,h/2);MAP.shown=0;MAP.unit='people';setMapInfo('');return}
   const H=cur.heat,M=H&&H.modes&&H.modes[modeName];
-  MAP.shown=H?H.people:0;MAP.unit='người';
+  MAP.shown=H?H.people:0;MAP.unit='people';
   if(!M||!M.canvas||!M.peak){const msg=heatEmptyMsg(H,modeName);drawCanvasNotice(x,w,h,msg);setMapInfo(msg);return}
   x.save();x.beginPath();x.roundRect(ox,oy,iw,ih,6);x.clip();x.imageSmoothingEnabled=true;x.drawImage(M.canvas,ox,oy,iw,ih);x.restore();
   drawHotspotMarkers(x,w,M.hotspots,X,Y);
   heatLegend(x,w,h,M);
   setMapInfo(heatPeakSummary(modeName,M.peak,`(${(M.peak.x*100).toFixed(0)}%, ${(M.peak.y*100).toFixed(0)}%)`,null,H.analytics.filteredStaticIds.length))}
 
-/* ---------- Phân tích Không gian & Hành vi Khách (Proposals 1, 2, 4, 5, 7 — js/museum_analytics.js) ---------- */
+/* ---------- Spatial & Visitor Behavior Analytics (Proposals 1, 2, 4, 5, 7 — js/museum_analytics.js) ---------- */
 function ensureDemoAnalytics(){
   if(!DATA||DATA.real||!S.loaded||!DATA.tracks||!DATA.tracks.length)return null;
   if(!DATA.heat){
@@ -1468,17 +1468,17 @@ function ensureDemoAnalytics(){
     DATA.heat=EFHeat.computeHeatmap(frames,[0,0,1,1],{cell:1/48,sigma:.035,peakRadius:.06,yUp:false,isMetric:false,fps:2})}
   if(!DATA.analytics){
     DATA.analytics=EFAnalytics.computeMuseumAnalytics({heatmap:DATA.heat,exhibits:DATA.arts})}
-  return{heat:DATA.heat,an:DATA.analytics,label:'Dữ liệu mẫu (demo)',isMetric:false}}
+  return{heat:DATA.heat,an:DATA.analytics,label:'Sample data (demo)',isMetric:false}}
 function ensureRealAnalytics(){
   if(!MAP.keys||!MAP.keys.length)return null;
   if(!MAP.heat)MAP.heat=EFHeat.computeFrameHeat(MAP.frames,MAP.keys,MAP.fps);
   if(!MAP.analytics)MAP.analytics=EFAnalytics.computeMuseumAnalytics({heatmap:MAP.heat,exhibits:MAP.arts});
-  return{heat:MAP.heat,an:MAP.analytics,label:'Map 2D (1 camera)',isMetric:false}}
+  return{heat:MAP.heat,an:MAP.analytics,label:'2D Map (1 camera)',isMetric:false}}
 function currentAnalytics(){
   if(typeof EFAnalytics==='undefined')return null;
   if(typeof SITEDATA!=='undefined'&&SITEDATA&&SITEDATA.heat){
     if(!SITEDATA.analytics)SITEDATA.analytics=EFAnalytics.computeMuseumAnalytics({heatmap:SITEDATA.heat,cams:SITEDATA.cams,exhibits:SITEDATA.artifacts||[]});
-    return{heat:SITEDATA.heat,an:SITEDATA.analytics,label:'Map ghép đa camera (m)',isMetric:true}}
+    return{heat:SITEDATA.heat,an:SITEDATA.analytics,label:'Multi-camera stitched map (m)',isMetric:true}}
   const r=ensureRealAnalytics();if(r)return r;
   return ensureDemoAnalytics()}
 
@@ -1499,13 +1499,13 @@ function drawOverlayLayer(x,w,h,tab,an,heat,toX,toY,drawGridCanvas,isMetric,isDa
       const px=toX(b.x),py=toY(b.y);
       x.strokeStyle=idx===0?'#FF4D79':'rgba(255,176,32,.9)';x.lineWidth=idx===0?2.5:1.8;
       x.beginPath();x.arc(px,py,idx===0?14:10,0,7);x.stroke();
-      const txt=`Nghẽn #${idx+1} · ${b.peakConcurrent} khách (-${Math.round(b.speedDropPct*100)}% tốc độ)`;
+      const txt=`Bottleneck #${idx+1} · ${b.peakConcurrent} visitors (-${Math.round(b.speedDropPct*100)}% speed)`;
       x.font='600 10.5px '+UI_FONT;x.textAlign='left';
       const tw=x.measureText(txt).width,lx=Math.max(8,Math.min(px+16,w-tw-10)),ly=Math.max(py-10,16);
       x.fillStyle='rgba(8,11,14,.84)';x.fillRect(lx-4,ly-11,tw+8,15);
       x.fillStyle=idx===0?'#FF8FA8':'#FFD480';x.fillText(txt,lx,ly)});
-    MAP.shown=hs.length;MAP.unit='cổ chai';
-    setMapInfo(hs.length?`${hs.length} nút thắt cổ chai · nặng nhất tại ${coordFmt(hs[0].x,hs[0].y)} (${hs[0].peakConcurrent} khách, giảm ${Math.round(hs[0].speedDropPct*100)}% tốc độ)`:'Không phát hiện nút thắt cổ chai (mật độ & tốc độ ổn định)');
+    MAP.shown=hs.length;MAP.unit='bottlenecks';
+    setMapInfo(hs.length?`${hs.length} bottleneck(s) · peak at ${coordFmt(hs[0].x,hs[0].y)} (${hs[0].peakConcurrent} visitors, -${Math.round(hs[0].speedDropPct*100)}% speed)`:'No bottlenecks detected (density & speed normal)');
     return}
   if(tab==='flow'){
     const fl=an.flow;
@@ -1531,8 +1531,8 @@ function drawOverlayLayer(x,w,h,tab,an,heat,toX,toY,drawGridCanvas,isMetric,isDa
       x.lineWidth=1.5+1.5*(v.alignment||.5);
       x.beginPath();x.moveTo(cx,cy);x.lineTo(ex,ey);x.stroke();
       drawArrowHead(x,cx,cy,ex,ey,5.8)});
-    MAP.shown=vecs.length;MAP.unit='vector luồng';
-    setMapInfo(vecs.length?`Luồng di chuyển: ${vecs.length} vector chủ đạo`+(trs.length?` · mạnh nhất ${trs[0].fromName} → ${trs[0].toName} (${trs[0].count} lượt)`:''):'Chưa đủ bước di chuyển để vẽ luồng');
+    MAP.shown=vecs.length;MAP.unit='flow vectors';
+    setMapInfo(vecs.length?`Movement flow: ${vecs.length} dominant vectors`+(trs.length?` · strongest ${trs[0].fromName} → ${trs[0].toName} (${trs[0].count} trips)`:''):'Not enough movement steps to draw flow');
     return}
   if(tab==='deadzone'){
     const sp=an.space;
@@ -1543,13 +1543,13 @@ function drawOverlayLayer(x,w,h,tab,an,heat,toX,toY,drawGridCanvas,isMetric,isDa
       x.strokeStyle='#7AB8FF';x.lineWidth=1.6;x.setLineDash([4,3]);
       x.beginPath();x.arc(px,py,11,0,7);x.stroke();x.setLineDash([]);
       const pct=Math.round(cl.areaPctOfObserved*100);
-      const txt=`Vùng chết #${idx+1} (${pct}%`+(cl.areaSqM!=null?` · ${cl.areaSqM.toFixed(1)} m²`:'')+')';
+      const txt=`Dead zone #${idx+1} (${pct}%`+(cl.areaSqM!=null?` · ${cl.areaSqM.toFixed(1)} m²`:'')+')';
       x.font='600 10.5px '+UI_FONT;x.textAlign='left';
       const tw=x.measureText(txt).width,lx=Math.max(8,Math.min(px+13,w-tw-10)),ly=Math.max(py-8,16);
       x.fillStyle='rgba(8,11,14,.84)';x.fillRect(lx-4,ly-11,tw+8,15);
       x.fillStyle='#9EC8FF';x.fillText(txt,lx,ly)});
-    MAP.shown=Math.round((sp?sp.activeAreaRatio:0)*100);MAP.unit='% khai thác';
-    setMapInfo(sp?`Khai thác không gian: ${Math.round(sp.activeAreaRatio*100)}% hoạt động · ${Math.round(sp.deadAreaRatio*100)}% vùng chết (${cls.length} cụm lớn)`:'Chưa có dữ liệu không gian')}
+    MAP.shown=Math.round((sp?sp.activeAreaRatio:0)*100);MAP.unit='% utilization';
+    setMapInfo(sp?`Space utilization: ${Math.round(sp.activeAreaRatio*100)}% active · ${Math.round(sp.deadAreaRatio*100)}% dead zone (${cls.length} large clusters)`:'No spatial data yet')}
 }
 
 function drawSiteOverlay(B,tab,T){
@@ -1564,7 +1564,7 @@ function drawRealOverlay(c,tab,t){
   const {x,w,h,iw,ih,ox,oy,X,Y}=b;
   const cur=realHeatAt(tab==='deadzone'&&!LIVE&&MAP.keys&&MAP.keys.length?Infinity:t);
   if(!cur){x.fillStyle='#555E66';x.font='500 13px '+UI_FONT;x.textAlign='center';
-    x.fillText('Đang chờ vị trí người đầu tiên…',w/2,h/2);setMapInfo('');return}
+    x.fillText('Waiting for first person position…',w/2,h/2);setMapInfo('');return}
   const drawGrid=cv=>{x.save();x.beginPath();x.roundRect(ox,oy,iw,ih,6);x.clip();x.imageSmoothingEnabled=true;x.drawImage(cv,ox,oy,iw,ih);x.restore()};
   drawOverlayLayer(x,w,h,tab,cur.an,cur.heat,X,Y,drawGrid,false,false)}
 
@@ -1606,16 +1606,16 @@ function drawAttractionMatrix(an){
   x.setLineDash([4,4]);x.strokeStyle='rgba(17,18,20,.32)';
   x.beginPath();x.moveTo(tx,padT);x.lineTo(tx,padT+ph);x.moveTo(padL,ty);x.lineTo(padL+pw,ty);x.stroke();x.setLineDash([]);
   // Quadrant labels
-  x.font='600 10px '+UI_FONT;x.fillStyle='#157347';x.textAlign='right';x.fillText('Ngôi sao',padL+pw-5,padT+12);
-  x.fillStyle='#9A6000';x.fillText('Lướt nhanh',padL+pw-5,padT+ph-5);
-  x.fillStyle='#1B64B8';x.textAlign='left';x.fillText('Viên ngọc ẩn',padL+5,padT+12);
-  x.fillStyle='#555E66';x.fillText('Vùng lạnh',padL+5,padT+ph-5);
+  x.font='600 10px '+UI_FONT;x.fillStyle='#157347';x.textAlign='right';x.fillText('Star',padL+pw-5,padT+12);
+  x.fillStyle='#9A6000';x.fillText('Skim',padL+pw-5,padT+ph-5);
+  x.fillStyle='#1B64B8';x.textAlign='left';x.fillText('Hidden Gem',padL+5,padT+12);
+  x.fillStyle='#555E66';x.fillText('Cold Zone',padL+5,padT+ph-5);
   // Axis captions
   x.fillStyle='#555E66';x.font='10px '+UI_FONT;x.textAlign='center';
-  x.fillText('Attraction Power (% khách dừng ≥ 3s)',padL+pw/2,h-7);
+  x.fillText('Attraction Power (% visitors stopping ≥ 3s)',padL+pw/2,h-7);
   x.save();x.translate(12,padT+ph/2);x.rotate(-Math.PI/2);x.fillText('Holding (s)',0,0);x.restore();
   // Plot items
-  if(!items.length){x.fillStyle='#555E66';x.font='12px '+UI_FONT;x.textAlign='center';x.fillText('Chưa có dữ liệu hiện vật / vùng',padL+pw/2,padT+ph/2);return}
+  if(!items.length){x.fillStyle='#555E66';x.font='12px '+UI_FONT;x.textAlign='center';x.fillText('No exhibit / zone data yet',padL+pw/2,padT+ph/2);return}
   const placed=[];
   items.forEach(it=>{
     const px=X(it.attractionPower),py=Y(it.holdingPowerSec),col=it.quadrantMeta.color;
@@ -1643,7 +1643,7 @@ function drawFatigueChart(an){
   x.strokeStyle='rgba(17,18,20,.14)';x.lineWidth=1;x.strokeRect(padL,padT,pw,ph);
   if(!ft||!ft.eligibleVisitors){
     x.fillStyle='#555E66';x.font='12px '+UI_FONT;x.textAlign='center';
-    x.fillText(`Cần khách tham quan ≥ ${ft?ft.minTrackSec:60} giây để vẽ đường cong mỏi bảo tàng`,w/2,h/2);return}
+    x.fillText(`Need visitor visits ≥ ${ft?ft.minTrackSec:60}s to plot museum fatigue curve`,w/2,h/2);return}
   const maxSpd=Math.max(...qs.map(q=>q.avgSpeed),.1)*1.25;
   const bw=pw/4;
   // Bars = stopRatio (0..100%)
@@ -1665,59 +1665,59 @@ function drawFatigueChart(an){
     x.fillStyle='#E85D1A';x.beginPath();x.arc(cx,cy,4,0,7);x.fill();
     x.fillStyle='#C4490E';x.font='10px '+UI_FONT;x.textAlign='center';x.fillText(q.avgSpeed.toFixed(2),cx,Math.max(padT+10,cy-7))});
   // Mini legend
-  x.font='10px '+UI_FONT;x.textAlign='left';x.fillStyle='#157347';x.fillText('■ Tỷ lệ dừng (%)',padL+4,padT-5);
-  x.textAlign='right';x.fillStyle='#E85D1A';x.fillText('● Tốc độ TB',padL+pw-4,padT-5)}
+  x.font='10px '+UI_FONT;x.textAlign='left';x.fillStyle='#157347';x.fillText('■ Stop rate (%)',padL+4,padT-5);
+  x.textAlign='right';x.fillStyle='#E85D1A';x.fillText('● Avg speed',padL+pw-4,padT-5)}
 
 function renderAnalytics(){
   if(!$('#analyticsSec'))return;
   const cur=currentAnalytics();
   const expBtn=$('#anExportBtn');
   if(!cur||!cur.an){
-    $('#anMeta').textContent='Chưa có dữ liệu quỹ đạo';
+    $('#anMeta').textContent='No trajectory data yet';
     if(expBtn)expBtn.disabled=true;
     $('#anAttrTag').textContent='Attraction vs. Holding';
-    $('#anAttrList').innerHTML='<p class="note empty">Chạy phân tích video để tính Attraction Power &amp; Holding Power.</p>';
-    $('#anArchTag').textContent='0 khách';
-    $('#anArchetypes').innerHTML='<p class="note empty">Chưa có dữ liệu khách tham quan.</p>';
+    $('#anAttrList').innerHTML='<p class="note empty">Run video analysis to compute Attraction Power &amp; Holding Power.</p>';
+    $('#anArchTag').textContent='0 visitors';
+    $('#anArchetypes').innerHTML='<p class="note empty">No visitor data yet.</p>';
     $('#anFatigueBadge').className='an-banner';
-    $('#anFatigueBadge').textContent='Chưa có dữ liệu để đánh giá điểm mỏi bảo tàng & tỷ lệ bỏ qua.';
+    $('#anFatigueBadge').textContent='No data yet to evaluate museum fatigue onset & skip rate.';
     $('#anTransitions').innerHTML='';
     drawAttractionMatrix(null);drawFatigueChart(null);return}
 
   const {an,label,isMetric}=cur;
   if(expBtn)expBtn.disabled=false;
-  $('#anMeta').textContent=`${label} · ${an.meta.totalVisitors} khách ẩn danh · ${Math.round(an.meta.durationSec)}s`;
+  $('#anMeta').textContent=`${label} · ${an.meta.totalVisitors} anonymous visitors · ${Math.round(an.meta.durationSec)}s`;
 
   // 1. Attraction vs Holding Matrix
   const at=an.attraction;
-  $('#anAttrTag').textContent=`${at.source==='exhibits'?'Hiện vật':'Vùng tự động'} · TB ${Math.round(at.summary.avgAttractionPower*100)}% / ${at.summary.avgHoldingPowerSec.toFixed(1)}s`;
+  $('#anAttrTag').textContent=`${at.source==='exhibits'?'Exhibits':'Auto zones'} · Avg ${Math.round(at.summary.avgAttractionPower*100)}% / ${at.summary.avgHoldingPowerSec.toFixed(1)}s`;
   drawAttractionMatrix(an);
   $('#anAttrList').innerHTML=at.items.length?at.items.map(it=>{
     const q=it.quadrantMeta;
-    return`<div class="an-row" title="${esc(q.advice)}"><b title="${esc(it.name)}">${esc(it.name)}</b><span class="num">Hút ${Math.round(it.attractionPower*100)}% (${it.stoppers}/${it.passers})</span><span class="num">Giữ ${it.holdingPowerSec.toFixed(1)}s</span><span class="an-q" style="color:${q.color};border-color:${q.color}55;background:${q.color}18">${esc(q.label)}</span></div>`}).join('')
-    :'<p class="note empty">Không có hiện vật/vùng nào được ghi nhận.</p>';
+    return`<div class="an-row" title="${esc(q.advice)}"><b title="${esc(it.name)}">${esc(it.name)}</b><span class="num">Attract ${Math.round(it.attractionPower*100)}% (${it.stoppers}/${it.passers})</span><span class="num">Hold ${it.holdingPowerSec.toFixed(1)}s</span><span class="an-q" style="color:${q.color};border-color:${q.color}55;background:${q.color}18">${esc(q.label)}</span></div>`}).join('')
+    :'<p class="note empty">No exhibits or zones recorded.</p>';
 
   // 7. Visitor Archetypes (Verón & Levasseur)
   const ar=an.archetypes;
-  $('#anArchTag').textContent=`${ar.total} khách`+(ar.dominantMeta?` · Chủ đạo: ${ar.dominantMeta.label}`:'');
+  $('#anArchTag').textContent=`${ar.total} visitors`+(ar.dominantMeta?` · Dominant: ${ar.dominantMeta.label}`:'');
   $('#anArchetypes').innerHTML=['ant','butterfly','fish','grasshopper'].map(key=>{
     const m=ar.meta[key],cnt=ar.counts[key],pct=Math.round((ar.shares[key]||0)*100);
     const sub=ar.visitors.filter(v=>v.archetype===key);
     const avgStop=sub.length?Math.round(sub.reduce((s,v)=>s+v.stopRatio,0)/sub.length*100):0;
     const avgCov=sub.length?Math.round(sub.reduce((s,v)=>s+v.coverage,0)/sub.length*100):0;
-    return`<div class="an-arch-item"><div class="an-arch-top"><b><i class="an-arch-dot" style="background:${m.color}"></i>${esc(m.label)}</b><span>${cnt} khách (${pct}%)</span></div><div class="an-bar"><i style="width:${pct}%;background:${m.color}"></i></div><div class="an-arch-desc"><span>${esc(m.desc)}</span><span>${sub.length?`Dừng ${avgStop}% · Phủ ${avgCov}%`:'—'}</span></div></div>`}).join('');
+    return`<div class="an-arch-item"><div class="an-arch-top"><b><i class="an-arch-dot" style="background:${m.color}"></i>${esc(m.label)}</b><span>${cnt} visitors (${pct}%)</span></div><div class="an-bar"><i style="width:${pct}%;background:${m.color}"></i></div><div class="an-arch-desc"><span>${esc(m.desc)}</span><span>${sub.length?`Stop ${avgStop}% · Cover ${avgCov}%`:'—'}</span></div></div>`}).join('');
 
   // 4. Museum Fatigue + Skip Rate + Transitions
   const ft=an.fatigue,sk=an.skipRate,fl=an.flow;
-  $('#anFatigueTag').textContent=`Bỏ qua TB ${Math.round(sk.avgPasserSkipRate*100)}%`;
+  $('#anFatigueTag').textContent=`Avg skip ${Math.round(sk.avgPasserSkipRate*100)}%`;
   const fb=$('#anFatigueBadge');
-  if(!ft.eligibleVisitors){fb.className='an-banner';fb.textContent=`Chưa đủ khách tham quan dài (≥ ${ft.minTrackSec}s) để phát hiện điểm mỏi bảo tàng.`}
-  else if(ft.detected){fb.className='an-banner warn';fb.textContent=`Phát hiện dấu hiệu mỏi bảo tàng từ Q${ft.onsetQuartile||4} (~${ft.onsetProgressPct||75}% hành trình${ft.onsetAvgTimeSec!=null?', ~'+Math.round(ft.onsetAvgTimeSec)+'s':''}): tốc độ tăng ${Math.round(ft.speedIncreasePct*100)}%, tỷ lệ dừng giảm ${Math.round(ft.stopDropPct*100)}%.`}
-  else{fb.className='an-banner ok';fb.textContent=`Nhịp tham quan ổn định trên ${ft.eligibleVisitors} khách (TB ${Math.round(ft.avgEligibleVisitSec)}s/khách) · Tỷ lệ bỏ qua hiện vật TB ${Math.round(sk.avgPasserSkipRate*100)}%.`}
+  if(!ft.eligibleVisitors){fb.className='an-banner';fb.textContent=`Not enough long-stay visitors (≥ ${ft.minTrackSec}s) to detect museum fatigue onset.`}
+  else if(ft.detected){fb.className='an-banner warn';fb.textContent=`Museum fatigue detected from Q${ft.onsetQuartile||4} (~${ft.onsetProgressPct||75}% of visit${ft.onsetAvgTimeSec!=null?', ~'+Math.round(ft.onsetAvgTimeSec)+'s':''}): speed +${Math.round(ft.speedIncreasePct*100)}%, stop rate -${Math.round(ft.stopDropPct*100)}%.`}
+  else{fb.className='an-banner ok';fb.textContent=`Steady viewing pace across ${ft.eligibleVisitors} visitors (avg ${Math.round(ft.avgEligibleVisitSec)}s/visitor) · Avg exhibit skip rate ${Math.round(sk.avgPasserSkipRate*100)}%.`}
   drawFatigueChart(an);
   $('#anTransitions').innerHTML=fl.transitions.length
     ?fl.transitions.slice(0,5).map(t=>`<span class="an-chip">${esc(t.fromName)} → ${esc(t.toName)} (${t.count})</span>`).join('')
-    :'<span class="note" style="margin:0">Chưa ghi nhận luồng chuyển tiếp giữa các vùng.</span>';}
+    :'<span class="note" style="margin:0">No zone-to-zone transitions recorded yet.</span>';}
 
 function redrawAnalyticsCharts(){
   const cur=currentAnalytics();
@@ -1743,8 +1743,8 @@ const calOn=()=>!!S.cal.all||Object.keys(S.cal.per).length>0;
 function renderCalBox(){const box=$('#calBox'),preset=!!$('#siteSel').value;
   const show=S.mode==='batch'&&S.files.length>=1;box.hidden=!show;if(!show)return;
   $('#calRows').hidden=preset;$('#calAllRow').hidden=preset;
-  $('#calRows').innerHTML=S.files.map((f,i)=>`<div class="calrow"><span title="${esc(f.name)}">CAM ${i+1} · ${esc(f.name)}</span><input type="file" accept=".json,application/json" data-cal="${i}" hidden><button class="btn sm" type="button" data-calbtn="${i}">Chọn hiệu chuẩn</button><em class="${S.cal.per[i]?'ok':''}">${S.cal.per[i]?esc(S.cal.per[i].name):'chưa chọn'}</em>${S.cal.per[i]?`<button class="calx" type="button" data-calclr="${i}" title="Xóa hiệu chuẩn CAM ${i+1}" aria-label="Xóa hiệu chuẩn CAM ${i+1}">×</button>`:''}</div>`).join('');
-  const a=$('#calAllName');a.textContent=S.cal.all?S.cal.all.name:'chưa chọn';a.className=S.cal.all?'ok':'';
+  $('#calRows').innerHTML=S.files.map((f,i)=>`<div class="calrow"><span title="${esc(f.name)}">CAM ${i+1} · ${esc(f.name)}</span><input type="file" accept=".json,application/json" data-cal="${i}" hidden><button class="btn sm" type="button" data-calbtn="${i}">Select calibration</button><em class="${S.cal.per[i]?'ok':''}">${S.cal.per[i]?esc(S.cal.per[i].name):'not selected'}</em>${S.cal.per[i]?`<button class="calx" type="button" data-calclr="${i}" title="Remove calibration CAM ${i+1}" aria-label="Remove calibration CAM ${i+1}">×</button>`:''}</div>`).join('');
+  const a=$('#calAllName');a.textContent=S.cal.all?S.cal.all.name:'not selected';a.className=S.cal.all?'ok':'';
   if($('#calAllClr'))$('#calAllClr').hidden=!S.cal.all;
   box.querySelectorAll('button').forEach(b=>b.disabled=!!S.running)}
 $('#calRows').onclick=e=>{const x=e.target.closest('[data-calclr]');if(x){delete S.cal.per[x.dataset.calclr];renderCalBox();return}
@@ -1754,33 +1754,33 @@ $('#calAllBtn').onclick=()=>$('#calAll').click();
 $('#calAll').onchange=e=>{S.cal.all=e.target.files[0]||null;renderCalBox()};
 if($('#calAllClr'))$('#calAllClr').onclick=()=>{S.cal.all=null;$('#calAll').value='';renderCalBox()};
 
-/* ---------- Tab dưới map: hành vi | heatmap | cổ chai | luồng đi | vùng chết ---------- */
+/* ---------- Map tabs: events | heatmap | bottleneck | flow | deadzone ---------- */
 const _hm=$('#heatModes');if(_hm)_hm.onclick=e=>{const b=e.target.closest('[data-hm]');if(!b)return;S.heatMode=b.dataset.hm;$$('#heatModes .tg').forEach(x=>x.classList.toggle('on',x===b));_panelsAt=0};
 
 /* ---------- Upload ---------- */
 function setFile(f){if(!f)return;S.file=f;$('#src').value=f.name;
   S.videoURL=URL.createObjectURL(f);vid.src=S.videoURL;vid.hidden=false;$('#vmsg').hidden=true;
-  resetData();S.srcName=f.name;setStatus('Đã chọn video');renderKpis();logLine('Đã chọn video: '+f.name)}
+  resetData();S.srcName=f.name;setStatus('Video selected');renderKpis();logLine('Video selected: '+f.name)}
 $('#uploadBtn').onclick=()=>$('#file').click();
 $('#file').onchange=e=>{const fs=[...e.target.files];S.files=fs;CAMRES=[];CAMIDX=-1;renderCamTabs();
-  if(fs.length>1){S.file=fs[0];$('#src').value=`${fs.length} video: ${fs.map(f=>f.name).join(', ')}`;S.videoURL=URL.createObjectURL(fs[0]);vid.src=S.videoURL;vid.hidden=false;$('#vmsg').hidden=true;
-    resetData();S.srcName=`${fs.length} camera`;setStatus(`Đã chọn ${fs.length} video`);renderKpis();logLine(`Đã chọn ${fs.length} video: mỗi video chạy như một camera, kết quả hiện ở các tab CAM 1, CAM 2...`)}
+  if(fs.length>1){S.file=fs[0];$('#src').value=`${fs.length} videos: ${fs.map(f=>f.name).join(', ')}`;S.videoURL=URL.createObjectURL(fs[0]);vid.src=S.videoURL;vid.hidden=false;$('#vmsg').hidden=true;
+    resetData();S.srcName=`${fs.length} cameras`;setStatus(`Selected ${fs.length} videos`);renderKpis();logLine(`Selected ${fs.length} videos: each video runs as one camera, results appear in tabs CAM 1, CAM 2...`)}
   else setFile(fs[0]);
   S.cal.per={};renderCalBox()};
 $('#src').oninput=()=>{S.file=null;S.files=[];renderCalBox()};
 $('#runBtn').onclick=startAnalysis;
-$('#stopBtn').onclick=()=>{S.cancel=true;logLine('Đang dừng…')};
+$('#stopBtn').onclick=()=>{S.cancel=true;logLine('Stopping…')};
 
-/* ---------- Lịch sử phân tích & Xem lại ---------- */
+/* ---------- Analysis History & Replay ---------- */
 async function loadJobs(){
   const box=$('#jobsList');
   if(!box)return;
   if(!API.ok){
-    box.innerHTML='<p class="note">Chưa kết nối Backend. Mở Cài đặt để kết nối máy chủ và xem lịch sử phân tích.</p>';
+    box.innerHTML='<p class="note">Backend not connected. Open Settings to connect to a server and view analysis history.</p>';
     return;
   }
   if(API.authRequired&&!API.authenticated){
-    box.innerHTML='<p class="note">Máy chủ Backend yêu cầu xác thực. Mở Cài đặt để nhập Mã truy cập Backend (API Key).</p>';
+    box.innerHTML='<p class="note">Backend server requires authentication. Open Settings to enter the Backend Access Key (API Key).</p>';
     return;
   }
   try{
@@ -1791,46 +1791,46 @@ async function loadJobs(){
     const r=await(await API.f(url)).json();
     const items=r.items||[];
     if(!items.length){
-      box.innerHTML='<p class="note empty">Không có lượt phân tích nào.</p>';
+      box.innerHTML='<p class="note empty">No analysis jobs yet.</p>';
       return;
     }
     box.innerHTML=`
       <table class="jobs-table">
         <thead>
           <tr>
-            <th>Tên / Nguồn</th>
-            <th>Loại</th>
-            <th>Trạng thái</th>
-            <th>Cảnh báo</th>
-            <th>Thời gian</th>
-            <th>Thao tác</th>
+            <th>Name / Source</th>
+            <th>Type</th>
+            <th>Status</th>
+            <th>Alerts</th>
+            <th>Time</th>
+            <th>Actions</th>
           </tr>
         </thead>
         <tbody>
           ${items.map(j=>{
             const isSite=j.job_type==='site';
-            const typeLabel=isSite?'Đa camera':'1 camera';
-            let stCls='done',stText='Hoàn tất';
-            if(j.status==='running'){stCls='running';stText='Đang chạy'}
-            else if(j.status==='queued'){stCls='queued';stText=`Hàng đợi #${j.queue_position||1}`}
-            else if(j.status==='syncing'){stCls='syncing';stText='Đang đồng bộ'}
-            else if(j.status==='error'){stCls='error';stText='Lỗi'}
-            else if(j.status==='cancelled'){stCls='cancelled';stText='Đã dừng'}
-            const tStr=j.created_at?new Date(j.created_at*1000).toLocaleString('vi-VN'):'—';
+            const typeLabel=isSite?'Multi-cam':'Single cam';
+            let stCls='done',stText='Completed';
+            if(j.status==='running'){stCls='running';stText='Running'}
+            else if(j.status==='queued'){stCls='queued';stText=`Queued #${j.queue_position||1}`}
+            else if(j.status==='syncing'){stCls='syncing';stText='Syncing'}
+            else if(j.status==='error'){stCls='error';stText='Error'}
+            else if(j.status==='cancelled'){stCls='cancelled';stText='Stopped'}
+            const tStr=j.created_at?new Date(j.created_at*1000).toLocaleString('en-US'):'—';
             const canReplay=j.status==='done';
             const canDelete=j.status!=='running'&&j.status!=='syncing';
             const jobName=j.name||j.job_id;
             return `
               <tr data-job-id="${esc(j.job_id)}">
                 <td class="job-name-cell"><b title="${esc(jobName)}">${esc(jobName)}</b></td>
-                <td data-label="Loại">${typeLabel}</td>
-                <td data-label="Trạng thái"><span class="job-pill ${stCls}">${stText}</span></td>
-                <td data-label="Cảnh báo">${j.n_alerts!=null?j.n_alerts:'—'}</td>
-                <td data-label="Thời gian"><small>${tStr}</small></td>
+                <td data-label="Type">${typeLabel}</td>
+                <td data-label="Status"><span class="job-pill ${stCls}">${stText}</span></td>
+                <td data-label="Alerts">${j.n_alerts!=null?j.n_alerts:'—'}</td>
+                <td data-label="Time"><small>${tStr}</small></td>
                 <td class="job-acts-cell">
                   <div class="jobs-acts">
-                    <button type="button" class="btn sm" data-job-act="replay" data-job-id="${esc(j.job_id)}" ${canReplay?'':'disabled'}>Xem lại</button>
-                    <button type="button" class="btn sm" data-job-act="delete" data-job-id="${esc(j.job_id)}" ${canDelete?'':'disabled'}>Xoá</button>
+                    <button type="button" class="btn sm" data-job-act="replay" data-job-id="${esc(j.job_id)}" ${canReplay?'':'disabled'}>Replay</button>
+                    <button type="button" class="btn sm" data-job-act="delete" data-job-id="${esc(j.job_id)}" ${canDelete?'':'disabled'}>Delete</button>
                   </div>
                 </td>
               </tr>
@@ -1840,20 +1840,20 @@ async function loadJobs(){
       </table>
     `;
   }catch(err){
-    box.innerHTML=`<p class="note err">Không tải được lịch sử: ${esc(err.message)}</p>`;
+    box.innerHTML=`<p class="note err">Could not load history: ${esc(err.message)}</p>`;
   }
 }
 
 async function replayJob(jobId){
   if(S.running){
-    alert('Đang có tác vụ đang chạy. Hãy đợi hoặc bấm Dừng trước khi xem lại.');
+    alert('An analysis task is currently running. Please wait or click Stop before replaying.');
     return;
   }
-  logLine(`Đang tải dữ liệu lượt phân tích ${jobId}…`);
+  logLine(`Loading analysis data for job ${jobId}…`);
   try{
     const job=await API.job(jobId);
     if(job.status!=='done'){
-      alert(`Job ${jobId} chưa hoàn tất (${job.status})`);
+      alert(`Job ${jobId} is not finished yet (${job.status})`);
       return;
     }
     S.jobId=jobId;
@@ -1861,8 +1861,8 @@ async function replayJob(jobId){
     else await replaySingleJob(job);
     window.scrollTo({top:0,behavior:'smooth'});
   }catch(err){
-    logLine(`Lỗi tải xem lại: ${err.message}`);
-    alert(`Không thể xem lại job: ${err.message}`);
+    logLine(`Replay load error: ${err.message}`);
+    alert(`Cannot replay job: ${err.message}`);
   }
 }
 
@@ -1894,9 +1894,9 @@ async function replaySingleJob(job){
     if(a&&a.img_url&&!imgs[e.id])e.img=await API.mediaUrl(a.img_url);
   }));
 
-  loadData(dataObj,videoURL,{liveVideo:false,name:job.name||('Xem lại: '+id)});
-  setStatus(`Hoàn tất (Xem lại: ${job.name||id})`);
-  logLine(`Đã tải kết quả xem lại lượt phân tích ${job.name||id}.`);
+  loadData(dataObj,videoURL,{liveVideo:false,name:job.name||('Replay: '+id)});
+  setStatus(`Completed (Replay: ${job.name||id})`);
+  logLine(`Loaded replay results for job ${job.name||id}.`);
 }
 
 async function replaySiteJob(job){
@@ -1920,7 +1920,7 @@ async function replaySiteJob(job){
       return{
         id:e.id,track:e.person_id!=null?e.person_id:'?',art:e.artifact!=null?e.artifact:'?',
         start:e.t0,end:e.t1,behavior:e.behavior,decision:'ANOMALY',conf:e.conf,
-        reason:e.evidence||'Engine phát hiện hành vi bất thường.',review:a?a.review:null,
+        reason:e.evidence||'Engine detected anomalous behavior.',review:a?a.review:null,
         img:a&&a.img_url?await API.mediaUrl(a.img_url):null
       };
     }));
@@ -1939,12 +1939,12 @@ async function replaySiteJob(job){
   }
   S.progress=100;
   if(CAMRES.length)showCam(0);
-  setStatus(`Hoàn tất (${CAMRES.length} camera) · Xem lại: ${job.name||id}`);
-  logLine(`Đã khôi phục xem lại địa điểm ghép ${CAMRES.length} camera.`);
+  setStatus(`Completed (${CAMRES.length} cameras) · Replay: ${job.name||id}`);
+  logLine(`Restored multi-camera stitched site replay (${CAMRES.length} cameras).`);
 }
 
-/* ---------- Điều khiển giao diện ---------- */
-function setView(v){['dash','set'].forEach(k=>$('#v-'+k).hidden=k!==v);$$('#tabs .tab').forEach(b=>b.classList.toggle('on',b.dataset.view===v));const vt=$('#viewTitle');if(vt)vt.textContent=v==='set'?'Cài đặt hệ thống':'Giám sát phòng trưng bày';window.scrollTo(0,0);if(v==='dash'){_panelsAt=0;requestAnimationFrame(()=>{paint();if(typeof redrawAnalyticsCharts==='function')redrawAnalyticsCharts()})}}
+/* ---------- UI controls ---------- */
+function setView(v){['dash','set'].forEach(k=>$('#v-'+k).hidden=k!==v);$$('#tabs .tab').forEach(b=>b.classList.toggle('on',b.dataset.view===v));const vt=$('#viewTitle');if(vt)vt.textContent=v==='set'?'System Settings':'Gallery Monitoring';window.scrollTo(0,0);if(v==='dash'){_panelsAt=0;requestAnimationFrame(()=>{paint();if(typeof redrawAnalyticsCharts==='function')redrawAnalyticsCharts()})}}
 $('#tabs').onclick=e=>{const b=e.target.closest('[data-view]');if(b)setView(b.dataset.view)};
 $('#beChip').onclick=()=>setView('set');
 $('#refreshBtn').onclick=()=>API.ping(true);
@@ -1972,8 +1972,8 @@ if(_jl)_jl.onclick=async e=>{
   const act=b.dataset.jobAct,jid=b.dataset.jobId;
   if(act==='replay')replayJob(jid);
   else if(act==='delete'){
-    if(!confirm('Bạn có chắc chắn muốn xoá lượt phân tích này không?'))return;
-    try{await API.f(`/api/jobs/${jid}`,{method:'DELETE'});loadJobs()}catch(err){alert('Lỗi xoá job: '+err.message)}
+    if(!confirm('Are you sure you want to delete this analysis job?'))return;
+    try{await API.f(`/api/jobs/${jid}`,{method:'DELETE'});loadJobs()}catch(err){alert('Failed to delete job: '+err.message)}
   }
 };
 
@@ -1995,7 +1995,7 @@ $('#alerts').onclick=async e=>{
 };
 
 $('#csvBtn').onclick=()=>{
-  const rows=[['id','bat_dau_s','ket_thuc_s','khach','artifact_id','camera','hien_vat','hanh_vi','quyet_dinh','tin_cay','danh_gia','ghi_chu_vlm']];
+  const rows=[['id','start_s','end_s','visitor','artifact_id','camera','exhibit','behavior','decision','confidence','review','vlm_note']];
   const list=S.filter==='all'?DATA.events:DATA.events.filter(e=>e.decision===S.filter);
   list.forEach(e=>{const a=DATA.arts.find(a=>a.id===e.art);
     rows.push([e.id,e.start.toFixed(2),e.end.toFixed(2),e.track,e.art,camName(),a?a.name:e.art,e.behavior,e.decision,e.conf==null?'':e.conf,e.review||'',e.reason])});
@@ -2093,32 +2093,32 @@ function bindNum(sl,num,onSet,dec){if(!sl||!num)return;const clamp=v=>Math.min(+
   num.addEventListener('change',commit);num.addEventListener('keydown',e=>{if(e.key==='Enter'){commit();num.blur()}})}
 bindNum($('#conf'),$('#confN'),()=>{},2);
 function showDetConf(o){const el=$('#detConf');if(!el||o==null)return;const eff=typeof o==='object'?o.det_conf_effective:o,def=typeof o==='object'?o.det_conf_default:null;
-  if(eff==null)return;el.value=eff;if($('#detN'))$('#detN').value=(+eff).toFixed(2);if($('#detV'))$('#detV').textContent=(def!=null&&Math.abs(eff-def)<1e-9)?'(mặc định)':''}
+  if(eff==null)return;el.value=eff;if($('#detN'))$('#detN').value=(+eff).toFixed(2);if($('#detV'))$('#detV').textContent=(def!=null&&Math.abs(eff-def)<1e-9)?'(default)':''}
 async function postDetConf(v){const r=await(await API.f('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({det_conf:v})})).json();showDetConf(r);return r}
 let detTimer=0;
 bindNum($('#detConf'),$('#detN'),v=>{if($('#detV'))$('#detV').textContent='';clearTimeout(detTimer);
-  detTimer=setTimeout(async()=>{try{await postDetConf(v);logLine('Ngưỡng phát hiện người = '+v.toFixed(2))}catch(err){logLine('Không đặt được ngưỡng: '+err.message,true)}},400)},2);
-if($('#detReset'))$('#detReset').onclick=async()=>{try{await postDetConf(null);logLine('Ngưỡng phát hiện người về mặc định của engine.')}catch(err){logLine('Không đặt được ngưỡng: '+err.message,true)}};
+  detTimer=setTimeout(async()=>{try{await postDetConf(v);logLine('Person detection threshold = '+v.toFixed(2))}catch(err){logLine('Failed to set threshold: '+err.message,true)}},400)},2);
+if($('#detReset'))$('#detReset').onclick=async()=>{try{await postDetConf(null);logLine('Person detection threshold reset to engine default.')}catch(err){logLine('Failed to reset threshold: '+err.message,true)}};
 
-/* vlm_sync: bật = dừng luồng video chờ VLM trả lời từng đoạn (chính xác thời điểm nhưng chậm); mặc định tắt */
-function renderVlmSyncBtn(on){S.vlmSync=!!on;const b=$('#vlmSyncBtn');if(!b)return;b.setAttribute('aria-pressed',String(S.vlmSync));b.classList.toggle('pri',S.vlmSync);b.textContent=S.vlmSync?'Đang bật':'Đang tắt'}
+/* vlm_sync: on = pause video stream waiting for VLM reply per clip (accurate timing but slower); default off */
+function renderVlmSyncBtn(on){S.vlmSync=!!on;const b=$('#vlmSyncBtn');if(!b)return;b.setAttribute('aria-pressed',String(S.vlmSync));b.classList.toggle('pri',S.vlmSync);b.textContent=S.vlmSync?'On':'Off'}
 function showVlmSync(o){if(o&&typeof o==='object'&&typeof o.vlm_sync==='boolean')renderVlmSyncBtn(o.vlm_sync)}
 async function postVlmSync(v){const r=await(await API.f('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({vlm_sync:!!v})})).json();showVlmSync(r);return r}
 if($('#vlmSyncBtn'))$('#vlmSyncBtn').onclick=async()=>{const prev=!!S.vlmSync,next=!prev;renderVlmSyncBtn(next);
   if(!API.ok)return;
-  try{await postVlmSync(next);logLine('Đồng bộ chờ VLM (vlm_sync): '+(S.vlmSync?'Bật':'Tắt'))}catch(err){renderVlmSyncBtn(prev);logLine('Không đặt được vlm_sync: '+err.message,true)}};
+  try{await postVlmSync(next);logLine('Sync wait for VLM (vlm_sync): '+(S.vlmSync?'On':'Off'))}catch(err){renderVlmSyncBtn(prev);logLine('Failed to set vlm_sync: '+err.message,true)}};
 renderVlmSyncBtn(false);
 
-/* liveStream: bật = xử lý tới đâu stream trực tiếp khung hình (kèm bbox, ID, cảnh báo) ra màn hình tới đó */
-function renderLiveModeBtn(on){S.liveStream=!!on;const b=$('#liveModeBtn');if(!b)return;b.setAttribute('aria-pressed',String(S.liveStream));b.classList.toggle('pri',S.liveStream);b.textContent=S.liveStream?'Đang bật':'Đang tắt'}
-if($('#liveModeBtn'))$('#liveModeBtn').onclick=()=>{const next=!S.liveStream;renderLiveModeBtn(next);try{localStorage.setItem('ef_live_stream',next?'1':'0')}catch{}logLine('Hiển thị trực tiếp khi xử lý (Live): '+(next?'Bật':'Tắt'))};
+/* liveStream: on = stream annotated frames (with bbox, ID, alerts) live to screen while processing */
+function renderLiveModeBtn(on){S.liveStream=!!on;const b=$('#liveModeBtn');if(!b)return;b.setAttribute('aria-pressed',String(S.liveStream));b.classList.toggle('pri',S.liveStream);b.textContent=S.liveStream?'On':'Off'}
+if($('#liveModeBtn'))$('#liveModeBtn').onclick=()=>{const next=!S.liveStream;renderLiveModeBtn(next);try{localStorage.setItem('ef_live_stream',next?'1':'0')}catch{}logLine('Live stream while processing (Live): '+(next?'On':'Off'))};
 renderLiveModeBtn((()=>{try{return localStorage.getItem('ef_live_stream')==='1'}catch{return false}})());
 
 const _gsb=$('#gpuSaveBtn');
 if(_gsb)_gsb.onclick=async()=>{
-  if(!API.ok){alert('Vui lòng kết nối Backend trước khi cấu hình GPU Worker.');return}
-  if(API.authRequired&&!API.authenticated){alert('Vui lòng xác thực Backend (nhập Mã truy cập API Key) trước khi cấu hình GPU Worker.');return}
-  _gsb.disabled=true;_gsb.textContent='Đang lưu…';
+  if(!API.ok){alert('Please connect to the Backend before configuring the GPU Worker.');return}
+  if(API.authRequired&&!API.authenticated){alert('Please authenticate the Backend (enter API Key) before configuring the GPU Worker.');return}
+  _gsb.disabled=true;_gsb.textContent='Saving…';
   const epoch=API._sessionEpoch;
   const url=$('#gpuUrl').value.trim(),token=$('#gpuToken').value.trim(),payload={url};
   if(token)payload.token=token;
@@ -2127,37 +2127,37 @@ if(_gsb)_gsb.onclick=async()=>{
     if(epoch!==API._sessionEpoch||!API.isReady())return;
     $('#gpuUrl').dataset.syncedUrl=res.url||'';
     $('#gpuToken').value='';
-    if(res.has_token)$('#gpuToken').placeholder='đã lưu (nhập mới để đổi)';
+    if(res.has_token)$('#gpuToken').placeholder='saved (enter new value to change)';
     await updateChipAndGpuUI(res.gpu,true);
-    logLine(res.gpu&&res.gpu.online?'Kết nối GPU Worker thành công.':'Đã lưu cấu hình nhưng GPU Worker đang ngoại tuyến.');
-  }catch(err){alert('Lỗi lưu cấu hình GPU: '+err.message)}
-  finally{_gsb.disabled=false;_gsb.textContent='Lưu & Kiểm tra'}
+    logLine(res.gpu&&res.gpu.online?'GPU Worker connected successfully.':'Configuration saved, but GPU Worker is currently offline.');
+  }catch(err){alert('Failed to save GPU config: '+err.message)}
+  finally{_gsb.disabled=false;_gsb.textContent='Save & Test'}
 };
 
 /* ---------- Camera (Realtime) ---------- */
-let CAMS=(()=>{try{const v=JSON.parse(localStorage.getItem('ef_cams')||'null');if(Array.isArray(v)&&v.length)return v}catch{}return[{name:'CAM 1 · Sảnh chính',url:''},{name:'CAM 2 · Phòng gốm',url:''}]})();
+let CAMS=(()=>{try{const v=JSON.parse(localStorage.getItem('ef_cams')||'null');if(Array.isArray(v)&&v.length)return v}catch{}return[{name:'CAM 1 · Main Hall',url:''},{name:'CAM 2 · Ceramics Room',url:''}]})();
 const saveCams=()=>{try{localStorage.setItem('ef_cams',JSON.stringify(CAMS))}catch{}};
 const camMode=()=>S.mode==='rt';          // Realtime = camera
 function camChoice(){const v=$('#camSel').value;if(v==='__url')return{name:'Camera (URL)',url:$('#camUrl').value.trim()};return CAMS[+v.slice(1)]||{name:'Camera',url:''}}
 function renderCams(){
   const cur=$('#camSel').value;
-  $('#camSel').innerHTML=CAMS.map((c,i)=>`<option value="c${i}">${esc(c.name)}</option>`).join('')+'<option value="__url">Nhập URL khác…</option>';
+  $('#camSel').innerHTML=CAMS.map((c,i)=>`<option value="c${i}">${esc(c.name)}</option>`).join('')+'<option value="__url">Enter another URL…</option>';
   if([...$('#camSel').options].some(o=>o.value===cur))$('#camSel').value=cur;
-  $('#camList').innerHTML=CAMS.map((c,i)=>`<div class="camrow"><b>${esc(c.name)}</b><small class="${c.url?'has-url':''}">${esc(c.url||'chưa có URL')}</small><button type="button" class="btn sm" data-del="${i}">Xoá</button></div>`).join('')||'<p class="note">Chưa có camera.</p>';
+  $('#camList').innerHTML=CAMS.map((c,i)=>`<div class="camrow"><b>${esc(c.name)}</b><small class="${c.url?'has-url':''}">${esc(c.url||'no URL set')}</small><button type="button" class="btn sm" data-del="${i}">Delete</button></div>`).join('')||'<p class="note">No cameras added.</p>';
   applySourceUI()}
 function applySourceUI(){
   const rt=S.mode==='rt',cam=camMode();
   $('#srcFile').hidden=cam;$('#srcCam').hidden=!cam;$('#camUrl').hidden=!(cam&&$('#camSel').value==='__url');
-  $('#runBtn').textContent=rt?'Bắt đầu':'Phân tích';
-  $('#vtitle').textContent=cam?`Camera trực tiếp: ${camChoice().name}`:'Phân tích'}
+  $('#runBtn').textContent=rt?'Start':'Analyze';
+  $('#vtitle').textContent=cam?`Live camera: ${camChoice().name}`:'Analysis'}
 $('#camSel').onchange=applySourceUI;
 $('#camAdd').onclick=()=>{const name=$('#camName').value.trim(),url=$('#camAddUrl').value.trim();if(!name)return;CAMS.push({name,url});saveCams();$('#camName').value='';$('#camAddUrl').value='';renderCams()};
 $('#camList').onclick=e=>{const b=e.target.closest('[data-del]');if(!b)return;CAMS.splice(+b.dataset.del,1);saveCams();renderCams()};
 
-/* ---------- Khởi động ---------- */
-resetData();renderSystem();setStatus('Chưa chạy');renderCams();setMode(S.mode);loadJobs();
-logLine('Sẵn sàng.'+(CFG.demo?' Chế độ demo: chưa kết nối backend thì kết quả là dữ liệu mẫu.':''));
-setInterval(()=>{$('#clock').textContent=new Date().toLocaleString('vi-VN')},1000);$('#clock').textContent=new Date().toLocaleString('vi-VN');
+/* ---------- Startup ---------- */
+resetData();renderSystem();setStatus('Idle');renderCams();setMode(S.mode);loadJobs();
+logLine('Ready.'+(CFG.demo?' Demo mode: sample data will be used when no backend is connected.':''));
+setInterval(()=>{$('#clock').textContent=new Date().toLocaleString('en-US')},1000);$('#clock').textContent=new Date().toLocaleString('en-US');
 setInterval(pollSystem,3000);
 setInterval(async()=>{
   await API.ping();
@@ -2167,9 +2167,9 @@ setInterval(async()=>{
 },5000);
 API.ping();requestAnimationFrame(tick);
 
-/* ---------- Ngăn kéo menu ---------- */
+/* ---------- Navigation drawer ---------- */
 (()=>{const app=$('.app'),btn=$('#menuBtn'),scrim=$('#scrim');
-  const set=o=>{app.classList.toggle('open',o);scrim.hidden=!o;btn.setAttribute('aria-expanded',o);btn.setAttribute('aria-label',o?'Đóng menu':'Mở menu');
+  const set=o=>{app.classList.toggle('open',o);scrim.hidden=!o;btn.setAttribute('aria-expanded',o);btn.setAttribute('aria-label',o?'Close menu':'Open menu');
     if(o){const t=$('#tabs .tab.on')||$('#tabs .tab');t&&t.focus()}else if(document.activeElement&&document.activeElement.closest('.side'))btn.focus()};
   btn.onclick=()=>set(!app.classList.contains('open'));
   scrim.onclick=()=>set(false);
