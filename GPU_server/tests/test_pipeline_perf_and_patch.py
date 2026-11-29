@@ -10,16 +10,83 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-import torch
+
+
+def _make_fake_torch() -> types.ModuleType:
+    mod = types.ModuleType("torch")
+
+    class FakeCuda:
+        @staticmethod
+        def is_available() -> bool:
+            return False
+
+        @staticmethod
+        def empty_cache() -> None:
+            return None
+
+    class FakeBackends:
+        mps = None
+
+    class FakeDevice:
+        def __init__(self, dev: str = "cpu") -> None:
+            self.type = str(dev).split(":")[0]
+
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, FakeDevice) and self.type == other.type
+
+    class FakeTensor:
+        def __init__(self, device: str = "cpu") -> None:
+            self.device = FakeDevice(device)
+
+        def to(self, device):
+            return FakeTensor(getattr(device, "type", str(device)))
+
+    class FakeModule:
+        def __init__(self, *args, **kwargs) -> None:
+            self._device = FakeDevice("cpu")
+
+        def parameters(self):
+            return iter([FakeTensor(self._device.type)])
+
+        def state_dict(self):
+            return {}
+
+        def load_state_dict(self, sd):
+            return None
+
+        def to(self, dev):
+            self._device = FakeDevice(dev)
+            return self
+
+        def eval(self):
+            return self
+
+    mod.nn = types.SimpleNamespace(Module=FakeModule, Parameter=lambda x: x)
+    mod.cuda = FakeCuda()
+    mod.backends = FakeBackends()
+    mod.float32 = "float32"
+    mod.zeros = lambda *a, **kw: FakeTensor("cpu")
+    mod.load = lambda *a, **kw: {}
+    return mod
 
 
 def test_patch_structural_backends_aligns_devices(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    try:
+        import torch  # type: ignore[import-not-found]
+    except ImportError:
+        torch = _make_fake_torch()
+        monkeypatch.setitem(sys.modules, "torch", torch)
+
     from exhibitflow_gpu.floorplan import _repo_patch
 
     class FakeModel(torch.nn.Module):
         def __init__(self, *args, **kwargs) -> None:
             super().__init__()
-            self.w = torch.nn.Parameter(torch.zeros(1))
+            if hasattr(torch.nn, "Parameter") and isinstance(self, getattr(torch.nn, "Module", object)):
+                try:
+                    self.w = torch.nn.Parameter(torch.zeros(1))
+                except TypeError:
+                    pass
 
         def eval(self):
             return self
