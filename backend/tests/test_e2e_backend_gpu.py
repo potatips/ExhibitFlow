@@ -339,11 +339,24 @@ def test_e2e_backend_gpu_queue_streaming_and_offline_replay(tmp_path: Path) -> N
         assert scam_sheet.status_code == 200 and scam_sheet.content.startswith(b"\xff\xd8")
 
         # Detector config proxy (/api/config -> /internal/config while GPU is offline too)
+        assert httpx.get(f"{be_url}/api/health", timeout=5.0).json()["vlm_sync"] is False
         cfg_resp = httpx.post(f"{be_url}/api/config", json={"det_conf": 0.22}, timeout=5.0)
         assert cfg_resp.status_code == 200
         assert cfg_resp.json()["det_conf_effective"] == 0.22
+        assert cfg_resp.json()["vlm_sync"] is False
         assert httpx.get(f"{be_url}/api/health", timeout=5.0).json()["det_conf_effective"] == 0.22
-        assert httpx.post(f"{be_url}/api/config", json={"det_conf": None}, timeout=5.0).json()["det_conf_effective"] == 0.01
+        # Toggling vlm_sync preserves det_conf, and clearing det_conf preserves vlm_sync
+        vlm_on = httpx.post(f"{be_url}/api/config", json={"vlm_sync": True}, timeout=5.0)
+        assert vlm_on.status_code == 200
+        assert vlm_on.json()["vlm_sync"] is True
+        assert vlm_on.json()["det_conf_effective"] == 0.22
+        det_clr = httpx.post(f"{be_url}/api/config", json={"det_conf": None}, timeout=5.0)
+        assert det_clr.status_code == 200
+        assert det_clr.json()["det_conf_effective"] == 0.01
+        assert det_clr.json()["vlm_sync"] is True
+        vlm_off = httpx.post(f"{be_url}/api/config", json={"vlm_sync": False}, timeout=5.0)
+        assert vlm_off.status_code == 200
+        assert vlm_off.json()["vlm_sync"] is False
 
         # Delete job 2
         del_r = httpx.delete(f"{be_url}/api/jobs/{jid2}", timeout=5.0)

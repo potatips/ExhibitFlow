@@ -109,6 +109,8 @@ def _run(video, out, tool):
 
     sys.path.insert(0, str(tool))
     os.chdir(tool)
+    from exhibitflow_gpu.floorplan._repo_patch import patch_structural_backends
+    patch_structural_backends()
     from src.boundaries import floor_rectification
     from src.semantics import SemanticBackend
     from src.structure import MetricDepthBackend

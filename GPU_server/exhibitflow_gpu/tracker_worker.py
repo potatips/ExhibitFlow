@@ -36,6 +36,8 @@ def main():
                     import torch
                     n_thr = int(cfg.get('threads') or 1)
                     torch.set_num_threads(n_thr)
+                    if torch.cuda.is_available():
+                        torch.backends.cudnn.benchmark = True
                     if n_thr > 1:
                         import cv2
                         cv2.setNumThreads(n_thr)
@@ -58,9 +60,12 @@ def main():
                     model.reset(msg[1])
                     conn.send(('ok', None))
                 elif op == 'upd':
-                    _, shape, dets, s, use_native = msg
+                    _, shape, dets, s, use_native, *rest = msg
                     img = np.ndarray(shape, np.uint8, buffer=shm.buf)
-                    out = model.update(dets, img, native=img if use_native else None, S=s)
+                    if use_native == 'work':
+                        out = model.update(dets, img, native=None, S=s, native_hw=rest[0])
+                    else:
+                        out = model.update(dets, img, native=img if use_native else None, S=s)
                     conn.send(('ok', out))
                 elif op == 'hand':
                     _, shape, recs, s = msg

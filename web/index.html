@@ -320,7 +320,6 @@
 <section id="v-set" hidden>
   <div class="sec-head sec-head-top">
     <h2>Cài đặt kết nối &amp; phân tích</h2>
-    <p>Quản lý máy chủ Backend (CPU FastAPI), nút tính toán GPU Worker, nguồn camera trực tiếp và ngưỡng cảnh báo VLM</p>
   </div>
 
   <div class="setgrid">
@@ -358,8 +357,6 @@
         <button type="button" class="btn pri" id="beBtn">Kết nối</button>
         <button type="button" class="btn" id="beOff">Ngắt kết nối</button>
       </div>
-
-      <p class="note">Máy chủ Backend điều phối hàng đợi phân tích, lưu trữ lịch sử video và cảnh báo. Mã truy cập Backend tách biệt hoàn toàn với <code>X-GPU-Token</code>.</p>
     </div>
 
     <div class="card set-card">
@@ -381,8 +378,6 @@
       <div class="row">
         <button type="button" class="btn pri" id="gpuSaveBtn">Lưu &amp; Kiểm tra</button>
       </div>
-
-      <p class="note">GPU Worker đảm nhiệm các mô hình AI nặng (YOLO, ByteTrack, Qwen3-VL, Floorplan). Khi GPU ngoại tuyến, bạn vẫn xem lại được toàn bộ video, bản đồ và cảnh báo đã lưu trên Backend.</p>
     </div>
 
     <div class="card set-card">
@@ -403,8 +398,6 @@
       <div class="row">
         <button type="button" class="btn pri" id="camAdd">Thêm camera</button>
       </div>
-
-      <p class="note">Danh sách camera được lưu cục bộ trong trình duyệt. Backend hiện <b>chưa hỗ trợ đọc luồng trực tiếp RTSP/RTMP</b>; pipeline hiện tại xử lý tệp video.</p>
     </div>
 
     <div class="card set-card">
@@ -422,8 +415,6 @@
         </div>
       </div>
 
-      <p class="note">Hệ thống chỉ nâng mức cảnh báo hành vi bất thường khi mô hình VLM trả độ tin cậy từ ngưỡng này trở lên.</p>
-
       <div class="opt">
         <label for="detConf">Ngưỡng phát hiện người (detector) <span class="opt-inline"><input type="number" class="numin" id="detN" min="0.01" max="0.99" step="0.01" value="0.01" inputmode="decimal" aria-label="Ngưỡng phát hiện người"> <em id="detV">(mặc định)</em></span></label>
         <input type="range" id="detConf" min="0.01" max="0.99" step="0.01" value="0.01">
@@ -431,7 +422,11 @@
       <div class="row">
         <button type="button" class="btn" id="detReset">Về mặc định</button>
       </div>
-      <p class="note">Ngưỡng thấp: bắt được nhiều người hơn nhưng dễ có khung thừa. Ngưỡng cao: ít khung thừa nhưng có thể sót người. Áp dụng cho server ngay, hiệu lực từ lượt phân tích kế tiếp (cần kết nối backend).</p>
+
+      <div class="opt opt-row">
+        <label for="vlmSyncBtn">Đồng bộ chờ VLM (<code>vlm_sync</code>)</label>
+        <button type="button" class="btn sm" id="vlmSyncBtn" aria-pressed="false">Đang tắt</button>
+      </div>
     </div>
   </div>
 </section>

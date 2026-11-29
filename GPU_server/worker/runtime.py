@@ -59,12 +59,20 @@ PIPE_OPTS = {
     "pose_threads": int,
     "queue_size": int,
     "pose_gate_norm_dist": float,
+    "vlm_sync": bool,
     "multi_parallel": bool,
     "multi_max_parallel": int,
     "tuning": _tuning.validate_tuning,
 }
 MAKE_MAP = os.environ.get("EXHIBITFLOW_MAKE_MAP", "1") != "0"
 SITE_MAX_SECONDS = float(os.environ.get("EXHIBITFLOW_SITE_MAX_SECONDS", "30"))
+
+
+_VLM_SKIP_DIRS = {"clean", "marked", "marked_512"}
+
+
+def _skip_vlm_rel(parts) -> bool:
+    return any(p in _VLM_SKIP_DIRS for p in parts)
 
 
 def _pipe_of(opts: dict[str, Any]) -> dict[str, Any]:
@@ -150,6 +158,7 @@ class RealRuntime:
         self._app_site_ids: dict[str, Any] = {"labeler": None, "map": {}, "votes": {}}
         self._preload_enabled = bool(preload)
         self._parallel_vram_yielded = False
+        self.vlm_sync = False
 
         if mode:
             self.state.save_settings({"pipeline_mode": mode})
@@ -160,6 +169,8 @@ class RealRuntime:
                 "pose_process": True,
                 "hand_batch": True,
                 "drop_frames": True,
+                "vlm_sync": False,
+                "pose_gpu_preproc": True,
             }
         )
         if os.environ.get("EXHIBITFLOW_SAVE_VIDEO", "1") != "0":
@@ -225,7 +236,19 @@ class RealRuntime:
             "det_conf": cur,
             "det_conf_default": default,
             "det_conf_effective": default if cur is None else cur,
+            "vlm_sync": bool(self.vlm_sync),
         }
+
+    def set_vlm_sync(self, enabled: bool) -> dict[str, Any]:
+        from exhibitflow_gpu import settings as efs
+
+        self.vlm_sync = bool(enabled)
+        self.state.save_settings({"vlm_sync": self.vlm_sync})
+        efs.RT["vlm_sync"] = self.vlm_sync
+        ctx = getattr(self.runner, "ctx", None)
+        if ctx is not None:
+            ctx.rt["vlm_sync"] = self.vlm_sync
+        return {**self.det_conf_state(), "applied_now": True}
 
     def set_det_conf(self, conf: Optional[float]) -> dict[str, Any]:
         self.det_conf = conf
@@ -628,7 +651,7 @@ class RealRuntime:
         vlm_dir = rd / "vlm_inputs"
         if vlm_dir.is_dir():
             for fp in sorted(vlm_dir.rglob("*")):
-                if fp.is_file():
+                if fp.is_file() and not _skip_vlm_rel(fp.relative_to(vlm_dir).parts):
                     rel = f"files/{key}/vlm_inputs/{fp.relative_to(vlm_dir).as_posix()}"
                     mapping[rel] = fp
 
@@ -702,6 +725,7 @@ class RealRuntime:
                 "make_map": False,
                 "map_image": "auto",
                 "max_frames": int(SITE_MAX_SECONDS * info["fps"]),
+                "vlm_sync": self.vlm_sync,
             }
         )
         self.runner.start(str(path))
@@ -761,7 +785,7 @@ class RealRuntime:
             H = next((c.get("H") for c in result.get("cameras", []) if c.get("id") == cam), None)
             return vi, spec, H
 
-        par_n = int(os.environ.get("EXHIBITFLOW_SITE_PARALLEL", "0") or 0) or len(job["videos"])
+        par_n = max(1, int(os.environ.get("EXHIBITFLOW_SITE_PARALLEL", "1") or 1))
         if len(job["videos"]) > 1 and par_n > 1:
             try:
                 args = {}
@@ -955,7 +979,7 @@ class RealRuntime:
                     dst_vlm = cam_out / "vlm_inputs"
                     if dst_vlm.exists():
                         shutil.rmtree(dst_vlm)
-                    shutil.copytree(vlm_in, dst_vlm)
+                    shutil.copytree(vlm_in, dst_vlm, ignore=shutil.ignore_patterns(*_VLM_SKIP_DIRS))
             except Exception as exc:  # noqa: BLE001
                 job["log"].append(f"[events] {cam}: không lưu được result.json cho backend ({exc})")
 
@@ -1060,6 +1084,9 @@ class RealRuntime:
         files = []
         for p in sorted(out.rglob("*")):
             if p.is_file():
+                parts = p.relative_to(out).parts
+                if parts[0] in ("structure", "yolo_config") or ("vlm_inputs" in parts and _skip_vlm_rel(parts)):
+                    continue
                 rel = p.relative_to(out).as_posix()
                 files.append({"rel_path": rel, "content_type": _guess_content_type(p), "size": p.stat().st_size})
         return j["site"], out, files

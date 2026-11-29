@@ -1,9 +1,11 @@
 """CPU-only unit and E2E tests for GPU_server/worker in --demo mode."""
 from __future__ import annotations
 
+import io
 import json
 import sys
 import time
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -84,11 +86,14 @@ def test_auth_enforced_on_internal_routes(client: TestClient) -> None:
 
     assert client.post("/internal/jobs", data={"options": "{}"}).status_code == 401
     assert client.post("/internal/camera/session").status_code == 401
+    assert client.get("/internal/jobs/any/artifacts-archive").status_code == 401
+    assert client.get("/internal/site-jobs/any/artifacts-archive").status_code == 401
 
 
 def test_health_system_schema_and_sites(client: TestClient) -> None:
     h = client.get("/internal/health", headers=HEADERS).json()
     assert h["ok"] is True
+    assert h["vlm_sync"] is False
     assert h["version"] == "ef-gpu-1"
     assert h["demo"] is True
     assert h["models"]["state"] == "ready"
@@ -212,6 +217,15 @@ def test_single_job_e2e_live_artifacts_and_traversal(client: TestClient) -> None
         r_bad = client.get(f"/internal/jobs/{job_id}/artifacts/{bad}", headers=HEADERS)
         assert r_bad.status_code in (400, 404)
 
+    # Archive endpoint returns all artifacts in a single ZIP
+    zresp = client.get(f"/internal/jobs/{job_id}/artifacts-archive", headers=HEADERS)
+    assert zresp.status_code == 200
+    assert zresp.headers["content-type"].startswith("application/zip")
+    with zipfile.ZipFile(io.BytesIO(zresp.content), "r") as zf:
+        znames = set(zf.namelist())
+        assert "result.json" in znames
+        assert json.loads(zf.read("result.json"))["summary"]["has_anomaly"] is True
+
 
 def test_cancel_job(client: TestClient) -> None:
     r = client.post(
@@ -266,11 +280,26 @@ def test_calibrated_site_job_e2e(client: TestClient) -> None:
     assert "cams/C1/result.json" in rels
     assert "cams/C1/vlm_inputs/t001/sheet.jpg" in rels
 
+    sz = client.get(f"/internal/site-jobs/{job_id}/artifacts-archive", headers=HEADERS)
+    assert sz.status_code == 200
+    assert sz.headers["content-type"].startswith("application/zip")
+    with zipfile.ZipFile(io.BytesIO(sz.content), "r") as zf:
+        assert "site_result.json" in set(zf.namelist())
+
     cfg_r = client.post("/internal/config", headers=HEADERS, json={"det_conf": 0.25})
     assert cfg_r.status_code == 200
     assert cfg_r.json()["det_conf"] == 0.25
     assert cfg_r.json()["det_conf_effective"] == 0.25
-    assert client.post("/internal/config", headers=HEADERS, json={"det_conf": None}).json()["det_conf_effective"] == 0.01
+    assert cfg_r.json()["vlm_sync"] is False
+    vlm_r = client.post("/internal/config", headers=HEADERS, json={"vlm_sync": True})
+    assert vlm_r.status_code == 200
+    assert vlm_r.json()["vlm_sync"] is True
+    assert vlm_r.json()["det_conf_effective"] == 0.25
+    clr_r = client.post("/internal/config", headers=HEADERS, json={"det_conf": None})
+    assert clr_r.status_code == 200
+    assert clr_r.json()["det_conf_effective"] == 0.01
+    assert clr_r.json()["vlm_sync"] is True
+    assert client.post("/internal/config", headers=HEADERS, json={"vlm_sync": False}).json()["vlm_sync"] is False
 
     png = client.get(f"/internal/site-jobs/{job_id}/artifacts/global_2d_map.png", headers=HEADERS)
     assert png.status_code == 200

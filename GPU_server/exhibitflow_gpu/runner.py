@@ -34,10 +34,10 @@ DEFAULT_SETTINGS = dict(
     hand_batch=True,
     hand_process=False,
     tracker_threads=1, hand_threads=1, pose_threads=4,
-    pose_gpu_preproc=False,
+    pose_gpu_preproc=True,
     pose_process=False,
     tracker_process=False,
-    realtime=False, drop_frames=True,
+    realtime=False, drop_frames=True, vlm_sync=False,
     weights_dir='', work_dir='work', use_cpu=False,
     pipeline_mode='full',
     scene_mode='auto',
@@ -80,7 +80,8 @@ def overrides_from_settings(s):
                   rt=dict(pose_gate_norm_dist=float(s['pose_gate_norm_dist']) or None, queue_size=int(s['queue_size']),
                           alarm_show_sec=float(s['alarm_show_sec']), realtime=bool(s.get('realtime')),
                           limit_cpu_threads=bool(s.get('limit_cpu_threads')),
-                          drop_frames=bool(s.get('drop_frames', True))))
+                          drop_frames=bool(s.get('drop_frames', True)),
+                          vlm_sync=bool(s.get('vlm_sync', False))))
     _deep_merge(ov, legacy)
     if s.get('vlm_min_conf') not in (None, ''):
         ov['vlm_min_conf'] = float(s['vlm_min_conf'])
@@ -489,7 +490,7 @@ class PipelineRunner:
             frames, artifacts, scenes = dict(st.timeline), list(st.artifacts), list(st.scene_contours)
             alerts_ui = list(st.alerts)
         keep = ('pipeline_mode', 'scene_mode', 'max_frames', 'queue_size', 'pose_gate_norm_dist', 'vlm_backend', 'vlm_n_images',
-                'vlm_max_side', 'vlm_max_new_tokens', 'map_image', 'tuning')
+                'vlm_max_side', 'vlm_max_new_tokens', 'map_image', 'vlm_sync', 'tuning')
         info = dict(id=rid, created=time.strftime('%Y-%m-%d %H:%M:%S'),
                     video=dict(name=v.get('name'), path=str(Path(video).resolve()), size_mb=size_mb, fps=v.get('fps'),
                                n_frames=v.get('n_frames'), width=v.get('width'), height=v.get('height'),

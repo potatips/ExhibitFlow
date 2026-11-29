@@ -105,6 +105,21 @@ class JobDispatcher:
         self._last_health_sig = sig
 
         now = time.time()
+        if health.get("online") and not was_online:
+            payload: dict[str, Any] = {}
+            saved_dc = self.store.get_setting("det_conf")
+            saved_vs = self.store.get_setting("vlm_sync")
+            if saved_dc is not None:
+                payload["det_conf"] = saved_dc
+            if saved_vs is not None:
+                payload["vlm_sync"] = bool(saved_vs)
+            if payload:
+                try:
+                    await self.gpu.set_config(payload)
+                    health.update({k: v for k, v in payload.items() if k == "vlm_sync"})
+                    self.store.set_setting("gpu_health", health)
+                except GPUClientError:
+                    pass
         if health.get("online"):
             if (not was_online) or (now - self._last_meta_refresh >= 30.0):
                 self._last_meta_refresh = now
@@ -386,21 +401,31 @@ class JobDispatcher:
 
             key = manifest.get("key") or gpu_status.get("key")
             files = manifest.get("files") or []
-            for item in files:
-                rel_path = str(item.get("rel_path") or "").lstrip("/")
-                if not rel_path:
-                    continue
-                dst_key = f"{prefix}/{rel_path}"
-                ok = await self.gpu.download_artifact_to_store(
-                    job_id=job_id,
-                    rel_path=rel_path,
-                    store=self.artifacts,
-                    dst_key=dst_key,
-                    is_site=is_site,
-                    content_type=item.get("content_type"),
-                )
-                if not ok:
-                    raise RuntimeError(f"Thiếu file artifact khi đồng bộ: {rel_path}")
+            archived_ok, archived_key = await self.gpu.download_artifacts_archive_to_store(
+                job_id=job_id, store=self.artifacts, prefix=prefix, is_site=is_site
+            )
+            if archived_ok:
+                key = archived_key or key
+            else:  # old worker without /artifacts-archive: bounded parallel per-file download
+                sem = asyncio.Semaphore(8)
+
+                async def _fetch(item: dict[str, Any]) -> None:
+                    rel_path = str(item.get("rel_path") or "").lstrip("/")
+                    if not rel_path:
+                        return
+                    async with sem:
+                        ok = await self.gpu.download_artifact_to_store(
+                            job_id=job_id,
+                            rel_path=rel_path,
+                            store=self.artifacts,
+                            dst_key=f"{prefix}/{rel_path}",
+                            is_site=is_site,
+                            content_type=item.get("content_type"),
+                        )
+                    if not ok:
+                        raise RuntimeError(f"Thiếu file artifact khi đồng bộ: {rel_path}")
+
+                await asyncio.gather(*[_fetch(i) for i in files])
 
             job = self.store.get_job(job_id) or {"job_id": job_id, "name": job_id}
             n_alerts, summary, resolved_key = self._ingest_results(

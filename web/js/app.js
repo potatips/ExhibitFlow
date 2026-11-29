@@ -392,7 +392,7 @@ const API={
         gpuCameOnline=syncGpuStatus(health.gpu);
         updateChipAndBanner(health);
       }
-      if(typeof showDetConf==='function')showDetConf(health);
+      if(typeof showDetConf==='function')showDetConf(health);if(typeof showVlmSync==='function')showVlmSync(health);
       connectGlobalSSE();
       if(stateChanged||forceRefresh){
         loadGpuConfig();
@@ -2110,6 +2110,15 @@ let detTimer=0;
 bindNum($('#detConf'),$('#detN'),v=>{if($('#detV'))$('#detV').textContent='';clearTimeout(detTimer);
   detTimer=setTimeout(async()=>{try{await postDetConf(v);logLine('Ngưỡng phát hiện người = '+v.toFixed(2))}catch(err){logLine('Không đặt được ngưỡng: '+err.message,true)}},400)},2);
 if($('#detReset'))$('#detReset').onclick=async()=>{try{await postDetConf(null);logLine('Ngưỡng phát hiện người về mặc định của engine.')}catch(err){logLine('Không đặt được ngưỡng: '+err.message,true)}};
+
+/* vlm_sync: bật = dừng luồng video chờ VLM trả lời từng đoạn (chính xác thời điểm nhưng chậm); mặc định tắt */
+function renderVlmSyncBtn(on){S.vlmSync=!!on;const b=$('#vlmSyncBtn');if(!b)return;b.setAttribute('aria-pressed',String(S.vlmSync));b.classList.toggle('pri',S.vlmSync);b.textContent=S.vlmSync?'Đang bật':'Đang tắt'}
+function showVlmSync(o){if(o&&typeof o==='object'&&typeof o.vlm_sync==='boolean')renderVlmSyncBtn(o.vlm_sync)}
+async function postVlmSync(v){const r=await(await API.f('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({vlm_sync:!!v})})).json();showVlmSync(r);return r}
+if($('#vlmSyncBtn'))$('#vlmSyncBtn').onclick=async()=>{const prev=!!S.vlmSync,next=!prev;renderVlmSyncBtn(next);
+  if(!API.ok)return;
+  try{await postVlmSync(next);logLine('Đồng bộ chờ VLM (vlm_sync): '+(S.vlmSync?'Bật':'Tắt'))}catch(err){renderVlmSyncBtn(prev);logLine('Không đặt được vlm_sync: '+err.message,true)}};
+renderVlmSyncBtn(false);
 
 const _gsb=$('#gpuSaveBtn');
 if(_gsb)_gsb.onclick=async()=>{

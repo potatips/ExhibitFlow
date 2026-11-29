@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
+import zipfile
 from pathlib import Path
 
 import httpx
@@ -16,6 +18,10 @@ from backend.app.artifacts import (
     validate_key,
 )
 from backend.app.config import Settings
+from backend.app.dispatcher import JobDispatcher
+from backend.app.gpu_client import GPUClient
+from backend.app.sse import EventBroker
+from backend.app.store import SQLiteStore
 
 
 @pytest.mark.parametrize(
@@ -163,3 +169,116 @@ def test_create_artifact_store_factory(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError):
         create_artifact_store(Settings(data_dir=tmp_path, artifact_store="unknown"))
+
+
+def _make_zip_bytes(entries: dict[str, bytes]) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, data in entries.items():
+            zf.writestr(name, data)
+    return buf.getvalue()
+
+
+def test_gpu_client_archive_download_and_zip_slip(tmp_path: Path) -> None:
+    good_zip = _make_zip_bytes(
+        {
+            "result.json": b'{"ok":true}',
+            "files/cam/vlm_inputs/t1/sheet.jpg": b"\xff\xd8\xff\xe0",
+        }
+    )
+    evil_zip = _make_zip_bytes({"../evil.txt": b"boom"})
+
+    async def _run() -> None:
+        store = LocalArtifactStore(tmp_path / "artifacts")
+
+        def good_handler(req: httpx.Request) -> httpx.Response:
+            if req.url.path == "/internal/jobs/j1/artifacts-archive":
+                return httpx.Response(
+                    200,
+                    content=good_zip,
+                    headers={"content-type": "application/zip", "x-artifact-key": "gallery_clip"},
+                )
+            return httpx.Response(404)
+
+        gpu = GPUClient(
+            base_url="http://gpu.test",
+            token="tok",
+            transport=httpx.MockTransport(good_handler),
+        )
+        try:
+            ok, art_key = await gpu.download_artifacts_archive_to_store("j1", store, "jobs/j1", is_site=False)
+            assert ok is True
+            assert art_key == "gallery_clip"
+            assert store.get_bytes("jobs/j1/result.json") == b'{"ok":true}'
+            assert store.get_bytes("jobs/j1/files/cam/vlm_inputs/t1/sheet.jpg") == b"\xff\xd8\xff\xe0"
+        finally:
+            await gpu.aclose()
+
+        def evil_handler(req: httpx.Request) -> httpx.Response:
+            if req.url.path == "/internal/jobs/j2/artifacts-archive":
+                return httpx.Response(200, content=evil_zip, headers={"content-type": "application/zip"})
+            return httpx.Response(404)
+
+        gpu_bad = GPUClient(
+            base_url="http://gpu.test",
+            token="tok",
+            transport=httpx.MockTransport(evil_handler),
+        )
+        try:
+            with pytest.raises(ValueError):
+                await gpu_bad.download_artifacts_archive_to_store("j2", store, "jobs/j2", is_site=False)
+            assert store.list_keys("jobs/j2/") == []
+        finally:
+            await gpu_bad.aclose()
+
+    asyncio.run(_run())
+
+
+def test_dispatcher_sync_job_artifacts_archive_fallback(tmp_path: Path) -> None:
+    files = {f"files/f{i}.txt": f"payload-{i}".encode() for i in range(12)}
+
+    async def _run() -> None:
+        settings = Settings(data_dir=tmp_path)
+        state = SQLiteStore(tmp_path / "db.sqlite3")
+        artifacts = LocalArtifactStore(tmp_path / "artifacts")
+        broker = EventBroker()
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            if req.url.path == "/internal/jobs/j-fallback/artifacts-archive":
+                return httpx.Response(404, json={"detail": "Not found"})
+            if req.url.path == "/internal/jobs/j-fallback/artifacts":
+                return httpx.Response(
+                    200,
+                    json={"files": [{"rel_path": k, "size": len(v)} for k, v in files.items()]},
+                )
+            prefix = "/internal/jobs/j-fallback/artifacts/"
+            if req.url.path.startswith(prefix):
+                rel = req.url.path[len(prefix) :]
+                if rel in files:
+                    return httpx.Response(200, content=files[rel])
+            return httpx.Response(404)
+
+        gpu = GPUClient(
+            base_url="http://gpu.test",
+            token="tok",
+            transport=httpx.MockTransport(handler),
+        )
+        disp = JobDispatcher(settings, state, artifacts, gpu, broker)
+        try:
+            state.create_job(
+                {
+                    "job_id": "j-fallback",
+                    "status": "running",
+                    "job_type": "single",
+                    "name": "cam1",
+                    "created_at": 1.0,
+                    "updated_at": 1.0,
+                }
+            )
+            await disp._sync_job_artifacts("j-fallback", is_site=False, gpu_status={"result": {"ok": True}})
+            for k, expected in files.items():
+                assert artifacts.get_bytes(f"jobs/j-fallback/{k}") == expected
+        finally:
+            await gpu.aclose()
+
+    asyncio.run(_run())

@@ -487,8 +487,9 @@ def _stage_fns(ctx):
         p.tracks = ctx.person_filter.filter_pre_pose(tracks, frame_idx=p.idx)
 
     gate = ctx.rt.get('pose_gate_norm_dist')
+    hand_gate = ctx.rt.get('hand_gate_norm_dist', 0.85)
 
-    def near_artifact(rec, dist):
+    def near_artifact_thr(rec, dist, thr):
         if dist is None:
             return False                      # không có hiện vật -> không thể có event chạm
         x1, y1, x2, y2 = rec['box']
@@ -496,18 +497,47 @@ def _stage_fns(ctx):
         xa, ya, xb, yb = max(0, int(x1)), max(0, int(y1)), min(W, int(math.ceil(x2))), min(H, int(math.ceil(y2)))
         if xb <= xa or yb <= ya:
             return False
-        return float(dist[ya:yb, xa:xb].min()) <= gate * max(y2 - y1, 1.0)
+        return float(dist[ya:yb, xa:xb].min()) <= thr * max(y2 - y1, 1.0)
+
+    def need_hand(rec, dist):
+        if rec.get('kp') is None:
+            return False
+        if hand_gate is None:
+            return True
+        if dist is None:
+            return False
+        kp, kc = rec.get('kp'), rec.get('kc')
+        bh = max(rec['box'][3] - rec['box'][1], 1.0)
+        H, W = dist.shape
+        conf_thr = CFG['pose_conf_thr']
+        confident_wrists = [
+            kp[w_idx]
+            for w_idx in WRIST_IDX.values()
+            if kc is not None and w_idx < len(kc) and kc[w_idx] >= conf_thr
+        ]
+        if confident_wrists:
+            max_d = (hand_gate + 0.20) * bh
+            for wx, wy in confident_wrists:
+                ix = max(0, min(W - 1, int(round(wx))))
+                iy = max(0, min(H - 1, int(round(wy))))
+                if float(dist[iy, ix]) <= max_d:
+                    return True
+            return False
+        return near_artifact_thr(rec, dist, hand_gate)
 
     def pose(p):
         dist = ctx.scene_at(p.idx)['dist']
-        recs = p.tracks if gate is None else [r for r in p.tracks if near_artifact(r, dist)]
+        recs = p.tracks if gate is None else [r for r in p.tracks if near_artifact_thr(r, dist, gate)]
         p.n_pose = len(recs)
         if recs:
             M.pose(p.native, recs, ctx.S)
         p.tracks = ctx.person_filter.filter_post_pose(p.tracks, posed_ids=[r['id'] for r in recs], frame_idx=p.idx)
 
     def hand(p):
-        M.hand(p.native, p.tracks, ctx.S)
+        dist = ctx.scene_at(p.idx)['dist']
+        h_recs = p.tracks if hand_gate is None else [r for r in p.tracks if need_hand(r, dist)]
+        if h_recs:
+            M.hand(p.native, h_recs, ctx.S)
         p.native = None    # giải phóng ảnh gốc (ring buffer đã giữ bản thu nhỏ)
 
     def interact(p):

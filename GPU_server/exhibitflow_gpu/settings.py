@@ -55,8 +55,8 @@ MODELS = dict(
                  ltc_ckpt='ltc_motion_mot17.pth', ltc_min_history=10,
                  dma_ckpt='dma_gbm_mot17.gbm', min_box_area=100, max_aspect=1.6,
                  keep_predicted_frames=8, attach_min_iou=0.30, attach_stable_min_iou=0.15,
-                 attach_stable_frames=10, predicted_score_decay=0.9),
-    pose=dict(backend='ultralytics_pose', device=GPU_A, weights='yolov8n-pose.pt', batch=True),
+                 attach_stable_frames=10, predicted_score_decay=0.9, reid_stride=2),
+    pose=dict(backend='ultralytics_pose', device=GPU_A, weights='yolov8n-pose.pt', batch=True, gpu_preproc=True, fp16=True),
     hand=dict(backend='rtmw', device='cuda' if N_GPU else 'cpu', mode='lightweight'),          # | dict(backend='none')
     segmenter=dict(backend='gdino_sam', device=GPU_A, fp16=True,
                    dino='openmmlab-community/mm_grounding_dino_large_all', sam='sam2.1_b.pt'),
@@ -72,6 +72,7 @@ RT = dict(
     drop_frames=True,
     queue_size=8,
     pose_gate_norm_dist=2.0,
+    hand_gate_norm_dist=0.85,
     artifact_person_filter=True,
     artifact_person_min_score=0.45,
     person_filter=dict(
@@ -143,7 +144,7 @@ RT = dict(
         max_center_dist_norm=2.0,
     ),
     stream_max_sec=1800.0,
-    vlm_sync=True,
+    vlm_sync=False,
     vlm_sync_timeout_s=180.0,
 )
 

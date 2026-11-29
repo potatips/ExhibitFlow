@@ -1730,6 +1730,18 @@ code {
   cursor: pointer;
 }
 
+.opt-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 16px;
+}
+
+.opt-row > label {
+  margin-bottom: 0;
+}
+
 .stack-inputs {
   display: flex;
   flex-direction: column;

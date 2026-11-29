@@ -7,14 +7,16 @@ import html
 import json
 import os
 import re
+import shutil
 import tempfile
+import zipfile
 from pathlib import Path
 from typing import Any, AsyncIterator
 from urllib.parse import quote
 
 import httpx
 
-from .artifacts.base import ArtifactStore
+from .artifacts.base import ArtifactStore, guess_content_type, validate_key
 
 
 class GPUClientError(RuntimeError):
@@ -449,6 +451,64 @@ class GPUClient:
         finally:
             if tmp_path is not None and tmp_path.exists():
                 tmp_path.unlink(missing_ok=True)
+
+    async def download_artifacts_archive_to_store(
+        self,
+        job_id: str,
+        store: ArtifactStore,
+        prefix: str,
+        is_site: bool = False,
+        concurrency: int = 8,
+    ) -> tuple[bool, str | None]:
+        """Download all artifacts as ONE zip and store each member under `prefix/`.
+
+        Returns (False, None) when the worker has no archive endpoint (old worker -> caller falls back).
+        """
+        kind = "site-jobs" if is_site else "jobs"
+        url = self._url(f"/internal/{kind}/{job_id}/artifacts-archive")
+        fd, tmp_name = tempfile.mkstemp(prefix="ef_arch_", suffix=".zip")
+        os.close(fd)
+        tmp_zip = Path(tmp_name)
+        try:
+            timeout = httpx.Timeout(connect=10.0, read=300.0, write=30.0, pool=10.0)
+            async with self._client.stream("GET", url, headers=self._headers(), timeout=timeout) as resp:
+                if resp.status_code == 404:
+                    return False, None
+                if resp.status_code >= 400:
+                    raise GPUClientError(resp.status_code, _extract_error(resp))
+                header_key = (resp.headers.get("x-artifact-key") or "").strip() or None
+                with tmp_zip.open("wb") as fh:
+                    async for chunk in resp.aiter_bytes(chunk_size=1 << 20):
+                        if chunk:
+                            fh.write(chunk)
+
+            with zipfile.ZipFile(tmp_zip, "r") as zf:
+                names = [i.filename for i in zf.infolist() if not i.is_dir()]
+            plan = []
+            for name in names:  # validate EVERYTHING first (zip-slip) before storing anything
+                rel = validate_key(name.lstrip("/"))
+                plan.append((name, validate_key(f"{prefix}/{rel}")))
+
+            sem = asyncio.Semaphore(max(1, concurrency))
+
+            def _store_one(member: str, dst_key: str) -> None:
+                fd2, tmp_member = tempfile.mkstemp(prefix="ef_mem_", suffix=".tmp")
+                tmp_path = Path(tmp_member)
+                try:
+                    with os.fdopen(fd2, "wb") as out, zipfile.ZipFile(tmp_zip, "r") as zf2, zf2.open(member) as src:
+                        shutil.copyfileobj(src, out, 1 << 20)
+                    store.put_file(dst_key, tmp_path, guess_content_type(dst_key))
+                finally:
+                    tmp_path.unlink(missing_ok=True)
+
+            async def _one(member: str, dst_key: str) -> None:
+                async with sem:
+                    await asyncio.to_thread(_store_one, member, dst_key)
+
+            await asyncio.gather(*[_one(m, k) for m, k in plan])
+            return True, header_key
+        finally:
+            tmp_zip.unlink(missing_ok=True)
 
     async def fetch_artifact_bytes(
         self, job_id: str, rel_path: str, is_site: bool = False

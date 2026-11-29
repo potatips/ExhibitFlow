@@ -400,6 +400,21 @@ def _profile_tracker(tr):
     _wrap_span(tr, '_fuse_reid', 'track.fuse_reid_total')          # gồm embedding_distance + dma_fuse
 
 
+def _has_close_boxes(tlbrs, pad_frac=0.15):
+    """True nếu có 2 box (nới pad_frac) chồng nhau: lúc đó phải chạy ReID đầy đủ để tránh đổi ID."""
+    a = np.asarray(tlbrs, np.float32).reshape(-1, 4)
+    if len(a) <= 1:
+        return False
+    w, h = a[:, 2] - a[:, 0], a[:, 3] - a[:, 1]
+    x1, y1 = a[:, 0] - pad_frac * w, a[:, 1] - pad_frac * h
+    x2, y2 = a[:, 2] + pad_frac * w, a[:, 3] + pad_frac * h
+    ox = np.minimum(x2[:, None], x2[None]) - np.maximum(x1[:, None], x1[None])
+    oy = np.minimum(y2[:, None], y2[None]) - np.maximum(y1[:, None], y1[None])
+    hit = (ox > 0) & (oy > 0)
+    np.fill_diagonal(hit, False)
+    return bool(hit.any())
+
+
 @register('tracker', 'bytetrack_dma_ltc')
 class ByteTrackDMALTC:
     """Tham số mặc định = `make track-video-full-torch` (tools/track_video_bench.py), tinh chỉnh giảm ID switch và giữ track dự đoán."""
@@ -409,7 +424,7 @@ class ByteTrackDMALTC:
                  ltc_ckpt='ltc_motion_mot17.pth', ltc_min_history=10, dma_ckpt='dma_gbm_mot17.gbm',
                  min_box_area=100, max_aspect=1.6, keep_predicted_frames=8,
                  attach_min_iou=0.30, attach_stable_min_iou=0.15, attach_stable_frames=10,
-                 predicted_score_decay=0.9, extra_args=None, **_):
+                 predicted_score_decay=0.9, extra_args=None, reid_stride=2, **_):
         ensure_tracker_repo()
         if with_reid:
             # reid_ckpt=None + osnet_x1_0 -> tải osnet_x1_0_imagenet (cấu hình notebook gốc)
@@ -440,6 +455,8 @@ class ByteTrackDMALTC:
         self.predicted_score_decay = float(predicted_score_decay)
         self._track_state = {}
         self.tracker = None
+        self.reid_stride = max(1, int(reid_stride))
+        self._crop_scale = 1.0
         print(f"    ByteTrack-DMA-LTC | ReID {reid_model if with_reid else 'off'} ({self.args.reid_model_path or '-'}) | "
               f"DMA {self.args.ml_weights} | LTC min_history={ltc_min_history} | "
               f"thresh={track_thresh} match={match_thresh} buffer={track_buffer} "
@@ -453,20 +470,55 @@ class ByteTrackDMALTC:
         self._track_state = {}
         _single_thread_gbm(self.tracker)
         _profile_tracker(self.tracker)
+        self._wrap_reid()
         for name, ok in (('DMA GBM', getattr(self.tracker, 'dma', None) is not None),
                          ('LTC motion', getattr(getattr(self.tracker, 'motion_predictor', None), 'enabled', False)),
                          ('ReID', getattr(self.tracker, 'reid_extractor', None) is not None or not self.args.with_reid)):
             if not ok:
                 print(f'    CẢNH BÁO: {name} không được nạp trong BYTETracker')
 
+    def _wrap_reid(self):
+        """Bỏ lần ReID thứ 2 (box điểm thấp, không dùng để ghép) và ReID ở frame 'yên tĩnh' (không mất track / người mới / chồng box)."""
+        tr = self.tracker
+        if not getattr(tr, 'with_reid', False) or getattr(tr, 'reid_extractor', None) is None:
+            return
+        orig = tr._extract_reid_features
+        seen = [-1]
+
+        def extract(frame, tlbrs):
+            n = len(tlbrs)
+            if n == 0 or frame is None:
+                return [None] * n
+            fid = tr.frame_id
+            if fid == seen[0]:
+                return [None] * n
+            seen[0] = fid
+            if self.reid_stride > 1:
+                n_active = sum(1 for t in tr.tracked_stracks if getattr(t, 'is_activated', False))
+                full = (fid % self.reid_stride == 1) or bool(tr.lost_stracks) or n != n_active or _has_close_boxes(tlbrs)
+                if not full:
+                    return [None] * n
+            if self._crop_scale != 1.0:
+                tlbrs = np.asarray(tlbrs, np.float32) * self._crop_scale
+            return orig(frame, tlbrs)
+        tr._extract_reid_features = extract
+
     def _valid_track_box(self, t):
         w, h = float(t.tlwh[2]), float(t.tlwh[3])
         return w * h > self.min_box_area and not (self.max_aspect and w / max(h, 1e-6) > self.max_aspect)
 
-    def update(self, dets, frame, native=None, S=1.0):
-        # như make: tracker (ReID cắt ảnh người) chạy trên ảnh gốc -> đổi box sang toạ độ ảnh gốc rồi đổi lại
-        img, s = (native, S) if native is not None else (frame, 1.0)
-        fh, fw = img.shape[:2]
+    def update(self, dets, frame, native=None, S=1.0, native_hw=None):
+        # box đổi sang toạ độ ảnh gốc (Kalman/LTC/DMA như cũ); ReID cắt người từ ảnh làm việc (nhỏ hơn) cho nhanh
+        if native is not None:
+            s, (fh, fw) = S, native.shape[:2]
+            img = frame if frame is not None else native
+        elif native_hw is not None:
+            s, (fh, fw) = S, native_hw
+            img = frame
+        else:
+            img, s = frame, 1.0
+            fh, fw = img.shape[:2]
+        self._crop_scale = img.shape[1] / float(fw)
         arr = np.array(dets, np.float32).reshape(-1, 5) if dets else np.empty((0, 5), np.float32)
         arr[:, :4] *= s
         with _span('track.update'):                       # ReID + LTC + DMA + gán ID
@@ -671,9 +723,14 @@ class RemoteTracker(_RemoteProc):
         self._call(('reset', float(fps)))
 
     def update(self, dets, frame, native=None, S=1.0):
-        img, s = (native, S) if native is not None else (frame, 1.0)
-        shape = self._put_image(img)
-        return self._call(('upd', shape, [list(map(float, d)) for d in dets] if dets else [], float(s), native is not None))
+        if native is not None and frame is not None:      # chỉ chép ảnh làm việc (nhỏ) qua shared memory
+            shape = self._put_image(frame)
+            mode, s, hw = 'work', float(S), tuple(native.shape[:2])
+        else:
+            img, s = (native, S) if native is not None else (frame, 1.0)
+            shape = self._put_image(img)
+            mode, s, hw = native is not None, float(s), None
+        return self._call(('upd', shape, [list(map(float, d)) for d in dets] if dets else [], s, mode, hw))
 
 
 @register('hand', 'rtmw_proc')
@@ -681,8 +738,8 @@ class RemoteHand(_RemoteProc):
     """RTMW hand ở tiến trình riêng. Giao diện giống RTMWHand (gọi như hàm: hand(native, recs, S))."""
     enabled = True
 
-    def __init__(self, startup_timeout=300, threads=1, **spec):
-        super().__init__('hand', dict(spec, backend='rtmw'), startup_timeout, threads)
+    def __init__(self, startup_timeout=300, threads=2, **spec):
+        super().__init__('hand', dict(spec, backend='rtmw', threads=threads), startup_timeout, threads)
 
     def __call__(self, native, recs, S):
         idx = [i for i, r in enumerate(recs) if r.get('kp') is not None]   # chỉ người đã có khung xương mới có bàn tay
@@ -701,7 +758,7 @@ class RemotePose(_RemoteProc):
     Giao diện giống UltralyticsPose (gọi như hàm: pose(native, recs, S)). Chỉ gửi box của từng người, nhận lại kp / kc / pose_crop / pose_box."""
 
     def __init__(self, startup_timeout=300, threads=4, **spec):
-        super().__init__('pose', dict(spec, backend='ultralytics_pose'), startup_timeout, threads)
+        super().__init__('pose', dict(spec, backend='ultralytics_pose', smooth=False), startup_timeout, threads)
         self._smoother = PoseSmoother()
 
     def reset_prof(self):
@@ -1061,15 +1118,19 @@ class _PoseBoxes:
         return len(self.xyxy)
 
 
+_POSE_W_BUCKETS = (320, 448, 640)     # chiều rộng canvas theo bậc: ít shape khác nhau, không phải pad vuông 640x640
+
+
 @register('pose', 'ultralytics_pose')
 class UltralyticsPose:
-    def __init__(self, weights='yolov8n-pose.pt', device=GPU_A, batch=True, wide_retry=None, gpu_preproc=False, imgsz=640, **_):
+    def __init__(self, weights='yolov8n-pose.pt', device=GPU_A, batch=True, wide_retry=None, gpu_preproc=False, imgsz=640, fp16=True, smooth=True, **_):
         from ultralytics import YOLO
         self.model = YOLO(str(resolve_weight(weights)))
         self.device, self.batch = device, batch
         self.wide = CFG['pose_wide_retry'] if wide_retry is None else wide_retry
         self.imgsz = int(imgsz)
-        self._smoother = PoseSmoother()
+        self._smooth = bool(smooth)
+        self._smoother = PoseSmoother() if self._smooth else None
         # gpu_preproc: letterbox + resize + chuẩn hoá + NMS chạy trên GPU thay vì ở CPU của Ultralytics (cv2.resize từng crop). Chiếm ~44% thời gian pose
         self.gpu_pp = bool(gpu_preproc and 'cuda' in str(device))
         if self.gpu_pp:
@@ -1080,6 +1141,9 @@ class UltralyticsPose:
             self._nms = _nms
             self.model.fuse()                           # giống Predictor của Ultralytics (gộp conv + BN)
             self._net = self.model.model.to(device).eval()
+            self._fp16 = bool(fp16)
+            if self._fp16:
+                self._net = self._net.half()
             self._kpt_shape = tuple(getattr(self._net, 'kpt_shape', (17, 3)))
             self._nc = len(getattr(self._net, 'names', {0: 'person'}))
             if getattr(self._net, 'end2end', False):    # model NMS-free (end2end) có đầu ra khác: dùng đường CPU của Ultralytics
@@ -1094,23 +1158,29 @@ class UltralyticsPose:
         nms = self._nms
         dev, sz = torch.device(self.device), self.imgsz
         with _span('pose.gpu_preprocess'):
-            canvas = torch.full((len(crops), 3, sz, sz), 114.0 / 255.0, device=dev)
-            meta = []
-            for i, c in enumerate(crops):
+            import math
+            dt = torch.float16 if self._fp16 else torch.float32
+            sc = []
+            for c in crops:
                 h, w = c.shape[:2]
                 r = min(sz / h, sz / w)
-                nw_, nh_ = int(round(w * r)), int(round(h * r))
-                top, left = int(round((sz - nh_) / 2 - 0.1)), int(round((sz - nw_) / 2 - 0.1))
-                t = torch.from_numpy(np.ascontiguousarray(c)).to(dev, non_blocking=True).permute(2, 0, 1).unsqueeze(0).float()
+                sc.append((c, r, int(round(w * r)), int(round(h * r)), w, h))
+            max_nw = max(x[2] for x in sc)
+            cw = next((k for k in _POSE_W_BUCKETS if k >= max_nw), int(math.ceil(max_nw / 32) * 32))
+            canvas = torch.full((len(crops), 3, sz, cw), 114.0 / 255.0, device=dev, dtype=dt)
+            meta = []
+            for i, (c, r, nw_, nh_, w, h) in enumerate(sc):
+                top, left = int(round((sz - nh_) / 2 - 0.1)), int(round((cw - nw_) / 2 - 0.1))
+                t = torch.from_numpy(np.ascontiguousarray(c)).to(dev, non_blocking=True).permute(2, 0, 1).unsqueeze(0).to(dt)
                 t = F.interpolate(t, size=(nh_, nw_), mode='bilinear', align_corners=False)
-                canvas[i, :, top:top + nh_, left:left + nw_] = t[0].flip(0) / 255.0        # BGR -> RGB
+                canvas[i, :, top:top + nh_, left:left + nw_] = t[0].flip(0) * (1.0 / 255.0)        # BGR -> RGB
                 meta.append((r, left, top, w, h))
         with _span('pose.gpu_forward_nms'), torch.inference_mode():                        # NMS có đồng bộ -> gồm thời gian GPU tính
-            preds = nms(self._net(canvas), 0.25, 0.7, nc=self._nc, max_det=300)
+            preds = nms(self._net(canvas), 0.25, 0.7, nc=self._nc, max_det=50)
         out = []
         with _span('pose.gpu_to_cpu'):
             for p, (r, left, top, w, h) in zip(preds, meta):
-                p = p.clone()
+                p = p.float().clone()          # FP16 -> FP32: toạ độ keypoint cần độ chính xác dưới pixel
                 p[:, [0, 2]] = ((p[:, [0, 2]] - left) / r).clamp_(0, w)
                 p[:, [1, 3]] = ((p[:, [1, 3]] - top) / r).clamp_(0, h)
                 k = p[:, 6:].view(len(p), *self._kpt_shape)
@@ -1139,7 +1209,8 @@ class UltralyticsPose:
             self._predict([np.zeros((256, 128, 3), np.uint8)] * 2)
 
     def reset_prof(self):
-        self._smoother.reset()
+        if self._smoother is not None:
+            self._smoother.reset()
 
     def _wide_retry(self, native, rec, kp_native, kc, S):
         nh, nw = native.shape[:2]
@@ -1204,7 +1275,8 @@ class UltralyticsPose:
                     kp_native, kc, rec['pose_crop'], rec['pose_box'] = wide
             rec['kp'] = (kp_native / S).tolist()
             rec['kc'] = np.asarray(kc).tolist()
-        self._smoother.update(recs)
+        if self._smoother is not None:
+            self._smoother.update(recs)
 
 
 def _hand_quality(kp_hand, kc_hand, conf_thr, min_diag_px):
@@ -1224,17 +1296,26 @@ class RTMWHand:
 
     BUCKETS = (1, 2, 4, 8, 16)       # kích thước lô cố định: onnxruntime CUDA dò thuật toán lại mỗi khi gặp shape mới
 
-    def __init__(self, mode='lightweight', device='cuda', require_gpu=False, batch=True, **_):
+    def __init__(self, mode='lightweight', device='cuda', require_gpu=False, batch=True, threads=2, **_):
         import onnxruntime as ort
         from rtmlib import Wholebody
         self.batch = bool(batch)         # True: gom crop của mọi người trong frame thành 1 lượt chạy model (nhanh hơn nhiều)
         want_gpu = 'cuda' in str(device)
         if want_gpu and hasattr(ort, 'preload_dlls'):
             try:
-                ort.preload_dlls()          # nạp CUDA/cuDNN từ gói nvidia-* (onnxruntime-gpu[cuda,cudnn])
+                ort.preload_dlls(cuda=True, cudnn=True)  # nạp CUDA/cuDNN từ gói nvidia-* (onnxruntime-gpu[cuda,cudnn])
+            except TypeError:
+                try:
+                    ort.preload_dlls()
+                except Exception as e:
+                    print(f'    onnxruntime preload_dlls lỗi: {e}')
             except Exception as e:
                 print(f'    onnxruntime preload_dlls lỗi: {e}')
-        self.pose_model = Wholebody(mode=mode, backend='onnxruntime', device='cuda' if want_gpu else 'cpu').pose_model
+        try:
+            self.pose_model = self._build_pose_model(mode, device, want_gpu, threads)
+        except Exception as e:           # không dựng trực tiếp được -> dùng Wholebody mặc định của rtmlib
+            print(f'    RTMW dựng trực tiếp lỗi ({type(e).__name__}: {e}) -> dùng Wholebody')
+            self.pose_model = Wholebody(mode=mode, backend='onnxruntime', device='cuda' if want_gpu else 'cpu').pose_model
         sess = getattr(self.pose_model, 'session', None)
         providers = sess.get_providers() if sess is not None else []
         self.on_gpu = bool(providers) and providers[0] == 'CUDAExecutionProvider'
@@ -1246,6 +1327,28 @@ class RTMWHand:
             if require_gpu:
                 raise RuntimeError(msg)
             print('    !!! ' + msg)
+
+    @staticmethod
+    def _build_pose_model(mode, device, want_gpu, threads):
+        """Chỉ nạp RTMPose (bỏ YOLOX của Wholebody không dùng) và dùng cuDNN HEURISTIC thay cho EXHAUSTIVE (dò thuật toán gây khựng ~200ms)."""
+        import onnxruntime as ort
+        from rtmlib import RTMPose, Wholebody
+        from rtmlib.tools.base import download_checkpoint
+        cfg = Wholebody.MODE[mode]
+        path = cfg['pose'] if os.path.exists(cfg['pose']) else download_checkpoint(cfg['pose'])
+        so = ort.SessionOptions()
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        so.intra_op_num_threads = max(2, int(threads or 2))
+        providers = ['CPUExecutionProvider']
+        if want_gpu:
+            dev_id = int(str(device).split(':')[-1]) if ':' in str(device) else 0
+            providers = [('CUDAExecutionProvider', {'device_id': dev_id, 'cudnn_conv_algo_search': 'HEURISTIC'}), 'CPUExecutionProvider']
+        sess = ort.InferenceSession(path, sess_options=so, providers=providers)
+        pm = RTMPose.__new__(RTMPose)
+        pm.session, pm.onnx_model, pm.model_input_size = sess, path, cfg['pose_input_size']
+        pm.mean, pm.std = (123.675, 116.28, 103.53), (58.395, 57.12, 57.375)
+        pm.backend, pm.device, pm.to_openpose = 'onnxruntime', ('cuda' if want_gpu else 'cpu'), False
+        return pm
 
     def warmup(self):
         img = np.zeros((256, 192, 3), np.uint8)
@@ -1346,7 +1449,8 @@ class RTMWWholebodyPose(RTMWHand):
         self._smoother = PoseSmoother()
 
     def reset_prof(self):
-        self._smoother.reset()
+        if self._smoother is not None:
+            self._smoother.reset()
 
     def __call__(self, native, recs, S):
         nh, nw = native.shape[:2]

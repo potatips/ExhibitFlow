@@ -259,6 +259,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         det_conf = cached_gpu.get("det_conf") if cached_gpu.get("online") else saved_det_conf
         det_default = float(cached_gpu.get("det_conf_default") or 0.01)
         det_effective = det_default if det_conf is None else float(det_conf)
+        saved_vlm_sync = store.get_setting("vlm_sync")
+        if cached_gpu.get("online") and "vlm_sync" in cached_gpu:
+            vlm_sync = bool(cached_gpu["vlm_sync"])
+        else:
+            vlm_sync = bool(saved_vlm_sync) if saved_vlm_sync is not None else False
         gpu_block = {
             "online": bool(cached_gpu.get("online")),
             "ready": compute_gpu_ready(cached_gpu),
@@ -278,6 +283,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "det_conf": det_conf,
             "det_conf_default": det_default,
             "det_conf_effective": det_effective,
+            "vlm_sync": vlm_sync,
             "queue_length": store.queue_length(),
             "store": store_kind,
             "artifact_store": cfg.artifact_store,
@@ -339,9 +345,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         gpu.configure(new_url, new_token)
         gpu_health = await dispatcher.probe_health_once()
         saved_det_conf = store.get_setting("det_conf")
-        if gpu_health.get("online") and saved_det_conf is not None:
+        saved_vlm_sync = store.get_setting("vlm_sync")
+        sync_payload: dict[str, Any] = {}
+        if saved_det_conf is not None:
+            sync_payload["det_conf"] = saved_det_conf
+        if saved_vlm_sync is not None:
+            sync_payload["vlm_sync"] = bool(saved_vlm_sync)
+        if gpu_health.get("online") and sync_payload:
             try:
-                await gpu.set_config({"det_conf": saved_det_conf})
+                await gpu.set_config(sync_payload)
                 gpu_health = await dispatcher.probe_health_once()
             except GPUClientError:
                 pass
@@ -358,32 +370,53 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             body = await request.json()
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(400, "Body phải là JSON") from exc
-        raw_val = body.get("det_conf") if isinstance(body, dict) else None
-        parsed: float | None = None
-        if raw_val is not None:
-            if isinstance(raw_val, bool):
-                raise HTTPException(400, "det_conf phải nằm trong [0.001, 0.99] hoặc null")
-            try:
-                c = float(raw_val)
-            except (TypeError, ValueError) as exc:
-                raise HTTPException(400, "det_conf phải nằm trong [0.001, 0.99] hoặc null") from exc
-            if not (0.001 <= c <= 0.99):
-                raise HTTPException(400, "det_conf phải nằm trong [0.001, 0.99] hoặc null")
-            parsed = c
+        if not isinstance(body, dict):
+            raise HTTPException(400, "Body phải là JSON")
+        forward: dict[str, Any] = {}
+        parsed: float | None = store.get_setting("det_conf")
+        if "det_conf" in body:
+            raw_val = body["det_conf"]
+            parsed = None
+            if raw_val is not None:
+                if isinstance(raw_val, bool):
+                    raise HTTPException(400, "det_conf phải nằm trong [0.001, 0.99] hoặc null")
+                try:
+                    c = float(raw_val)
+                except (TypeError, ValueError) as exc:
+                    raise HTTPException(400, "det_conf phải nằm trong [0.001, 0.99] hoặc null") from exc
+                if not (0.001 <= c <= 0.99):
+                    raise HTTPException(400, "det_conf phải nằm trong [0.001, 0.99] hoặc null")
+                parsed = c
+            store.set_setting("det_conf", parsed)
+            forward["det_conf"] = parsed
+        saved_vs = store.get_setting("vlm_sync")
+        vlm_sync = bool(saved_vs) if saved_vs is not None else False
+        if "vlm_sync" in body:
+            if not isinstance(body["vlm_sync"], bool):
+                raise HTTPException(400, "vlm_sync phải là boolean")
+            vlm_sync = body["vlm_sync"]
+            store.set_setting("vlm_sync", vlm_sync)
+            forward["vlm_sync"] = vlm_sync
 
-        store.set_setting("det_conf", parsed)
         applied_now = False
         det_default = 0.01
         det_effective = det_default if parsed is None else parsed
-        if gpu.base_url:
+        if gpu.base_url and forward:
             try:
-                res = await gpu.set_config({"det_conf": parsed})
+                res = await gpu.set_config(forward)
                 applied_now = bool(res.get("applied_now"))
                 det_default = float(res.get("det_conf_default") or 0.01)
                 det_effective = float(res.get("det_conf_effective") or det_effective)
+                vlm_sync = bool(res.get("vlm_sync", vlm_sync))
                 gpu_health = store.get_setting("gpu_health")
                 if isinstance(gpu_health, dict):
-                    gpu_health = {**gpu_health, "det_conf": parsed, "det_conf_default": det_default, "det_conf_effective": det_effective}
+                    gpu_health = {
+                        **gpu_health,
+                        "det_conf": parsed,
+                        "det_conf_default": det_default,
+                        "det_conf_effective": det_effective,
+                        "vlm_sync": vlm_sync,
+                    }
                     store.set_setting("gpu_health", gpu_health)
             except GPUClientError:
                 applied_now = False
@@ -391,6 +424,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "det_conf": parsed,
             "det_conf_default": det_default,
             "det_conf_effective": det_effective,
+            "vlm_sync": vlm_sync,
             "applied_now": applied_now,
         }
 

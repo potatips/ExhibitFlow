@@ -8,9 +8,11 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import urllib.parse
 import urllib.request
 import uuid
+import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Optional
@@ -28,6 +30,7 @@ from fastapi import (
 )
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
+from starlette.background import BackgroundTask
 
 from .auth import require_gpu_token, resolve_token, verify_ws_token
 from .demo import DemoRuntime
@@ -151,6 +154,39 @@ def _source_roots() -> list[Path]:
         ["/workspace", "/kaggle/input", "/kaggle/working", "/content", str(PKG_DIR)]
     )
     return [Path(p).resolve() for p in raw.split(os.pathsep) if p]
+
+
+_STORED_EXTS = {".mp4", ".jpg", ".jpeg", ".png", ".webp", ".avi", ".mov", ".mkv", ".webm", ".npz", ".gz", ".zip"}
+
+
+def _unlink_quiet(p: Path) -> None:
+    try:
+        p.unlink()
+    except OSError:
+        pass
+
+
+def _archive_response(key: str, files: list, resolver: Any, filename: str) -> FileResponse:
+    """Gói toàn bộ artifact vào 1 file zip (1 request thay vì hàng trăm)."""
+    fd, tmp_name = tempfile.mkstemp(prefix="ef_artifacts_", suffix=".zip")
+    os.close(fd)
+    tmp = Path(tmp_name)
+    try:
+        with zipfile.ZipFile(tmp, "w", allowZip64=True) as zf:
+            for item in files:
+                rel = str(item.get("rel_path") or "").lstrip("/")
+                src = resolver(rel) if rel else None
+                if src is None or not Path(src).is_file():
+                    continue
+                stored = Path(src).suffix.lower() in _STORED_EXTS
+                zf.write(src, arcname=rel, compress_type=zipfile.ZIP_STORED if stored else zipfile.ZIP_DEFLATED,
+                         compresslevel=None if stored else 1)
+    except BaseException:
+        _unlink_quiet(tmp)
+        raise
+    return FileResponse(tmp, media_type="application/zip", filename=filename,
+                        headers={"X-Artifact-Key": str(key or ""), "Cache-Control": "no-store"},
+                        background=BackgroundTask(_unlink_quiet, tmp))
 
 
 def create_worker_app(
@@ -304,6 +340,7 @@ def create_worker_app(
             "det_conf": h.get("det_conf"),
             "det_conf_default": h.get("det_conf_default", 0.01),
             "det_conf_effective": h.get("det_conf_effective", 0.01 if h.get("det_conf") is None else h.get("det_conf")),
+            "vlm_sync": bool(h.get("vlm_sync", False)),
             "capabilities": {
                 "single_cam": True,
                 "multi_cam": True,
@@ -318,14 +355,23 @@ def create_worker_app(
             body = await request.json()
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(400, "Body phải là JSON") from exc
-        v = body.get("det_conf") if isinstance(body, dict) else None
-        if v is not None:
-            parsed = _parse_det_conf(v)
-            if parsed is None:
-                raise HTTPException(400, "det_conf phải nằm trong [0.001, 0.99] hoặc null")
-        else:
+        if not isinstance(body, dict):
+            raise HTTPException(400, "Body phải là JSON object")
+        res: dict = {**runtime.det_conf_state(), "applied_now": True}
+        if "det_conf" in body:
+            v = body["det_conf"]
             parsed = None
-        return runtime.set_det_conf(parsed)
+            if v is not None:
+                parsed = _parse_det_conf(v)
+                if parsed is None:
+                    raise HTTPException(400, "det_conf phải nằm trong [0.001, 0.99] hoặc null")
+            res = runtime.set_det_conf(parsed)
+        if "vlm_sync" in body:
+            if not isinstance(body["vlm_sync"], bool):
+                raise HTTPException(400, "vlm_sync phải là boolean")
+            res2 = runtime.set_vlm_sync(body["vlm_sync"])
+            res = {**res, **res2, "applied_now": bool(res.get("applied_now", True)) and bool(res2.get("applied_now", True))}
+        return res
 
     @app.get("/internal/system", dependencies=auth_dep)
     def system():
@@ -478,6 +524,14 @@ def create_worker_app(
         key, _base, files = res
         return {"job_id": job_id, "key": key, "files": files}
 
+    @app.get("/internal/jobs/{job_id}/artifacts-archive", dependencies=auth_dep)
+    def job_artifacts_archive(job_id: str):
+        res = runtime.list_job_artifacts(job_id)
+        if res is None:
+            raise HTTPException(404, "Job not found")
+        key, _base, files = res
+        return _archive_response(key, files, lambda rel: runtime.resolve_job_artifact(job_id, rel), f"{job_id}.zip")
+
     @app.get("/internal/jobs/{job_id}/artifacts/{rel_path:path}", dependencies=auth_dep)
     def download_job_artifact(job_id: str, rel_path: str):
         try:
@@ -574,6 +628,14 @@ def create_worker_app(
             raise HTTPException(404, "Site job not found")
         key, _base, files = res
         return {"job_id": job_id, "key": key, "files": files}
+
+    @app.get("/internal/site-jobs/{job_id}/artifacts-archive", dependencies=auth_dep)
+    def site_artifacts_archive(job_id: str):
+        res = runtime.list_site_artifacts(job_id)
+        if res is None:
+            raise HTTPException(404, "Site job not found")
+        key, _base, files = res
+        return _archive_response(key, files, lambda rel: runtime.resolve_site_artifact(job_id, rel), f"{job_id}.zip")
 
     @app.get("/internal/site-jobs/{job_id}/artifacts/{rel_path:path}", dependencies=auth_dep)
     def download_site_artifact(job_id: str, rel_path: str):

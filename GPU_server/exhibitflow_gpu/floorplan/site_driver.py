@@ -206,6 +206,11 @@ def ensure_person_models(weights):
 def repo_pipeline(dataset, out, weights, frames, device):
     import cv2
     ensure_structural_models()
+    try:
+        from exhibitflow_gpu.floorplan._repo_patch import patch_structural_backends
+    except ImportError:
+        from _repo_patch import patch_structural_backends
+    patch_structural_backends(device)
     from main import build
     from src.map_builder import draw_floorplan
     from src.observations import collect

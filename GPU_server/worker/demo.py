@@ -394,6 +394,7 @@ class DemoRuntime:
         (self.root / "uploads").mkdir(parents=True, exist_ok=True)
         self.mode = mode or "full"
         self.det_conf = det_conf
+        self.vlm_sync = False
         self._lock = threading.RLock()
         self._jobs: dict[str, dict[str, Any]] = {}
         self._site_jobs: dict[str, dict[str, Any]] = {}
@@ -406,7 +407,12 @@ class DemoRuntime:
             "det_conf": self.det_conf,
             "det_conf_default": 0.01,
             "det_conf_effective": 0.01 if self.det_conf is None else self.det_conf,
+            "vlm_sync": bool(self.vlm_sync),
         }
+
+    def set_vlm_sync(self, enabled: bool) -> dict[str, Any]:
+        self.vlm_sync = bool(enabled)
+        return {**self.det_conf_state(), "applied_now": True}
 
     def set_det_conf(self, conf: Optional[float]) -> dict[str, Any]:
         self.det_conf = conf
