@@ -65,7 +65,7 @@ jobs:
           node --check web/js/exhibits.js
           node --check web/js/heatmap.js
           node --check web/js/app.js
-          node --test web/tests/heatmap.test.js web/tests/museum_analytics.test.js web/tests/errors.test.js web/tests/exhibits.test.js web/tests/playback.test.js web/tests/settings_html.test.js
+          node --test web/tests/heatmap.test.js web/tests/museum_analytics.test.js web/tests/errors.test.js web/tests/exhibits.test.js web/tests/playback.test.js web/tests/settings_html.test.js web/tests/layout.test.js
       - name: Validate docker-compose configuration
         run: docker compose config -q
       - name: Verify CPU Backend & GPU Demo Docker images build cleanly

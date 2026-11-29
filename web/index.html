@@ -255,16 +255,6 @@
       <div class="mapwrap"><canvas id="mapHeat"></canvas></div>
       <p class="mpinfo" id="infoHeat"></p>
     </div>
-
-    <div class="card sheet exstats" id="exStats" hidden>
-      <div class="panel-head">
-        <h3>Dừng chân theo hiện vật</h3>
-        <button class="btn sm" id="exCsv" type="button">Xuất CSV</button>
-      </div>
-      <div class="exwrap"><table><thead><tr><th>Hiện vật</th><th>Khách dừng</th><th class="num">Tổng</th><th class="num">TB/khách</th><th>Mức chú ý</th></tr></thead><tbody id="exRows"></tbody></table></div>
-      <p class="exnone" id="exNone"></p>
-      <p class="mpinfo" id="exNote"></p>
-    </div>
   </section>
 
   <!-- Nhật ký & Kiểm duyệt -->
@@ -273,24 +263,8 @@
     <p>Xem lại các lượt phân tích đã lưu và duyệt cảnh báo hành vi từ mô hình VLM</p>
   </div>
 
-  <div class="card ledger" id="jobsCard">
-    <div class="panel-head">
-      <h3>Lịch sử phân tích</h3>
-      <div class="panel-controls">
-        <div class="filters seg-track" id="jobsFilters">
-          <button type="button" class="tg on" data-jf="all">Tất cả</button>
-          <button type="button" class="tg" data-jf="done">Hoàn tất</button>
-          <button type="button" class="tg" data-jf="active">Đang chạy / Hàng đợi</button>
-          <button type="button" class="tg" data-jf="error">Lỗi</button>
-        </div>
-        <button type="button" class="btn sm" id="jobsRefreshBtn">Làm mới</button>
-      </div>
-    </div>
-    <div class="jobs-table-wrap" id="jobsList"></div>
-  </div>
-
   <div class="grid2">
-    <div class="card ledger">
+    <div class="card ledger" id="alertsCard">
       <div class="panel-head">
         <h3>Cảnh báo hành vi</h3>
         <div class="panel-controls">
@@ -313,6 +287,32 @@
       </div>
       <div class="alerts" id="alerts"></div>
     </div>
+
+    <div class="card sheet exstats" id="exStats" hidden>
+      <div class="panel-head">
+        <h3>Dừng chân theo hiện vật</h3>
+        <button class="btn sm" id="exCsv" type="button">Xuất CSV</button>
+      </div>
+      <div class="exwrap"><table><thead><tr><th>Hiện vật</th><th>Khách dừng</th><th class="num">Tổng</th><th class="num">TB/khách</th><th>Mức chú ý</th></tr></thead><tbody id="exRows"></tbody></table></div>
+      <p class="exnone" id="exNone"></p>
+      <p class="mpinfo" id="exNote"></p>
+    </div>
+  </div>
+
+  <div class="card ledger" id="jobsCard">
+    <div class="panel-head">
+      <h3>Lịch sử phân tích</h3>
+      <div class="panel-controls">
+        <div class="filters seg-track" id="jobsFilters">
+          <button type="button" class="tg on" data-jf="all">Tất cả</button>
+          <button type="button" class="tg" data-jf="done">Hoàn tất</button>
+          <button type="button" class="tg" data-jf="active">Đang chạy / Hàng đợi</button>
+          <button type="button" class="tg" data-jf="error">Lỗi</button>
+        </div>
+        <button type="button" class="btn sm" id="jobsRefreshBtn">Làm mới</button>
+      </div>
+    </div>
+    <div class="jobs-table-wrap" id="jobsList"></div>
   </div>
 </section>
 

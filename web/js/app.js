@@ -36,21 +36,53 @@ function makeMock(D=60){
 }
 
 /* ---------- Thống kê dừng chân theo hiện vật (cho quản lý trưng bày; không liên quan cảnh báo) ---------- */
+const MAP_EX_OPTS={reach:0.12,still:0.03,minStop:1.0};
+function exMetaById(){
+  const m=new Map();
+  for(const a of (DATA&&DATA.arts)||[])m.set(a.id,a);
+  return m;
+}
 function exData(){
-  if(typeof SITEDATA==='undefined'||!SITEDATA||S.running||!SITEDATA.exhibits||!SITEDATA.exhibits.length)return null;
-  return SITEDATA.exStats||(SITEDATA.exStats=EFExhibits.stats(SITEDATA.frames,SITEDATA.exhibits));
+  if(S.running&&S.progress<100)return null;
+  if(typeof SITEDATA!=='undefined'&&SITEDATA&&SITEDATA.exhibits&&SITEDATA.exhibits.length){
+    const stats=SITEDATA.exStats||(SITEDATA.exStats=EFExhibits.stats(SITEDATA.frames,SITEDATA.exhibits));
+    return{stats,isMetric:true,duration:SITEDATA.duration||0};
+  }
+  if(typeof MAP!=='undefined'&&MAP&&MAP.keys&&MAP.keys.length&&MAP.arts&&MAP.arts.length){
+    if(!MAP.exStats){
+      const frames=(MAP.series&&MAP.series.frames)||MAP.keys.map(k=>({t:k/MAP.fps,people:MAP.frames[k].map(q=>({id:q[0],x:q[1],y:q[2]}))}));
+      const meta=exMetaById();
+      const exhibits=MAP.arts.map(a=>{const m=meta.get(a.id);return{id:a.id,label:a.label||(m&&m.name)||'',pedestal:a.pedestal!=null?!!a.pedestal:!!(m&&m.pedestal),x:a.x,y:a.y}});
+      MAP.exStats=EFExhibits.stats(frames,exhibits,MAP_EX_OPTS);
+    }
+    const dur=MAP.keys.length?(MAP.keys[MAP.keys.length-1]/Math.max(MAP.fps||25,1)):(D||0);
+    return{stats:MAP.exStats,isMetric:false,duration:dur};
+  }
+  if(DATA&&!DATA.real&&S.loaded&&DATA.arts&&DATA.arts.length&&DATA.tracks&&DATA.tracks.length){
+    if(!DATA.exStats){
+      const dt=.5,frames=[];
+      for(let t=0;t<=D+1e-6;t+=dt)frames.push({t:+t.toFixed(3),people:activeAt(t).map(p=>({id:p.id,x:p.fx,y:p.fy}))});
+      const exhibits=DATA.arts.map(a=>({id:a.id,label:a.name||'',pedestal:!!a.pedestal,x:a.fx,y:a.fy}));
+      DATA.exStats=EFExhibits.stats(frames,exhibits,MAP_EX_OPTS);
+    }
+    return{stats:DATA.exStats,isMetric:false,duration:D||0};
+  }
+  return null;
 }
 function renderExStats(){
   const box=$('#exStats');if(!box)return;
-  const d=exData();box.hidden=!d;if(!d)return;
+  const info=exData();box.hidden=!info;if(!info)return;
+  const {stats:d,isMetric,duration}=info;
   $('#exRows').innerHTML=d.rows.filter(r=>r.totalSec).map(r=>`<tr><td><b>#${r.id}</b><small>${esc(EFExhibits.kind(r))}</small></td><td>${r.visitors.length} · ${Math.round(r.share*100)}%<small>${r.visitors.map(v=>'#'+v).join(', ')}</small></td><td class="num">${r.totalSec.toFixed(1)} s</td><td class="num">${r.avgSec.toFixed(1)} s</td><td>${EFExhibits.level(r,d.rows)}</td></tr>`).join('');
   const none=d.rows.filter(r=>!r.totalSec).map(r=>'#'+r.id);
   if(!d.rows.some(r=>r.totalSec))$('#exRows').innerHTML='<tr class="none"><td colspan="5">Chưa có khách nào dừng trước hiện vật.</td></tr>';
   $('#exNone').textContent=none.length?`Chưa ai dừng (${none.length} hiện vật): ${none.join(', ')}`:'';
-  $('#exNote').textContent=`Ước tính từ vị trí trên map: khách đứng yên trong ${EFExhibits.REACH} m trước hiện vật từ ${EFExhibits.MIN_STOP} giây (không biết hướng nhìn) · ${d.visitors} khách, video ${(SITEDATA.duration||0).toFixed(0)} s.`;
+  const scopeDesc=isMetric?`trong ${EFExhibits.REACH} m trước hiện vật`:`quanh hiện vật trên map 2D`;
+  $('#exNote').textContent=`Ước tính từ vị trí trên map: khách đứng yên ${scopeDesc} từ ${EFExhibits.MIN_STOP} giây (không biết hướng nhìn) · ${d.visitors} khách, video ${duration.toFixed(0)} s.`;
 }
 if($('#exCsv'))$('#exCsv').onclick=()=>{
-  const d=exData();if(!d)return;
+  const info=exData();if(!info)return;
+  const d=info.stats;
   const rows=[['hien_vat','loai','so_khach_dung','khach','ti_le_khach','tong_giay','trung_binh_giay','muc_chu_y'],
     ...d.rows.map(r=>[r.id,EFExhibits.kind(r),r.visitors.length,r.visitors.join(' '),r.share.toFixed(2),r.totalSec.toFixed(1),r.avgSec.toFixed(1),EFExhibits.level(r,d.rows)])];
   const csv='\ufeff'+rows.map(r=>r.map(v=>'"'+String(v).replace(/"/g,'""')+'"').join(',')).join('\n');
@@ -645,7 +677,7 @@ const noisyLog=l=>/\d+%\||it\/s|s\/it|^Fetching \d+ files|\[\d+:\d+<|[█▏▎�
 function stageLine(j,seen){const n=(j.stages||[]).length,i=j.stage;if(j.status==='running'&&n&&i>=0&&i<n&&!seen.has('s'+i)){seen.add('s'+i);logLine(`[${i+1}/${n}] ${j.stages[i]}`)}}
 function logLine(m,isErr){const el=$('#srcmsg');el.textContent=m;el.className='srcmsg'+((isErr||/^(LỖI|Chưa|Camera chưa)/.test(m))?' err':'')}
 function setStatus(t){$('#vstat').textContent=t}
-function setBusy(b){S.running=b;$('#modeSel').classList.toggle('lock',b);$('#runBtn').disabled=b;$('#stopBtn').disabled=!b;$('#uploadBtn').disabled=b;$('#src').disabled=b;$('#camSel').disabled=b;$('#camUrl').disabled=b;if(b)$('#runBtn').textContent='Đang chạy…';else applySourceUI();if(typeof renderCalBox==='function')renderCalBox()}
+function setBusy(b){S.running=b;$('#modeSel').classList.toggle('lock',b);$('#runBtn').disabled=b;$('#stopBtn').disabled=!b;$('#uploadBtn').disabled=b;$('#src').disabled=b;$('#camSel').disabled=b;$('#camUrl').disabled=b;if(b)$('#runBtn').textContent='Đang chạy…';else{applySourceUI();if(typeof renderExStats==='function')renderExStats()}if(typeof renderCalBox==='function')renderCalBox()}
 
 /* ---------- System status ---------- */
 let SYS=null;const sim={cpu:6,ram:2.4,gpu:0,vram:.3};
@@ -789,7 +821,7 @@ function loadData(data,videoURL,opts={}){
 function resetData(){resetMap();hideLive();S.liveSim=false;DATA=EMPTY;D=60;derive();S.loaded=false;S.t=0;document.body.classList.remove('real');$('#map').hidden=false;$('#mapNote').hidden=true;renderAll()}
 
 /* ---------- Map 2D thật (multicam-2d-floorplan-tracker qua backend): ảnh map + vị trí người / hiện vật ---------- */
-const MAP0=()=>({ver:-1,img:null,people:[],arts:[],frames:null,keys:null,fps:25,shown:0,hist:[],flagged:new Map(),series:null,part:null,heat:null,analytics:null});
+const MAP0=()=>({ver:-1,img:null,people:[],arts:[],frames:null,keys:null,fps:25,shown:0,hist:[],flagged:new Map(),series:null,part:null,heat:null,analytics:null,exStats:null});
 let MAP=MAP0();
 function resetMap(){MAP=MAP0();if(typeof SITEDATA!=='undefined')SITEDATA=null}
 async function pollMap(id,alive,full){
@@ -800,7 +832,7 @@ async function pollMap(id,alive,full){
     if(!full&&d.frame>=0){const t=d.frame/MAP.fps,last=MAP.hist[MAP.hist.length-1];
       if(!last||t>last.t){MAP.hist.push({t,people:MAP.people.map(p=>({id:p.id,x:p.x,y:p.y}))});
         for(const p of MAP.people)if(p.state==='alert'&&!MAP.flagged.has(p.id))MAP.flagged.set(p.id,{id:p.id,behavior:'stealing',start:t})}}
-    if(full&&d.frames){MAP.frames=d.frames;MAP.keys=Object.keys(d.frames).map(Number).sort((a,b)=>a-b);MAP.series=null;MAP.part=null;MAP.heat=null;MAP.analytics=null;if(typeof renderAnalytics==='function')renderAnalytics()}
+    if(full&&d.frames){MAP.frames=d.frames;MAP.keys=Object.keys(d.frames).map(Number).sort((a,b)=>a-b);MAP.series=null;MAP.part=null;MAP.heat=null;MAP.analytics=null;MAP.exStats=null;if(typeof renderAnalytics==='function')renderAnalytics();if(typeof renderExStats==='function')renderExStats()}
   }catch{}}
 async function mapLoop(id,alive){while(alive()){await pollMap(id,alive,false);await sleep(1000)}}
 function mapScene(t){

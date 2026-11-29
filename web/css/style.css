@@ -1438,6 +1438,22 @@ select.txt {
 }
 
 .grid2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  margin-top: 16px;
+  align-items: start;
+}
+
+.grid2:has(#exStats[hidden]) {
+  grid-template-columns: 1fr;
+}
+
+#alertsCard {
+  min-width: 0;
+}
+
+#jobsCard {
   margin-top: 16px;
 }
 
@@ -1842,6 +1858,7 @@ input[type="range"] {
 
 @media (max-width: 960px) {
   .mappanels,
+  .grid2,
   .setgrid {
     grid-template-columns: 1fr;
   }
@@ -2136,7 +2153,6 @@ input[type="range"] {
 }
 
 .exstats {
-  grid-column: 2;
   min-width: 0;
 }
 .exstats[hidden] {
