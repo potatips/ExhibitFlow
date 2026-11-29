@@ -227,7 +227,7 @@ function drawMap(c,o){
 /* ===================== Dashboard ===================== */
 const CFG=window.EF_CONFIG||{demo:false};
 const S={t:0,playing:false,speed:1,videoURL:null,file:null,filter:'all',loaded:false,running:false,cancel:false,jobId:null,
-  progress:0,srcName:'',layers:{boxes:true,skel:false,labels:true,art:false},mlayers:{trails:true,zones:true,heat:false,all:false},mapTab:'events',heatMode:'presence'};
+  progress:0,srcName:'',liveStream:false,layers:{boxes:true,skel:false,labels:true,art:false},mlayers:{trails:true,zones:true,heat:false,all:false},mapTab:'events',heatMode:'presence'};
 const vid=$('#vid');
 let LIVE=null;
 let JOBS_FILTER='all';
@@ -896,13 +896,46 @@ async function runDemo(){
     for(let k=0;k<subs.length;k++){if(S.cancel)return stopped();logLine('  '+subs[k]);S.progress=(i+(k+1)/subs.length)/DEMO_STEPS.length*95;renderKpis();await sleep(450)}}
   if(S.cancel)return stopped();
   S.progress=100;loadData(makeMock(dur),S.videoURL,{name:S.file?S.file.name:'Dữ liệu mẫu'});setStatus('Hoàn tất (dữ liệu mẫu)');logLine('Hoàn tất.')}
+async function attachLiveStream(streamPath,snapPath,isAlive){
+  const img=$('#liveimg');let mjpegFailed=false;
+  const framesPoll=async()=>{
+    while(isAlive()&&mjpegFailed){
+      try{const u=await blobUrl(snapPath);if(u&&isAlive()){const old=img.src;img.src=u;if(old&&old.startsWith('blob:'))URL.revokeObjectURL(old)}}catch{}
+      await sleep(120);
+    }
+  };
+  img.onerror=()=>{
+    if(!mjpegFailed&&isAlive()){
+      mjpegFailed=true;
+      framesPoll();
+    }
+  };
+  img.src=await API.mediaUrl(streamPath);
+}
+async function resolveJobVideoURL(id,liveOnly){
+  if(liveOnly&&S.file)return URL.createObjectURL(S.file);
+  const url=await API.mediaUrl(`/api/jobs/${id}/video`);
+  if(!liveOnly)return url;
+  try{const r=await fetch(url,{headers:{Range:'bytes=0-0'}});if(r.ok||r.status===206)return url}catch{}
+  return null;
+}
 async function runLive(src){
+  const liveOnly=!!S.liveStream;
   const fd=new FormData();if(S.file)fd.append('video',S.file);else fd.append('source',src);
-  fd.append('options',JSON.stringify({conf:+$('#conf').value}));
-  setStatus('Đang gửi yêu cầu');logLine(S.file?'Tải video lên backend…':'Gửi đường dẫn / URL tới backend…');
+  fd.append('options',JSON.stringify({conf:+$('#conf').value,render_live:!liveOnly}));
+  setStatus(liveOnly?'Live: đang khởi động':'Đang gửi yêu cầu');logLine(S.file?'Tải video lên backend…':'Gửi đường dẫn / URL tới backend…');
   const resSubmit=await(await API.f('/api/jobs',{method:'POST',body:fd})).json();
   const id=resSubmit.job_id;S.jobId=id;const seen=new Set();let key=null;
-  resetMap();mapLoop(id,()=>S.running&&S.jobId===id);
+  let stop=false,mine=null;
+  resetMap();
+  if(liveOnly){
+    prepareLiveView(S.file?S.file.name:(src.split(/[\/]/).pop()||'Video trực tiếp'));
+    LIVE={id,after:0,meta:null,banner:null};mine=LIVE;
+    mapLoop(id,()=>!stop&&LIVE===mine);
+    attachLiveStream(`/api/jobs/${id}/live/stream`,`/api/jobs/${id}/live`,()=>!stop&&LIVE===mine);
+  }else{
+    mapLoop(id,()=>S.running&&S.jobId===id);
+  }
 
   let jobSSE=null;let lastJobData=null;
   if(typeof EventSource!=='undefined'){
@@ -910,13 +943,14 @@ async function runLive(src){
       jobSSE=new EventSource(await API.mediaUrl('/api/jobs/'+id+'/events'));
       jobSSE.addEventListener('status',e=>{try{lastJobData=JSON.parse(e.data)}catch{}});
       jobSSE.addEventListener('job_update',e=>{try{lastJobData=JSON.parse(e.data)}catch{}});
+      if(liveOnly)jobSSE.addEventListener('live',e=>{try{const le=JSON.parse(e.data);if(le&&LIVE===mine)applyLive(le)}catch{}});
       jobSSE.addEventListener('done',e=>{try{lastJobData=JSON.parse(e.data)}catch{}});
     }catch{}
   }
 
   try{
     for(;;){
-      if(S.cancel){if(jobSSE)jobSSE.close();await API.cancel(id);return stopped()}
+      if(S.cancel){if(jobSSE)jobSSE.close();await API.cancel(id);stop=true;if(liveOnly)LIVE=null;return stopped()}
       let j=lastJobData;
       if(!j||(j.status!=='done'&&j.status!=='error'&&j.status!=='cancelled')){
         try{j=await API.job(id)}catch{}
@@ -927,7 +961,7 @@ async function runLive(src){
           logLine(`Đang xếp hàng (#${j.queue_position||1}) chờ GPU…`);
           S.progress=5;renderKpis();
         }else if(j.status==='running'){
-          setStatus('Đang chạy');
+          setStatus(liveOnly&&j.stage>=3?'LIVE · đang xử lý':'Đang chạy');
           S.progress=(Math.max(0,j.stage)+(j.progress||0))/((j.stages&&j.stages.length)||5)*100;
           stageLine(j,seen);renderKpis();
         }else if(j.status==='syncing'){
@@ -939,15 +973,21 @@ async function runLive(src){
         }else if(j.status==='error'){
           throw new Error(j.error||'Xử lý thất bại');
         }else if(j.status==='cancelled'){
-          return stopped();
+          stop=true;if(liveOnly)LIVE=null;return stopped();
         }
       }
-      await sleep(1500);
+      if(liveOnly&&mine){
+        let le=null;try{le=await(await API.f(`/api/jobs/${id}/live/events?after=${mine.after}`)).json()}catch{}
+        if(le&&LIVE===mine)applyLive(le);
+        await sleep(900);
+      }else{
+        await sleep(1500);
+      }
     }
-  }finally{
-    if(jobSSE)jobSSE.close();
-  }
+  }catch(e){stop=true;if(liveOnly)LIVE=null;throw e}
+  finally{if(jobSSE)jobSSE.close()}
 
+  stop=true;if(liveOnly)LIVE=null;
   const res=await API.result(id);
   let savedAlerts=[];
   try{
@@ -964,7 +1004,7 @@ async function runLive(src){
     else if(e.task)imgs[e.event_id]=await API.blob(id,`files/${key}/vlm_inputs/${e.task}/sheet.jpg`);
   }));
 
-  const videoURL=await API.mediaUrl(`/api/jobs/${id}/video`);
+  const videoURL=await resolveJobVideoURL(id,liveOnly);
   S.progress=100;
   await pollMap(id,()=>true,true);
   const dataObj=fromResult(res,e=>imgs[e.event_id]);
@@ -974,7 +1014,7 @@ async function runLive(src){
     if(a&&a.img_url&&!imgs[e.id])e.img=await API.mediaUrl(a.img_url);
   }));
 
-  loadData(dataObj,videoURL,{liveVideo:true,name:S.file?S.file.name:(src.split(/[\/]/).pop()||undefined)});
+  loadData(dataObj,videoURL,{liveVideo:!liveOnly,name:S.file?S.file.name:(src.split(/[\/]/).pop()||undefined)});
   setStatus('Hoàn tất');logLine('Hoàn tất.');
   if(typeof loadJobs==='function')loadJobs();
   return true;
@@ -1017,20 +1057,8 @@ async function runRealtime(src,cam){
   const id=resSubmit.job_id;S.jobId=id;
   prepareLiveView(cam?camChoice().name:(S.file?S.file.name:src));LIVE={id,after:0,meta:null,banner:null};const mine=LIVE;resetMap();mapLoop(id,()=>LIVE===mine);
 
-  let stop=false;const img=$('#liveimg');let mjpegFailed=false;
-  img.src=await API.mediaUrl(`/api/jobs/${id}/live/stream`);
-  img.onerror=()=>{
-    if(!mjpegFailed&&!stop&&LIVE===mine){
-      mjpegFailed=true;
-      framesPoll();
-    }
-  };
-  const framesPoll=async()=>{
-    while(!stop&&LIVE===mine&&mjpegFailed){
-      try{const u=await API.blob(id,'live');if(u&&LIVE===mine){const old=img.src;img.src=u;if(old&&old.startsWith('blob:'))URL.revokeObjectURL(old)}}catch{}
-      await sleep(120);
-    }
-  };
+  let stop=false;
+  attachLiveStream(`/api/jobs/${id}/live/stream`,`/api/jobs/${id}/live`,()=>!stop&&LIVE===mine);
 
   let jobSSE=null;let lastJobData=null;
   if(typeof EventSource!=='undefined'){
@@ -1132,7 +1160,7 @@ async function startAnalysis(){
     if(API.isReady()&&!cam&&S.mode==='batch'&&S.files.length>=1&&($('#siteSel').value||calOn()))await runSite(S.files,$('#siteSel').value||'__custom__');
     else if(API.isReady()&&!cam&&S.mode==='batch'&&S.files.length>1)await runMulti(S.files);
     else if(API.isReady())await(S.mode==='rt'?runRealtime(src,cam):runLive(src));
-    else if(CFG.demo)await(S.mode==='rt'?runDemoRealtime(cam):runDemo());
+    else if(CFG.demo)await((S.mode==='rt'||S.liveStream)?runDemoRealtime(cam):runDemo());
     else{setStatus('Mất kết nối');logLine('Chưa kết nối Backend. Vào Cài đặt để nhập URL máy chủ, hoặc bật "Chạy trực tiếp trên máy chủ backend" nếu trang được mở từ chính server.')}
   }catch(err){console.error(err);resetMap();hideLive();logLine(EFErr.friendly(err),true);setStatus('Xin thử lại')}
   finally{setBusy(false);autoPlay();pollSystem()}}
@@ -1211,8 +1239,9 @@ async function runSite(files,siteId){
   else map.forEach(m=>fd.append(m.cam,m.file));
   logLine(map.map(m=>`${site.labels[m.cam]||m.cam} ← ${m.file.name}`).join(' · '));setStatus('Ghép camera');
   const id=(await(await API.f('/api/site-jobs',{method:'POST',body:fd})).json()).job_id;S.jobId=id;
+  let siteLive=null,siteStop=false;
   try{for(;;){
-    if(S.cancel){resetMap();logLine('Đã dừng. Server vẫn xử lý xong lượt ghép hiện tại.');return stopped()}
+    if(S.cancel){siteStop=true;if(LIVE===siteLive)LIVE=null;resetMap();logLine('Đã dừng. Server vẫn xử lý xong lượt ghép hiện tại.');return stopped()}
     const j=await(await API.f('/api/site-jobs/'+id)).json();
     if(j.status==='queued'){
       setStatus(`Hàng đợi (#${j.queue_position||1})`);
@@ -1221,15 +1250,21 @@ async function runSite(files,siteId){
       setStatus('Đang đồng bộ');
       logLine('Đang đồng bộ kết quả ghép camera…');
     }else if(j.status==='running'){
-      setStatus('Ghép camera');
+      setStatus(S.liveStream&&j.stage>=2?'LIVE · đang phân tích camera':'Ghép camera');
       const stageFrac=(j.stage===2&&j.progress!=null)?(2+j.progress):(j.stage+.5);
       S.progress=stageFrac/(j.stages&&j.stages.length?j.stages.length:3)*100;renderKpis();
       if(j.stages&&j.stages[j.stage])logLine(`[${j.stage+1}/${j.stages.length}] ${j.stages[j.stage]}`);
+      if(S.liveStream&&j.stage>=2&&!siteLive){
+        prepareLiveView(site.name);LIVE={id,after:0,meta:null,banner:null};siteLive=LIVE;
+        attachLiveStream(`/api/site-jobs/${id}/live/stream`,`/api/site-jobs/${id}/live`,()=>!siteStop&&LIVE===siteLive);
+      }
+      if(siteLive&&j.stage===2&&$('#rthud'))$('#rthud').textContent=`LIVE · đang phân tích sự kiện (${Math.round((j.progress||0)*100)}%)`;
     }
     if(j.status==='error')throw new Error(j.error);
     if(j.status==='done')break;
     await sleep(1500)}
-  }catch(err){resetMap();throw err}
+  }catch(err){siteStop=true;if(LIVE===siteLive)LIVE=null;resetMap();throw err}
+  siteStop=true;if(LIVE===siteLive)LIVE=null;
   const res=await(await API.f(`/api/site-jobs/${id}/result`)).json();
   await setSiteData(res,id);
   const dur=res.frames.length/(res.fps||1);
@@ -2073,6 +2108,11 @@ if($('#vlmSyncBtn'))$('#vlmSyncBtn').onclick=async()=>{const prev=!!S.vlmSync,ne
   if(!API.ok)return;
   try{await postVlmSync(next);logLine('Đồng bộ chờ VLM (vlm_sync): '+(S.vlmSync?'Bật':'Tắt'))}catch(err){renderVlmSyncBtn(prev);logLine('Không đặt được vlm_sync: '+err.message,true)}};
 renderVlmSyncBtn(false);
+
+/* liveStream: bật = xử lý tới đâu stream trực tiếp khung hình (kèm bbox, ID, cảnh báo) ra màn hình tới đó */
+function renderLiveModeBtn(on){S.liveStream=!!on;const b=$('#liveModeBtn');if(!b)return;b.setAttribute('aria-pressed',String(S.liveStream));b.classList.toggle('pri',S.liveStream);b.textContent=S.liveStream?'Đang bật':'Đang tắt'}
+if($('#liveModeBtn'))$('#liveModeBtn').onclick=()=>{const next=!S.liveStream;renderLiveModeBtn(next);try{localStorage.setItem('ef_live_stream',next?'1':'0')}catch{}logLine('Hiển thị trực tiếp khi xử lý (Live): '+(next?'Bật':'Tắt'))};
+renderLiveModeBtn((()=>{try{return localStorage.getItem('ef_live_stream')==='1'}catch{return false}})());
 
 const _gsb=$('#gpuSaveBtn');
 if(_gsb)_gsb.onclick=async()=>{

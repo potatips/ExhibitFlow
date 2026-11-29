@@ -88,6 +88,8 @@ def test_auth_enforced_on_internal_routes(client: TestClient) -> None:
     assert client.post("/internal/camera/session").status_code == 401
     assert client.get("/internal/jobs/any/artifacts-archive").status_code == 401
     assert client.get("/internal/site-jobs/any/artifacts-archive").status_code == 401
+    assert client.get("/internal/site-jobs/any/live").status_code == 401
+    assert client.get("/internal/site-jobs/any/live/stream").status_code == 401
 
 
 def test_health_system_schema_and_sites(client: TestClient) -> None:
@@ -350,3 +352,17 @@ def test_multi_job_e2e(client: TestClient) -> None:
 
     results = client.get(f"/internal/multi-jobs/{mid}/results", headers=HEADERS).json()
     assert len(results) == 2
+
+
+def test_single_job_render_live_false_streams_frames(client: TestClient) -> None:
+    mp4 = minimal_mp4_bytes()
+    r = client.post(
+        "/internal/jobs",
+        headers=HEADERS,
+        files={"video": ("clip.mp4", mp4, "video/mp4")},
+        data={"options": json.dumps({"demo_duration_s": 0.25, "render_live": False})},
+    )
+    assert r.status_code == 200
+    job_id = r.json()["job_id"]
+    final = _wait_job_done(client, job_id)
+    assert final["status"] == "done"

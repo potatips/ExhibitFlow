@@ -947,6 +947,13 @@ class DemoRuntime:
         target = _safe_rel_path(job_dir, rel_path)
         return target if target.is_file() else None
 
+    def get_site_live_frame_with_seq(self, job_id: str) -> tuple[int, Optional[bytes], str]:
+        with self._lock:
+            j = self._site_jobs.get(job_id)
+            if j is None:
+                return -1, None, "error"
+            return -1, None, j["status"]
+
     # ---- Calibrated Site Jobs ----
     def submit_site_job(
         self,
@@ -1177,6 +1184,13 @@ class DemoRuntime:
             job_dir = j["job_dir"]
         target = _safe_rel_path(job_dir, rel_path)
         return target if target.is_file() else None
+
+    def get_site_live_frame_with_seq(self, job_id: str) -> tuple[int, Optional[bytes], str]:
+        with self._lock:
+            j = self._site_jobs.get(job_id)
+            if j is None:
+                return -1, None, "error"
+            return -1, None, j["status"]
 
     # ---- Multi Jobs ----
     def submit_multi_job(self, cams: list[dict[str, Any]], options: dict[str, Any]) -> dict[str, Any]:

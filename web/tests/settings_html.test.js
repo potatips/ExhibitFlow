@@ -12,6 +12,8 @@ test("settings view has vlmSync toggle off by default and no section notes", () 
 
   assert.match(sec, /id=["']vlmSyncBtn["']/);
   assert.match(sec, /id=["']vlmSyncBtn["'][^>]*aria-pressed=["']false["']/);
+  assert.match(sec, /id=["']liveModeBtn["']/);
+  assert.match(sec, /id=["']liveModeBtn["'][^>]*aria-pressed=["']false["']/);
   assert.doesNotMatch(sec, /class=["'][^"']*\bnote\b[^"']*["']/);
 
   const headMatch = sec.match(/<div class=["'][^"']*sec-head-top[^"']*["'][^>]*>([\s\S]*?)<\/div>/);

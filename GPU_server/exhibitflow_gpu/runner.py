@@ -37,7 +37,7 @@ DEFAULT_SETTINGS = dict(
     pose_gpu_preproc=True,
     pose_process=False,
     tracker_process=False,
-    realtime=False, drop_frames=True, vlm_sync=False,
+    realtime=False, drop_frames=True, vlm_sync=False, render_live=True,
     weights_dir='', work_dir='work', use_cpu=False,
     pipeline_mode='full',
     scene_mode='auto',
@@ -81,7 +81,8 @@ def overrides_from_settings(s):
                           alarm_show_sec=float(s['alarm_show_sec']), realtime=bool(s.get('realtime')),
                           limit_cpu_threads=bool(s.get('limit_cpu_threads')),
                           drop_frames=bool(s.get('drop_frames', True)),
-                          vlm_sync=bool(s.get('vlm_sync', False))))
+                          vlm_sync=bool(s.get('vlm_sync', False)),
+                          render_live=bool(s.get('render_live', True))))
     _deep_merge(ov, legacy)
     if s.get('vlm_min_conf') not in (None, ''):
         ov['vlm_min_conf'] = float(s['vlm_min_conf'])

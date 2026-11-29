@@ -60,6 +60,7 @@ PIPE_OPTS = {
     "queue_size": int,
     "pose_gate_norm_dist": float,
     "vlm_sync": bool,
+    "render_live": bool,
     "multi_parallel": bool,
     "multi_max_parallel": int,
     "tuning": _tuning.validate_tuning,
@@ -180,7 +181,7 @@ class RealRuntime:
             orig_run_video = svc.run_video
 
             def _run_video_with_live(*a, **k):
-                svc.RT["render_live"] = True
+                svc.RT["render_live"] = bool(self.state.settings.get("render_live", True))
                 if _apply_det_conf(self.runner, self.det_conf):
                     self.state.log(f"Detector conf = {self.det_conf}")
                 return orig_run_video(*a, **k)
@@ -391,7 +392,15 @@ class RealRuntime:
             from exhibitflow_gpu import settings as efs
 
             efs.RT["stream_max_sec"] = max(10.0, float(options.get("camera_max_min") or 30) * 60)
-        self.state.save_settings(dict(pipe, realtime=realtime, make_map=MAKE_MAP, map_image="auto"))
+        self.state.save_settings(
+            dict(
+                pipe,
+                realtime=realtime,
+                render_live=bool(options.get("render_live", pipe.get("render_live", True))),
+                make_map=MAKE_MAP,
+                map_image="auto",
+            )
+        )
         self.runner.start(str(video_path))
         self._jobs[job_id] = {
             "id": job_id,
@@ -479,6 +488,15 @@ class RealRuntime:
             return r["seq"], r["jpg"], r["st"]
         with self.state.lock:
             return self.state.frame_seq, self.state.frame_jpeg, self.state.status
+
+    def get_site_live_frame_with_seq(self, job_id: str) -> tuple[int, Optional[bytes], str]:
+        j = self._site_jobs.get(job_id)
+        if j is None:
+            return -1, None, "error"
+        if j.get("stage") == 2 and j["status"] == "running" and self.runner.running():
+            with self.state.lock:
+                return self.state.frame_seq, self.state.frame_jpeg, j["status"]
+        return -1, None, j["status"]
 
     def _art_boxes(self, j: dict[str, Any]) -> list[dict[str, Any]]:
         vi = self._vinfo_of(j)

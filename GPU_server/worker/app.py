@@ -450,25 +450,12 @@ def create_worker_app(
             raise HTTPException(404, "Job not found")
         return res
 
-    @app.get("/internal/jobs/{job_id}/live", dependencies=auth_dep)
-    def live_frame(job_id: str):
-        if runtime.get_job(job_id) is None:
-            raise HTTPException(404, "Job not found")
-        jpg = runtime.get_live_frame(job_id)
-        if jpg is None:
-            raise HTTPException(404, "No live frame available yet")
-        return Response(jpg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
-
-    @app.get("/internal/jobs/{job_id}/live/stream", dependencies=auth_dep)
-    async def live_stream(job_id: str):
-        if runtime.get_job(job_id) is None:
-            raise HTTPException(404, "Job not found")
-
+    def _mjpeg_response(get_seq_fn):
         async def _gen():
             last_seq = -1
             idle = 0
             while True:
-                seq, jpg, status = runtime.get_live_frame_with_seq(job_id)
+                seq, jpg, status = get_seq_fn()
                 if jpg is not None and seq != last_seq:
                     last_seq = seq
                     idle = 0
@@ -490,6 +477,21 @@ def create_worker_app(
             media_type="multipart/x-mixed-replace; boundary=frame",
             headers={"Cache-Control": "no-store"},
         )
+
+    @app.get("/internal/jobs/{job_id}/live", dependencies=auth_dep)
+    def live_frame(job_id: str):
+        if runtime.get_job(job_id) is None:
+            raise HTTPException(404, "Job not found")
+        jpg = runtime.get_live_frame(job_id)
+        if jpg is None:
+            raise HTTPException(404, "No live frame available yet")
+        return Response(jpg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+    @app.get("/internal/jobs/{job_id}/live/stream", dependencies=auth_dep)
+    async def live_stream(job_id: str):
+        if runtime.get_job(job_id) is None:
+            raise HTTPException(404, "Job not found")
+        return _mjpeg_response(lambda: runtime.get_live_frame_with_seq(job_id))
 
     @app.get("/internal/jobs/{job_id}/live/events", dependencies=auth_dep)
     def live_events(job_id: str, after: int = 0):
@@ -620,6 +622,21 @@ def create_worker_app(
         if j is None:
             raise HTTPException(404, "Site job not found")
         return j
+
+    @app.get("/internal/site-jobs/{job_id}/live", dependencies=auth_dep)
+    def site_live_frame(job_id: str):
+        if runtime.get_site_job(job_id) is None:
+            raise HTTPException(404, "Site job not found")
+        _seq, jpg, _st = runtime.get_site_live_frame_with_seq(job_id)
+        if jpg is None:
+            raise HTTPException(404, "No live frame available yet")
+        return Response(jpg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+    @app.get("/internal/site-jobs/{job_id}/live/stream", dependencies=auth_dep)
+    async def site_live_stream(job_id: str):
+        if runtime.get_site_job(job_id) is None:
+            raise HTTPException(404, "Site job not found")
+        return _mjpeg_response(lambda: runtime.get_site_live_frame_with_seq(job_id))
 
     @app.get("/internal/site-jobs/{job_id}/artifacts", dependencies=auth_dep)
     def list_site_artifacts(job_id: str):

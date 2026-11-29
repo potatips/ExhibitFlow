@@ -368,11 +368,13 @@ class GPUClient:
             return None
 
     # ---- Live Frame, MJPEG, Events, Map ----
-    async def live_frame(self, job_id: str) -> bytes | None:
-        return await self._get_bytes(f"/internal/jobs/{job_id}/live", timeout=5.0)
+    async def live_frame(self, job_id: str, is_site: bool = False) -> bytes | None:
+        kind = "site-jobs" if is_site else "jobs"
+        return await self._get_bytes(f"/internal/{kind}/{job_id}/live", timeout=5.0)
 
-    async def stream_mjpeg(self, job_id: str) -> AsyncIterator[bytes]:
-        url = self._url(f"/internal/jobs/{job_id}/live/stream")
+    async def stream_mjpeg(self, job_id: str, is_site: bool = False) -> AsyncIterator[bytes]:
+        kind = "site-jobs" if is_site else "jobs"
+        url = self._url(f"/internal/{kind}/{job_id}/live/stream")
         timeout = httpx.Timeout(connect=5.0, read=60.0, write=10.0, pool=5.0)
         try:
             async with self._client.stream(

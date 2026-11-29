@@ -606,22 +606,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
-    @app.get("/api/jobs/{job_id}/live", dependencies=media_auth)
-    async def live_frame(job_id: str) -> Response:
+    async def _live_frame_response(job_id: str, is_site: bool = False) -> Response:
         job = _get_job_or_404(job_id)
         if job.get("status") != "running":
             raise HTTPException(404, "Job không ở trạng thái đang chạy")
-        jpg = await gpu.live_frame(job_id)
+        jpg = await gpu.live_frame(job_id, is_site=is_site)
         if not jpg:
             raise HTTPException(404, "Chưa có khung hình")
         return Response(jpg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
-    @app.get("/api/jobs/{job_id}/live/stream", dependencies=media_auth)
-    async def live_stream(job_id: str) -> StreamingResponse:
+    async def _live_stream_response(job_id: str, is_site: bool = False) -> StreamingResponse:
         _get_job_or_404(job_id)
 
         async def _proxy_stream():
-            deadline = time.monotonic() + 30.0
+            deadline = time.monotonic() + 60.0
             while time.monotonic() < deadline:
                 cur = store.get_job(job_id)
                 if cur is None or cur.get("status") in ("done", "error", "cancelled"):
@@ -629,7 +627,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if cur.get("status") == "running":
                     break
                 await asyncio.sleep(0.1)
-            async for chunk in gpu.stream_mjpeg(job_id):
+            async for chunk in gpu.stream_mjpeg(job_id, is_site=is_site):
                 yield chunk
 
         return StreamingResponse(
@@ -637,6 +635,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             media_type="multipart/x-mixed-replace; boundary=frame",
             headers={"Cache-Control": "no-store"},
         )
+
+    @app.get("/api/jobs/{job_id}/live", dependencies=media_auth)
+    async def live_frame(job_id: str) -> Response:
+        return await _live_frame_response(job_id, is_site=False)
+
+    @app.get("/api/jobs/{job_id}/live/stream", dependencies=media_auth)
+    async def live_stream(job_id: str) -> StreamingResponse:
+        return await _live_stream_response(job_id, is_site=False)
 
     @app.get("/api/jobs/{job_id}/live/events", dependencies=hdr_auth)
     async def live_events(job_id: str, after: int = 0) -> dict[str, Any]:
@@ -996,6 +1002,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if job.get("artifacts_synced") and artifacts.exists(key):
             return _serve_artifact(key)
         raise HTTPException(404, "Không có file")
+
+    @app.get("/api/site-jobs/{job_id}/live", dependencies=media_auth)
+    async def site_live_frame(job_id: str) -> Response:
+        job = _get_job_or_404(job_id)
+        if job.get("job_type") != "site":
+            raise HTTPException(404, "Không tìm thấy site-job này")
+        return await _live_frame_response(job_id, is_site=True)
+
+    @app.get("/api/site-jobs/{job_id}/live/stream", dependencies=media_auth)
+    async def site_live_stream(job_id: str) -> StreamingResponse:
+        job = _get_job_or_404(job_id)
+        if job.get("job_type") != "site":
+            raise HTTPException(404, "Không tìm thấy site-job này")
+        return await _live_stream_response(job_id, is_site=True)
 
     @app.get("/api/site-jobs/{job_id}/map", dependencies=media_auth)
     def site_job_map(job_id: str) -> Response:
