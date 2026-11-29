@@ -20,3 +20,10 @@ test("settings view has vlmSync toggle off by default and no section notes", () 
   assert.ok(headMatch, "Expected .sec-head-top block inside #v-set");
   assert.doesNotMatch(headMatch[1], /<p\b/);
 });
+
+test("live mode keeps render_live: true and uses rendered job video on completion", () => {
+  const appJs = fs.readFileSync(path.join(__dirname, "..", "js", "app.js"), "utf8");
+  assert.doesNotMatch(appJs, /render_live\s*:\s*!liveOnly/);
+  assert.match(appJs, /render_live\s*:\s*true/);
+  assert.match(appJs, /liveVideo\s*:\s*true/);
+});

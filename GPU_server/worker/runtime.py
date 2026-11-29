@@ -171,6 +171,7 @@ class RealRuntime:
                 "hand_batch": True,
                 "drop_frames": True,
                 "vlm_sync": False,
+                "render_live": True,
                 "pose_gpu_preproc": True,
             }
         )
@@ -181,7 +182,7 @@ class RealRuntime:
             orig_run_video = svc.run_video
 
             def _run_video_with_live(*a, **k):
-                svc.RT["render_live"] = bool(self.state.settings.get("render_live", True))
+                svc.RT["render_live"] = True
                 if _apply_det_conf(self.runner, self.det_conf):
                     self.state.log(f"Detector conf = {self.det_conf}")
                 return orig_run_video(*a, **k)
@@ -396,7 +397,7 @@ class RealRuntime:
             dict(
                 pipe,
                 realtime=realtime,
-                render_live=bool(options.get("render_live", pipe.get("render_live", True))),
+                render_live=True,
                 make_map=MAKE_MAP,
                 map_image="auto",
             )
@@ -740,6 +741,7 @@ class RealRuntime:
         self.state.save_settings(
             {
                 "realtime": False,
+                "render_live": True,
                 "make_map": False,
                 "map_image": "auto",
                 "max_frames": int(SITE_MAX_SECONDS * info["fps"]),
@@ -836,7 +838,7 @@ class RealRuntime:
                 got = site_parallel.run(
                     job["videos"],
                     self.state.root / "sites" / job["id"] / "cams",
-                    dict(self.state.settings, realtime=False, make_map=False, map_image="auto", max_frames=maxf),
+                    dict(self.state.settings, realtime=False, render_live=True, make_map=False, map_image="auto", max_frames=maxf),
                     args,
                     job["log"].append,
                     local=self.local,

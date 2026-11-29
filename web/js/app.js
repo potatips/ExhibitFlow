@@ -912,17 +912,13 @@ async function attachLiveStream(streamPath,snapPath,isAlive){
   };
   img.src=await API.mediaUrl(streamPath);
 }
-async function resolveJobVideoURL(id,liveOnly){
-  if(liveOnly&&S.file)return URL.createObjectURL(S.file);
-  const url=await API.mediaUrl(`/api/jobs/${id}/video`);
-  if(!liveOnly)return url;
-  try{const r=await fetch(url,{headers:{Range:'bytes=0-0'}});if(r.ok||r.status===206)return url}catch{}
-  return null;
+async function resolveJobVideoURL(id){
+  return API.mediaUrl(`/api/jobs/${id}/video`);
 }
 async function runLive(src){
   const liveOnly=!!S.liveStream;
   const fd=new FormData();if(S.file)fd.append('video',S.file);else fd.append('source',src);
-  fd.append('options',JSON.stringify({conf:+$('#conf').value,render_live:!liveOnly}));
+  fd.append('options',JSON.stringify({conf:+$('#conf').value,render_live:true}));
   setStatus(liveOnly?'Live: starting':'Submitting request');logLine(S.file?'Uploading video to backend…':'Sending path / URL to backend…');
   const resSubmit=await(await API.f('/api/jobs',{method:'POST',body:fd})).json();
   const id=resSubmit.job_id;S.jobId=id;const seen=new Set();let key=null;
@@ -1004,7 +1000,7 @@ async function runLive(src){
     else if(e.task)imgs[e.event_id]=await API.blob(id,`files/${key}/vlm_inputs/${e.task}/sheet.jpg`);
   }));
 
-  const videoURL=await resolveJobVideoURL(id,liveOnly);
+  const videoURL=await resolveJobVideoURL(id);
   S.progress=100;
   await pollMap(id,()=>true,true);
   const dataObj=fromResult(res,e=>imgs[e.event_id]);
@@ -1014,7 +1010,7 @@ async function runLive(src){
     if(a&&a.img_url&&!imgs[e.id])e.img=await API.mediaUrl(a.img_url);
   }));
 
-  loadData(dataObj,videoURL,{liveVideo:!liveOnly,name:S.file?S.file.name:(src.split(/[\/]/).pop()||undefined)});
+  loadData(dataObj,videoURL,{liveVideo:true,name:S.file?S.file.name:(src.split(/[\/]/).pop()||undefined)});
   setStatus('Completed');logLine('Completed.');
   if(typeof loadJobs==='function')loadJobs();
   return true;
