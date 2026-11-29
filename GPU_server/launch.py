@@ -500,7 +500,19 @@ def main() -> None:
 
     procs: list[subprocess.Popen[Any]] = []
     stop_ev = threading.Event()
-    atexit.register(lambda: [_stop_proc_tree(p, wait_s=2.0) for p in reversed(procs)])
+
+    def _cleanup_all() -> None:
+        stop_ev.set()
+        for p in reversed(procs):
+            _stop_proc_tree(p, wait_s=2.5)
+
+    atexit.register(_cleanup_all)
+
+    def _on_sigterm(_signum: int, _frame: Any) -> None:
+        _cleanup_all()
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
 
     if port_in_use(args.port):
         new_port = free_port()

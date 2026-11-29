@@ -9,6 +9,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import atexit
 import io
 import json
 import os
@@ -16,6 +17,7 @@ import platform
 import re
 import secrets
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -44,6 +46,116 @@ def free_port(host: str = "127.0.0.1") -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind((host, 0))
         return int(sock.getsockname()[1])
+
+
+def _stop_proc_tree(proc: subprocess.Popen[Any] | None, wait_s: float = 1.5) -> None:
+    """Terminate a spawned process and its process group cleanly, killing if still alive."""
+    if proc is None or proc.poll() is not None:
+        return
+    used_pg = False
+    if os.name != "nt":
+        try:
+            pgid = os.getpgid(proc.pid)
+            if pgid == proc.pid:
+                os.killpg(pgid, signal.SIGTERM)
+                used_pg = True
+        except OSError:
+            pass
+    if not used_pg:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=wait_s)
+    except subprocess.TimeoutExpired:
+        if used_pg and os.name != "nt":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        try:
+            proc.kill()
+            proc.wait(timeout=2.0)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def cleanup_stale_backend(port: int) -> list[int]:
+    """Kill stale/suspended ExhibitFlow backend & tunnel processes holding `port` on Linux."""
+    proc_root = Path("/proc")
+    if os.name == "nt" or not proc_root.is_dir():
+        return []
+
+    me = os.getpid()
+    parent = os.getppid()
+    port_str = str(port)
+    target_url = f"http://127.0.0.1:{port_str}"
+    targets: dict[int, int] = {}  # pid -> ppid
+
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid in (me, parent):
+            continue
+        try:
+            raw = (entry / "cmdline").read_bytes()
+            args = [a for a in raw.decode("utf-8", errors="replace").split("\x00") if a]
+            if not args:
+                continue
+            stat_parts = (entry / "stat").read_text(encoding="utf-8", errors="replace").rsplit(")", 1)[-1].split()
+            ppid = int(stat_parts[1]) if len(stat_parts) > 1 else 0
+        except OSError:
+            continue
+
+        is_uvicorn = (
+            "uvicorn" in args
+            and "app.main:app" in args
+            and any(args[i] == "--port" and i + 1 < len(args) and args[i + 1] == port_str for i in range(len(args)))
+        )
+        is_tunnel = any("cloudflared" in a for a in args) and target_url in args
+        if is_uvicorn or is_tunnel:
+            targets[pid] = ppid
+
+    # Also clean up stopped/stale parent backend/launch.py processes (e.g. left from Ctrl+Z)
+    for pid, ppid in list(targets.items()):
+        if ppid > 1 and ppid not in (me, parent):
+            try:
+                pargs = [
+                    a
+                    for a in (proc_root / str(ppid) / "cmdline")
+                    .read_bytes()
+                    .decode("utf-8", errors="replace")
+                    .split("\x00")
+                    if a
+                ]
+                if any("backend/launch.py" in a or a.endswith("launch.py") for a in pargs):
+                    targets[ppid] = 0
+            except OSError:
+                pass
+
+    if not targets:
+        return []
+
+    for pid in targets:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and any((proc_root / str(pid)).exists() for pid in targets):
+        if not port_in_use(port, "127.0.0.1"):
+            break
+        time.sleep(0.1)
+    for pid in targets:
+        if (proc_root / str(pid)).exists():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    time.sleep(0.15)
+    return sorted(targets)
 
 
 def resolve_tunnel_mode(tunnel: str, no_tunnel: bool) -> str:
@@ -411,6 +523,13 @@ def main(argv: list[str] | None = None) -> int:
 
     port = args.port
     if port_in_use(port, "127.0.0.1"):
+        killed = cleanup_stale_backend(port)
+        if killed:
+            print(
+                f"Cleaned up {len(killed)} stale ExhibitFlow process(es) holding port {port}.",
+                flush=True,
+            )
+    if port_in_use(port, "127.0.0.1"):
         new_port = free_port("127.0.0.1")
         print(
             f"Port {port} is already in use -> switching to port {new_port}",
@@ -463,21 +582,33 @@ def main(argv: list[str] | None = None) -> int:
         env=env,
         stdout=log_fh,
         stderr=subprocess.STDOUT,
+        start_new_session=(os.name != "nt"),
     )
 
     tun: subprocess.Popen[str] | None = None
     shutting_down = threading.Event()
+    cleaned_up = threading.Event()
 
     def _cleanup() -> None:
+        if cleaned_up.is_set():
+            return
+        cleaned_up.set()
         shutting_down.set()
         for proc in (tun, srv):
-            if proc is not None and proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-        log_fh.close()
+            _stop_proc_tree(proc, wait_s=1.5)
+        try:
+            log_fh.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    atexit.register(_cleanup)
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+
+    def _on_sigterm(_signum: int, _frame: Any) -> None:
+        _cleanup()
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
 
     local_url = f"http://127.0.0.1:{port}"
     try:
@@ -527,6 +658,7 @@ def main(argv: list[str] | None = None) -> int:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
+                start_new_session=(os.name != "nt"),
             )
 
             if tunnel_mode == "quick":
@@ -596,6 +728,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
     finally:
         _cleanup()
+        try:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 if __name__ == "__main__":

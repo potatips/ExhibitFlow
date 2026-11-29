@@ -208,4 +208,5 @@ def test_launch_no_tunnel_auto_key_and_no_secret_leak_in_log(tmp_path: Path) -> 
     log_text = log_file.read_text(encoding="utf-8", errors="replace")
     assert auto_key not in log_text
     assert "gpu-super-secret-xyz" not in log_text
+    assert not launch.port_in_use(port, "127.0.0.1"), "uvicorn child still holds port after SIGTERM!"
     assert "cf-super-secret-xyz" not in log_text
