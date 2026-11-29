@@ -807,17 +807,16 @@ function drawPersonPath(x,pts,col,label,ink,showPath){
     pts.forEach((q,i)=>i?x.lineTo(q[0],q[1]):x.moveTo(q[0],q[1]));x.stroke();x.globalAlpha=1}
   const[px,py]=pts[pts.length-1];x.fillStyle=col;x.beginPath();x.arc(px,py,7,0,7);x.fill();x.strokeStyle='#0B0F13';x.lineWidth=1.5;x.stroke();
   if(label){x.fillStyle=ink;x.font='600 11px '+UI_FONT;x.textAlign='left';x.fillText(label,px+10,py+4)}}
-function drawRealMap(c,t){
-  const {x,w,h}=fit(c);if(w<30||h<30)return;x.clearRect(0,0,w,h);
+function drawRealBase(c){
+  const {x,w,h}=fit(c);if(w<30||h<30)return null;x.clearRect(0,0,w,h);
   const im=MAP.img,pad=10,s=Math.min((w-pad*2)/im.naturalWidth,(h-pad*2)/im.naturalHeight),iw=im.naturalWidth*s,ih=im.naturalHeight*s,ox=(w-iw)/2,oy=(h-ih)/2;
   x.save();x.beginPath();x.roundRect(ox,oy,iw,ih,6);x.clip();x.drawImage(im,ox,oy,iw,ih);x.restore();
-  x.strokeStyle='rgba(255,255,255,.25)';x.lineWidth=1;x.beginPath();x.roundRect(ox,oy,iw,ih,6);x.stroke();
-  const X=v=>ox+v*iw,Y=v=>oy+v*ih;
-  if(S.mlayers.zones)for(const a of MAP.arts){x.setLineDash([4,4]);x.strokeStyle='rgba(91,155,234,.6)';x.lineWidth=1.2;x.beginPath();x.arc(X(a.x),Y(a.y),iw*.06,0,7);x.stroke();x.setLineDash([])}
-  x.textAlign='center';
-  for(const a of MAP.arts){x.fillStyle='#1B64B8';x.fillRect(X(a.x)-6,Y(a.y)-6,12,12);x.fillStyle='#fff';x.font='600 11px '+UI_FONT;x.fillText('Hiện vật '+a.id,X(a.x),Y(a.y)-10)}
+  x.strokeStyle='rgba(18,21,24,.12)';x.lineWidth=1;x.beginPath();x.roundRect(ox,oy,iw,ih,6);x.stroke();
+  return{x,w,h,iw,ih,ox,oy,X:v=>ox+v*iw,Y:v=>oy+v*ih}}
+function drawRealMap(c,t){
+  const b=drawRealBase(c);if(!b)return;
   const m=mapScene(t);
-  drawScenePeople(x,EFPlay.sceneAt(m.tracks,m.events,m.t),X,Y,'#fff',false)}
+  drawScenePeople(b.x,EFPlay.sceneAt(m.tracks,m.events,m.t),b.X,b.Y,'#111214',true)}
 const mapOnHold=()=>S.running&&!LIVE&&S.mode==='batch'&&!camMode();
 function drawMapHold(c){const {x,w,h}=fit(c);if(w<30||h<30)return false;x.clearRect(0,0,w,h);x.fillStyle='#F7F8F6';x.fillRect(0,0,w,h);
   drawCanvasNotice(x,w,h,'Đang xử lý video…');MAP.shown=0;MAP.unit='người';setMapInfo('');return false}
@@ -825,10 +824,9 @@ function drawMapPanel(t,c=$('#map')){   // true nếu đã vẽ map thật; fals
   if(mapOnHold())return drawMapHold(c);
   if(typeof SITEDATA!=='undefined'&&SITEDATA){drawSiteMap(c,t);return true}
   if(MAP.img&&MAP.img.complete&&MAP.img.naturalWidth){
-    drawRealMap(c,t);
-    if(S.mapTab==='heat')drawRealHeat(c,t);
-    else if(S.mapTab==='bottleneck'||S.mapTab==='flow'||S.mapTab==='deadzone')drawRealOverlay(c,S.mapTab,t);
-    else setMapInfo('');
+    if(S.mapTab==='heat'){drawRealHeat(c,t);return true}
+    if(S.mapTab==='bottleneck'||S.mapTab==='flow'||S.mapTab==='deadzone'){drawRealOverlay(c,S.mapTab,t);return true}
+    drawRealMap(c,t);setMapInfo('');
     return true}
   if(S.mapTab!=='events'){
     if(S.loaded&&!DATA.real&&DATA.tracks&&DATA.tracks.length){drawDemoOverlay(c,S.mapTab);return false}
@@ -1412,16 +1410,15 @@ function realHeatAt(t){
 function drawRealHeat(c,t){                // map 1 camera của dashboard (toạ độ 0-1 của ảnh map): heatmap tích luỹ theo video
   const modeName=S.heatMode||'presence';
   if(modeName==='deadzone'){drawRealOverlay(c,'deadzone',t);return}
-  const {x,w,h}=fit(c),im=MAP.img;if(w<30||h<30)return;
-  const cur=realHeatAt(t);
-  if(!cur){x.fillStyle='rgba(12,15,18,.65)';x.fillRect(0,0,w,h);x.fillStyle='#B5BEC6';x.font='500 13px '+UI_FONT;x.textAlign='center';
+  const b=drawRealBase(c);if(!b)return;
+  const {x,w,h,iw,ih,ox,oy,X,Y}=b,cur=realHeatAt(t);
+  if(!cur){x.fillStyle='#555E66';x.font='500 13px '+UI_FONT;x.textAlign='center';
     x.fillText('Đang chờ vị trí người đầu tiên…',w/2,h/2);MAP.shown=0;MAP.unit='người';setMapInfo('');return}
-  const pad=10,s=Math.min((w-pad*2)/im.naturalWidth,(h-pad*2)/im.naturalHeight),iw=im.naturalWidth*s,ih=im.naturalHeight*s,ox=(w-iw)/2,oy=(h-ih)/2;
   const H=cur.heat,M=H&&H.modes&&H.modes[modeName];
   MAP.shown=H?H.people:0;MAP.unit='người';
   if(!M||!M.canvas||!M.peak){const msg=heatEmptyMsg(H,modeName);drawCanvasNotice(x,w,h,msg);setMapInfo(msg);return}
-  x.save();x.beginPath();x.roundRect(ox,oy,iw,ih,6);x.clip();x.fillStyle='rgba(8,11,14,.45)';x.fillRect(ox,oy,iw,ih);x.imageSmoothingEnabled=true;x.drawImage(M.canvas,ox,oy,iw,ih);x.restore();
-  drawHotspotMarkers(x,w,M.hotspots,vx=>ox+vx*iw,vy=>oy+vy*ih);
+  x.save();x.beginPath();x.roundRect(ox,oy,iw,ih,6);x.clip();x.imageSmoothingEnabled=true;x.drawImage(M.canvas,ox,oy,iw,ih);x.restore();
+  drawHotspotMarkers(x,w,M.hotspots,X,Y);
   heatLegend(x,w,h,M);
   setMapInfo(heatPeakSummary(modeName,M.peak,`(${(M.peak.x*100).toFixed(0)}%, ${(M.peak.y*100).toFixed(0)}%)`,null,H.analytics.filteredStaticIds.length))}
 
@@ -1528,13 +1525,13 @@ function drawSiteOverlay(B,tab,T){
   siteCams(B,true)}
 
 function drawRealOverlay(c,tab,t){
-  const {x,w,h}=fit(c),im=MAP.img;if(w<30||h<30)return;
+  const b=drawRealBase(c);if(!b)return;
+  const {x,w,h,iw,ih,ox,oy,X,Y}=b;
   const cur=realHeatAt(tab==='deadzone'&&!LIVE&&MAP.keys&&MAP.keys.length?Infinity:t);
-  if(!cur){x.fillStyle='rgba(12,15,18,.65)';x.fillRect(0,0,w,h);x.fillStyle='#B5BEC6';x.font='500 13px '+UI_FONT;x.textAlign='center';
+  if(!cur){x.fillStyle='#555E66';x.font='500 13px '+UI_FONT;x.textAlign='center';
     x.fillText('Đang chờ vị trí người đầu tiên…',w/2,h/2);setMapInfo('');return}
-  const pad=10,s=Math.min((w-pad*2)/im.naturalWidth,(h-pad*2)/im.naturalHeight),iw=im.naturalWidth*s,ih=im.naturalHeight*s,ox=(w-iw)/2,oy=(h-ih)/2;
-  const drawGrid=cv=>{x.save();x.beginPath();x.roundRect(ox,oy,iw,ih,6);x.clip();x.fillStyle='rgba(8,11,14,.42)';x.fillRect(ox,oy,iw,ih);x.imageSmoothingEnabled=true;x.drawImage(cv,ox,oy,iw,ih);x.restore()};
-  drawOverlayLayer(x,w,h,tab,cur.an,cur.heat,vx=>ox+vx*iw,vy=>oy+vy*ih,drawGrid,false,true)}
+  const drawGrid=cv=>{x.save();x.beginPath();x.roundRect(ox,oy,iw,ih,6);x.clip();x.imageSmoothingEnabled=true;x.drawImage(cv,ox,oy,iw,ih);x.restore()};
+  drawOverlayLayer(x,w,h,tab,cur.an,cur.heat,X,Y,drawGrid,false,false)}
 
 function drawDemoOverlay(c,tab){
   const cur=ensureDemoAnalytics();

@@ -28,3 +28,15 @@ test("v-dash places Cảnh báo hành vi left of Dừng chân theo hiện vật 
   assert.doesNotMatch(gridBody, /id=["']alertScopeSel["']|Toàn lịch sử/);
   assert.match(css, /\.grid2\s*\{[^}]*display:\s*grid[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/s);
 });
+
+test("single-video map draws clean base without artifact squares or captions on flow and heat", () => {
+  const js = fs.readFileSync(path.join(__dirname, "..", "js", "app.js"), "utf8");
+  const realMapMatch = js.match(/function drawRealMap\(c,t\)\{([\s\S]*?)const mapOnHold=/);
+  assert.ok(realMapMatch, "Expected drawRealMap in web/js/app.js");
+  assert.doesNotMatch(realMapMatch[1], /Hiện vật |fillRect|iw\s*\*\s*\.06/);
+
+  const panelMatch = js.match(/function drawMapPanel\(t,c=\$\('#map'\)\)\{([\s\S]*?)if\(S\.mapTab!=='events'\)/);
+  assert.ok(panelMatch, "Expected drawMapPanel in web/js/app.js");
+  assert.match(panelMatch[1], /if\(S\.mapTab==='heat'\)\{drawRealHeat\(c,t\);return true\}/);
+  assert.match(panelMatch[1], /if\(S\.mapTab==='bottleneck'\|\|S\.mapTab==='flow'\|\|S\.mapTab==='deadzone'\)\{drawRealOverlay\(c,S\.mapTab,t\);return true\}/);
+});

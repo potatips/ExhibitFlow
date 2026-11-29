@@ -64,6 +64,51 @@ def _grab_frame(video, size_max=1280):
     return frame, fps
 
 
+def _render_clean_floorplan(cfg):
+    """Vẽ lại mặt bằng 2D chỉ giữ sàn, tường và cửa, bỏ toàn bộ chữ chú thích/thước đo."""
+    import cv2
+    import numpy as np
+    from src.geometry import project
+
+    width, height = cfg['canvas_size']
+    matrix = cfg['T_map_to_canvas']
+    image = np.full((height, width, 3), (249, 248, 244), np.uint8)
+    ink = (58, 57, 45)
+    for i, room in enumerate(cfg.get('rooms', [])):
+        polygon = np.rint(project(matrix, room['polygon'])).astype('int32')
+        cv2.fillPoly(image, [polygon], [(237, 231, 216), (225, 237, 229), (238, 226, 235)][i % 3])
+    for room in cfg.get('rooms', []):
+        doors = {d['id']: d for d in room.get('doors', [])}
+        for wall in room.get('walls', []):
+            a, b = np.asarray(wall['start']), np.asarray(wall['end'])
+            vec = (b - a) / max(wall['length_m'], 1e-8)
+            if wall.get('kind') == 'open_scene_limit':
+                for dist in np.arange(0, wall['length_m'], 0.25):
+                    pts = np.int32(project(matrix, [a + vec * dist, a + vec * min(dist + 0.13, wall['length_m'])]))
+                    cv2.line(image, tuple(pts[0]), tuple(pts[1]), (150, 140, 120), 2, cv2.LINE_AA)
+                continue
+            intervals = sorted([(doors[d]['offset_m'], doors[d]['offset_m'] + doors[d]['width_m']) for d in wall.get('openings', [])])
+            cursor = 0.0
+            for start, end in intervals + [(wall['length_m'], wall['length_m'])]:
+                if start > cursor:
+                    pts = np.rint(project(matrix, [a + vec * cursor, a + vec * start])).astype(int)
+                    cv2.line(image, tuple(pts[0]), tuple(pts[1]), ink, 8, cv2.LINE_AA)
+                cursor = max(cursor, end)
+            for door_id in wall.get('openings', []):
+                door = doors[door_id]
+                if door.get('connected_room') and room['id'] > door['connected_room']:
+                    continue
+                hinge = np.array(door['start'])
+                normal = -np.array(wall['outward_normal'])
+                closed = np.array(door['end']) - hinge
+                swing = normal * door['width_m']
+                pts = np.rint(project(matrix, [hinge, hinge + swing])).astype(int)
+                cv2.line(image, tuple(pts[0]), tuple(pts[1]), ink, 2, cv2.LINE_AA)
+                arc = [hinge + closed * np.cos(ang) + swing * np.sin(ang) for ang in np.linspace(0, np.pi / 2, 25)]
+                cv2.polylines(image, [np.int32(project(matrix, arc))], False, (135, 128, 110), 1, cv2.LINE_AA)
+    return image
+
+
 def _fallback_map(image, h_metric, out_png):
     import cv2
     import numpy as np
@@ -78,20 +123,19 @@ def _fallback_map(image, h_metric, out_png):
     S = 900
     px = S / span
     to_canvas = np.array([[px, 0, S / 2 - cx * px], [0, -px, S / 2 + cy * px], [0, 0, 1.0]])
-    img = np.full((S, S, 3), (22, 18, 11), np.uint8)
+    img = np.full((S, S, 3), (249, 248, 244), np.uint8)
     step = 1 if span < 20 else 2
     for m in np.arange(np.floor((cx - span / 2) / step) * step, cx + span / 2, step):
         x = int(round(S / 2 + (m - cx) * px))
-        cv2.line(img, (x, 0), (x, S), (60, 48, 36), 1)
+        cv2.line(img, (x, 0), (x, S), (225, 222, 214), 1)
     for m in np.arange(np.floor((cy - span / 2) / step) * step, cy + span / 2, step):
         y = int(round(S / 2 - (m - cy) * px))
-        cv2.line(img, (0, y), (S, y), (60, 48, 36), 1)
+        cv2.line(img, (0, y), (S, y), (225, 222, 214), 1)
     poly = cv2.perspectiveTransform(np.array([g[:4]], np.float32), to_canvas)[0].astype(np.int32)
     ov = img.copy()
-    cv2.fillPoly(ov, [poly], (90, 70, 40))
-    img = cv2.addWeighted(ov, 0.5, img, 0.5, 0)
-    cam = tuple(int(v) for v in (to_canvas @ np.array([0, 0, 1.0]))[:2])
-    cv2.circle(img, cam, 9, (80, 160, 255), -1)
+    cv2.fillPoly(ov, [poly], (237, 231, 216))
+    img = cv2.addWeighted(ov, 0.7, img, 0.3, 0)
+    cv2.polylines(img, [poly], True, (150, 140, 120), 2, cv2.LINE_AA)
     cv2.imwrite(str(out_png), img)
     return to_canvas, (S, S)
 
@@ -129,7 +173,7 @@ def _run(video, out, tool):
                     cameras=[dict(id='cam1', room_id='scene', frames_dir='frames', frame_pattern='{index:06d}.jpg',
                                   width=W, height=H, fps=fps, frames=1, H_image_to_map=h_metric.tolist())])
     (work / 'manifest.json').write_text(json.dumps(manifest))
-    info = dict(method='architectural', floor_inlier_ratio=rect['floor_inlier_ratio'], frame_size=[W, H])
+    info = dict(method='architectural', floor_inlier_ratio=rect['floor_inlier_ratio'], frame_size=[W, H], clean=True)
     try:
         from main import build
         from src.dataset_loader import RoomDataset
@@ -139,7 +183,7 @@ def _run(video, out, tool):
         tr = json.loads((out_tool / 'transforms.json').read_text())
         cfg = json.loads((out_tool / 'map_config.json').read_text())
         h_img_canvas = np.asarray(tr['cameras']['cam1']['H_image_to_canvas'], float)
-        img = cv2.imread(str(out_tool / 'global_2d_map.png'))
+        img = _render_clean_floorplan(cfg)
         cv2.imwrite(str(out / 'map.png'), img)
         canvas = (img.shape[1], img.shape[0])
         info['rooms'] = [r.get('id') for r in cfg.get('rooms', [])]
@@ -179,12 +223,14 @@ def generate(video, out_dir, cache_root=None, log=print, timeout=900):
         if out_dir is None:
             out_dir = cache_dir
         if (cache_dir / 'map.png').is_file() and (cache_dir / 'map_info.json').is_file():
-            out_p = Path(out_dir)
-            if out_p.resolve() != cache_dir.resolve():
-                out_p.mkdir(parents=True, exist_ok=True)
-                shutil.copy(cache_dir / 'map.png', out_p / 'map.png')
-                shutil.copy(cache_dir / 'map_info.json', out_p / 'map_info.json')
-            return json.loads((cache_dir / 'map_info.json').read_text())
+            cached = json.loads((cache_dir / 'map_info.json').read_text())
+            if cached.get('clean'):
+                out_p = Path(out_dir)
+                if out_p.resolve() != cache_dir.resolve():
+                    out_p.mkdir(parents=True, exist_ok=True)
+                    shutil.copy(cache_dir / 'map.png', out_p / 'map.png')
+                    shutil.copy(cache_dir / 'map_info.json', out_p / 'map_info.json')
+                return cached
 
     out_p = Path(out_dir)
     env = dict(

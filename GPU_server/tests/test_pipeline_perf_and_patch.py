@@ -296,3 +296,38 @@ def test_site_events_stage_keeps_engine_open_when_parallel_unset(
     assert par_called["count"] == 0
     assert closed["count"] == 0, "Expected runner.engine to stay loaded by default during site job"
     assert analyzed == [v1, v2]
+
+
+def test_single_cam_render_clean_floorplan_draws_no_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    import cv2
+    from exhibitflow_gpu.floorplan.single_cam import _render_clean_floorplan
+
+    fake_src = types.ModuleType("src")
+    fake_geom = types.ModuleType("src.geometry")
+    fake_geom.project = lambda matrix, pts: np.asarray(
+        [[matrix[0][0] * p[0] + matrix[0][2], matrix[1][1] * p[1] + matrix[1][2]] for p in pts],
+        dtype=float,
+    )
+    monkeypatch.setitem(sys.modules, "src", fake_src)
+    monkeypatch.setitem(sys.modules, "src.geometry", fake_geom)
+    monkeypatch.setattr(cv2, "putText", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("putText should not be called")))
+
+    cfg = {
+        "canvas_size": [320, 240],
+        "T_map_to_canvas": [[30.0, 0.0, 40.0], [0.0, -30.0, 200.0], [0.0, 0.0, 1.0]],
+        "rooms": [
+            {
+                "id": "scene",
+                "polygon": [[0.0, 0.0], [6.0, 0.0], [6.0, 5.0], [0.0, 5.0]],
+                "doors": [],
+                "walls": [
+                    {"start": [0.0, 0.0], "end": [6.0, 0.0], "length_m": 6.0, "outward_normal": [0.0, -1.0], "openings": []},
+                    {"start": [6.0, 0.0], "end": [6.0, 5.0], "length_m": 5.0, "outward_normal": [1.0, 0.0], "kind": "open_scene_limit", "openings": []},
+                ],
+            }
+        ],
+    }
+    img = _render_clean_floorplan(cfg)
+    assert img.shape == (240, 320, 3)
+    assert np.any(img != 249)
+
