@@ -94,7 +94,7 @@ function fromResult(res,imgFor){
   const v=res.video,fps=v.fps||25,nw=Math.min((((res.config||{}).thresholds||{}).CFG||{}).width||960,v.width);
   const arts=(res.artifacts||[]).map(a=>({id:a.id,name:a.label||('Exhibit '+a.id),box:a.box,pedestal:!!a.pedestal}));
   const al=Object.fromEntries((res.alerts||[]).map(a=>[a.event_id,a]));
-  const why={NORMAL:'VLM judged behavior normal.',CANDIDATE:'VLM has insufficient certainty to conclude.',ANOMALY:'VLM concluded anomalous behavior.'};
+  const why={NORMAL:'No anomalous behavior detected.',CANDIDATE:'Uncertain behavior, needs review.',ANOMALY:'Anomalous behavior detected.'};
   const events=(res.events||[]).map(e=>{const a=al[e.event_id];
     return{id:e.event_id,track:e.track_id,art:e.artifact_id,start:e.start_time_s,end:e.end_time_s,onset:EFPlay.alarmOnset(e,a),
       behavior:e.decision==='CANDIDATE'?'uncertain':e.behavior,decision:e.decision,conf:e.vlm_confidence==null?(a?a.confidence:null):e.vlm_confidence,
@@ -666,7 +666,7 @@ function applyAlertReviewLive(evData){
 /* Bỏ dòng thanh tiến trình tải model (tqdm / huggingface: "Fetching 1 files: 100%|███| …") */
 const noisyLog=l=>/\d+%\||it\/s|s\/it|^Fetching \d+ files|\[\d+:\d+<|[█▏▎▍▌▋▊▉]/.test(l);
 /* Chỉ hiện tên bước đang chạy (không hiện log thô của pipeline như [DMA] ..., đường dẫn checkpoint) */
-function stageLine(j,seen){const n=(j.stages||[]).length,i=j.stage;if(j.status==='running'&&n&&i>=0&&i<n&&!seen.has('s'+i)){seen.add('s'+i);logLine(`[${i+1}/${n}] ${j.stages[i]}`)}}
+function stageLine(j,seen){if(j.status==='running'&&!seen.has('run')){seen.add('run');logLine('Analyzing video…')}}
 function logLine(m,isErr){const el=$('#srcmsg');el.textContent=m;el.className='srcmsg'+((isErr||/^(Error|No |Camera |Missing|Failed)/i.test(m))?' err':'')}
 function setStatus(t){$('#vstat').textContent=t}
 function setBusy(b){S.running=b;$('#modeSel').classList.toggle('lock',b);$('#runBtn').disabled=b;$('#stopBtn').disabled=!b;$('#uploadBtn').disabled=b;$('#src').disabled=b;$('#camSel').disabled=b;$('#camUrl').disabled=b;if(b)$('#runBtn').textContent='Running…';else{applySourceUI();if(typeof renderExStats==='function')renderExStats()}if(typeof renderCalBox==='function')renderCalBox()}
@@ -695,7 +695,7 @@ async function pollSystem(){
 /* ---------- Data rendering ---------- */
 const LEVEL={stealing:['High','hi'],holding:['Medium','mid'],touching:['Low','lo']};
 function listEvents(){if(!S.liveSim)return DATA.events;
-  return DATA.events.filter(e=>e.start<=S.t).map(e=>e.end<=S.t?e:{...e,decision:'CANDIDATE',behavior:'uncertain',conf:null,reason:'Touching (waiting for VLM verdict)',provisional:true})}
+  return DATA.events.filter(e=>e.start<=S.t).map(e=>e.end<=S.t?e:{...e,decision:'CANDIDATE',behavior:'uncertain',conf:null,reason:'Touching (waiting for verdict)',provisional:true})}
 function renderKpis(){
   const ev=listEvents(),an=ev.filter(e=>e.decision==='ANOMALY').length,cand=ev.filter(e=>e.decision==='CANDIDATE').length;
   const pct=clamp(Math.round(S.progress),0,100);
@@ -737,7 +737,7 @@ async function renderAlerts(){
       :(e.decision==='NORMAL'||e.provisional)?'':`<button type="button" class="btn sm" data-rv="ok" data-id="${e.id}">Confirm</button><button type="button" class="btn sm" data-rv="no" data-id="${e.id}">Dismiss</button>`;
     return`<div class="al" data-id="${e.id}" style="--c:${col}"><img src="${e.img}" data-seek="${t0}" alt="" onerror="this.onerror=null;this.src=noImg()">
       <div><div class="hd"><span class="badge">${lab}</span><b>Visitor #${e.track}</b><span class="meta">→ ${esc(artFull(e.art))}</span></div>
-      <div class="meta">${fmt(t0)}–${fmt(e.end)} · VLM confidence ${e.conf==null?'—':((e.conf*100)|0)+'%'}</div>
+      <div class="meta">${fmt(t0)}–${fmt(e.end)} · Confidence ${e.conf==null?'—':((e.conf*100)|0)+'%'}</div>
       ${whyHtml}<div class="acts">${seekBtn}${rvPart}</div></div></div>`}).join('');
 }
 function renderTimeline(){const tl=$('#tl');tl.querySelectorAll('.seg').forEach(n=>n.remove());
@@ -892,7 +892,7 @@ function stopped(){setStatus('Stopped');logLine('Stopped.')}
 async function runDemo(){
   setStatus('Running (simulation)');logLine('Demo mode: showing sample data.');
   const dur=S.videoURL&&vid.duration?Math.round(vid.duration)||60:60;
-  for(let i=0;i<DEMO_STEPS.length;i++){const [name,subs]=DEMO_STEPS[i];logLine(`[${i+1}/${DEMO_STEPS.length}] ${name}`);
+  for(let i=0;i<DEMO_STEPS.length;i++){const [name,subs]=DEMO_STEPS[i];logLine(name);
     for(let k=0;k<subs.length;k++){if(S.cancel)return stopped();logLine('  '+subs[k]);S.progress=(i+(k+1)/subs.length)/DEMO_STEPS.length*95;renderKpis();await sleep(450)}}
   if(S.cancel)return stopped();
   S.progress=100;loadData(makeMock(dur),S.videoURL,{name:S.file?S.file.name:'Sample data'});setStatus('Completed (sample data)');logLine('Completed.')}
@@ -1033,7 +1033,7 @@ async function runLive(src){
 /* ---------- Realtime ---------- */
 function prepareLiveView(name){
   S.videoURL=null;vid.removeAttribute('src');vid.hidden=true;$('#vmsg').hidden=true;
-  $('#liveimg').hidden=false;$('#rthud').hidden=false;$('#rthud').textContent='LIVE · starting…';
+  $('#liveimg').hidden=false;$('#rthud').hidden=true;
   DATA={real:true,raw:null,meta:{duration:60,camera_id:name,width:960,height:540,nw:960},arts:[],tracks:[],events:[]};D=60;derive();
   S.loaded=true;S.t=0;S.filter='all';document.body.classList.add('real');S.srcName=name;
   $('#map').hidden=false;$('#mapNote').hidden=true;renderAll()}
@@ -1045,19 +1045,18 @@ function applyLive(le){
   for(const e of le.events||[]){L.after=Math.max(L.after,e.seq);
     if(e.kind==='contact'){
       DATA.events.push({id:'c'+e.seq,track:e.track,art:e.artifact,start:e.t_s,end:e.t_s+.5,behavior:'uncertain',decision:'CANDIDATE',conf:null,
-        reason:'Touching (waiting for VLM verdict)',provisional:true,review:null,img:null});
+        reason:'Touching (waiting for verdict)',provisional:true,review:null,img:null});
       logLine(`Touch: Visitor #${e.track} → exhibit ${e.artifact}`)}
     else if(e.kind==='vlm'){
       const art=(e.artifacts||[])[0],i=DATA.events.findIndex(x=>x.provisional&&x.track===e.track&&x.art===art);
       const row={id:'v'+e.seq,track:e.track,art,start:e.start_s!=null?e.start_s:(i>=0?DATA.events[i].start:S.t),end:e.end_s!=null?e.end_s:S.t,
         behavior:e.decision==='ANOMALY'?(e.behavior||'touching'):e.decision==='CANDIDATE'?'uncertain':'normal',decision:e.decision,conf:e.confidence,
-        reason:e.evidence||(e.decision==='NORMAL'?'VLM judged behavior normal.':e.decision==='ANOMALY'?'VLM concluded anomalous behavior.':'VLM insufficient certainty.'),review:null,img:null};
+        reason:e.evidence||(e.decision==='NORMAL'?'No anomalous behavior detected.':e.decision==='ANOMALY'?'Anomalous behavior detected.':'Uncertain behavior, needs review.'),review:null,img:null};
       if(i>=0)DATA.events.splice(i,1,row);else DATA.events.push(row);
-      logLine(`VLM: ${e.label||e.decision}${e.confidence==null?'':' '+e.confidence} (Visitor #${e.track})`);
+      logLine(`Event: ${e.label||e.decision}${e.confidence==null?'':' '+e.confidence} (Visitor #${e.track})`);
       if(e.decision==='ANOMALY')L.banner={text:bannerText(row),cls:'red',until:performance.now()+8000}}}
   const st=le.status;
-  if(st){S.t=st.t_s||0;S.progress=st.n_frames?Math.max(0,st.frame)/st.n_frames*100:0;
-    $('#rthud').textContent=`LIVE · frame ${Math.max(st.frame,0)}/${st.n_frames} · ${st.live_fps} FPS · dropped ${st.dropped} · VLM queue ${st.vlm_pending==null?0:st.vlm_pending}`}
+  if(st){S.t=st.t_s||0;S.progress=st.n_frames?Math.max(0,st.frame)/st.n_frames*100:0}
   renderAll()}
 async function runRealtime(src,cam){
   const fd=new FormData();if(!cam&&S.file)fd.append('video',S.file);else fd.append('source',src);
@@ -1263,12 +1262,10 @@ async function runSite(files,siteId){
       setStatus(S.liveStream&&j.stage>=2?'LIVE · analyzing cameras':'Stitching cameras');
       const stageFrac=(j.stage===2&&j.progress!=null)?(2+j.progress):(j.stage+.5);
       S.progress=stageFrac/(j.stages&&j.stages.length?j.stages.length:3)*100;renderKpis();
-      if(j.stages&&j.stages[j.stage])logLine(`[${j.stage+1}/${j.stages.length}] ${j.stages[j.stage]}`);
       if(S.liveStream&&j.stage>=2&&!siteLive){
         prepareLiveView(site.name);LIVE={id,after:0,meta:null,banner:null};siteLive=LIVE;
         attachLiveStream(`/api/site-jobs/${id}/live/stream`,`/api/site-jobs/${id}/live`,()=>!siteStop&&LIVE===siteLive);
       }
-      if(siteLive&&j.stage===2&&$('#rthud'))$('#rthud').textContent=`LIVE · analyzing events (${Math.round((j.progress||0)*100)}%)`;
     }
     if(j.status==='error')throw new Error(j.error);
     if(j.status==='done')break;

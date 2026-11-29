@@ -491,7 +491,7 @@ class JobDispatcher:
                             "behavior": ev.get("behavior") or "touching",
                             "confidence": ev.get("conf"),
                             "evidence": ev.get("evidence")
-                            or "Engine phát hiện hành vi bất thường.",
+                            or "Engine detected anomalous behavior.",
                             "start_s": ev.get("t0"),
                             "end_s": ev.get("t1"),
                             "img_url": None,

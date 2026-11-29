@@ -14,7 +14,7 @@ import os
 WINDOW_S = 1.0        # đo tốc độ trên cửa sổ 1 giây
 MIN_STILL_S = 0.7     # phải đứng liên tục ít nhất chừng này
 MIN_PIECE_S = 0.5     # phần "đang đi" ngắn hơn mức này không tách thành sự kiện riêng
-NOTE = '[Người còn đang đi lúc này: cần xác nhận]'
+NOTE = '[Visitor still walking at this moment: needs review]'
 
 
 def enabled():

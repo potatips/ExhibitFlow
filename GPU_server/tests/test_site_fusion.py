@@ -25,7 +25,7 @@ def test_conflict_demotes_to_candidate():
     f, info = sf.fuse(dict(A=a, B=b), 'strict')
     assert decisions(f, 'A') == ['CANDIDATE'] and f['A']['res']['alerts'] == [] and f['A']['res']['summary']['has_anomaly'] is False
     assert decisions(f, 'B') == ['NORMAL'] and f['A']['drop'] and info['events'][0]['status'] == 'conflict'
-    assert 'cần xem lại' in f['A']['res']['events'][0]['vlm_evidence']
+    assert 'needs review' in f['A']['res']['events'][0]['vlm_evidence']
     assert a['res']['events'][0]['decision'] == 'ANOMALY'
     assert sf.drop_demoted_alerts(a['tl'], f['A']['drop'])['alerts'] == []
 

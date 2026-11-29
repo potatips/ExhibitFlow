@@ -100,8 +100,8 @@ def fuse(cams, pol=None):
     for t in todo:
         e, c, verd, agree, against, status = t['e'], t['cam'], t['verd'], t['agree'], t['against'], t['status']
         others = ', '.join(f'{o}: {v}' for o, v in sorted(verd.items()))
-        note = {'confirmed': f'Xác nhận bởi {agree}/{len(cams)} camera', 'confirmed_majority': f'Đa số camera đồng ý ({agree}/{len(cams)})',
-                'single_view': 'Chỉ một camera xác nhận', 'conflict': f'Camera khác không xác nhận ({others}): cần xem lại'}[status]
+        note = {'confirmed': f'Confirmed by {agree}/{len(cams)} cameras', 'confirmed_majority': f'Majority camera agreement ({agree}/{len(cams)})',
+                'single_view': 'Confirmed by single camera', 'conflict': f'Not confirmed by other cameras ({others}): needs review'}[status]
         info['events'].append(dict(cam=c, event_id=e['id'], person=e['gid'], artifact=e['art'], t0=e['t0'], t1=e['t1'], status=status,
                                    agree=agree, against=against, verdicts=verd))
         res = fused[c]['res']
@@ -181,7 +181,7 @@ def _raise_window(cams, out, info, o, res, x, src, fps):
     res['events'][at:at + 1] = pieces
     ev['decision'], ev['behavior'], ev['vlm_confidence'] = ANOMALY, beh, e['conf']
     ev['xcam'] = dict(status='propagated', source_cam=c, source_event=e['id'], person=e['gid'], previous=was)
-    ev['vlm_evidence'] = f"[Người này bị camera {c} báo bất thường ({beh}); camera này trước đó: {was}] {ev.get('vlm_evidence') or ''}".strip()
+    ev['vlm_evidence'] = f"[Flagged as anomalous ({beh}) by camera {c}; previously in this camera: {was}] {ev.get('vlm_evidence') or ''}".strip()
     f0, f1 = int(a * fps), int(b * fps)
     alert = dict(src_alert, event_id=ev['event_id'], track_id=x['tid'], artifact_id=ev.get('artifact_id'), behavior=beh, confidence=e['conf'],
                  evidence=ev['vlm_evidence'], task=ev.get('task'), alarm_start_frame=f0, alarm_end_frame=f1,
