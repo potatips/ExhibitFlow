@@ -26,4 +26,5 @@ test("live mode keeps render_live: true and uses rendered job video on completio
   assert.doesNotMatch(appJs, /render_live\s*:\s*!liveOnly/);
   assert.match(appJs, /render_live\s*:\s*true/);
   assert.match(appJs, /liveVideo\s*:\s*true/);
+  assert.match(appJs, /setTimeout\(\(\)=>\{if\(!gotFrame&&isAlive\(\)\)fallback\(\)\},1500\)/);
 });

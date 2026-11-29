@@ -618,8 +618,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def _live_stream_response(job_id: str, is_site: bool = False) -> StreamingResponse:
         _get_job_or_404(job_id)
 
+        def _is_active() -> bool:
+            cur = store.get_job(job_id)
+            return cur is not None and cur.get("status") in ("queued", "running")
+
         async def _proxy_stream():
-            deadline = time.monotonic() + 60.0
+            deadline = time.monotonic() + 120.0
             while time.monotonic() < deadline:
                 cur = store.get_job(job_id)
                 if cur is None or cur.get("status") in ("done", "error", "cancelled"):
@@ -627,13 +631,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if cur.get("status") == "running":
                     break
                 await asyncio.sleep(0.1)
-            async for chunk in gpu.stream_mjpeg(job_id, is_site=is_site):
+            async for chunk in gpu.stream_mjpeg(
+                job_id, is_site=is_site, should_continue=_is_active
+            ):
                 yield chunk
 
         return StreamingResponse(
             _proxy_stream(),
             media_type="multipart/x-mixed-replace; boundary=frame",
-            headers={"Cache-Control": "no-store"},
+            headers={"Cache-Control": "no-store, no-cache", "X-Accel-Buffering": "no"},
         )
 
     @app.get("/api/jobs/{job_id}/live", dependencies=media_auth)

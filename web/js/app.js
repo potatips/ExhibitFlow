@@ -750,7 +750,7 @@ function renderTimeline(){const tl=$('#tl');tl.querySelectorAll('.seg').forEach(
   $('#occ').setAttribute('viewBox','0 0 100 100');$('#occ').innerHTML=`<polyline points="0,100 ${pts} 100,100" fill="rgba(25,35,43,.07)" stroke="rgba(25,35,43,.4)" stroke-width=".8" vector-effect="non-scaling-stroke"/>`}
 function renderAll(){renderKpis();renderAlerts();renderTimeline();renderExStats();if(typeof renderAnalytics==='function')renderAnalytics()}
 
-function hideLive(){LIVE=null;$('#liveimg').hidden=true;$('#rthud').hidden=true;const u=$('#liveimg').src;if(u&&u.startsWith('blob:'))URL.revokeObjectURL(u);$('#liveimg').removeAttribute('src')}
+function hideLive(){LIVE=null;const img=$('#liveimg');img.onload=null;img.onerror=null;img.hidden=true;$('#rthud').hidden=true;const u=img.src;if(u&&u.startsWith('blob:'))URL.revokeObjectURL(u);img.removeAttribute('src')}
 function loadData(data,videoURL,opts={}){
   hideLive();S.liveSim=false;
   DATA=data;D=data.meta.duration;derive();S.t=0;S.loaded=true;S.filter='all';
@@ -897,20 +897,34 @@ async function runDemo(){
   if(S.cancel)return stopped();
   S.progress=100;loadData(makeMock(dur),S.videoURL,{name:S.file?S.file.name:'Sample data'});setStatus('Completed (sample data)');logLine('Completed.')}
 async function attachLiveStream(streamPath,snapPath,isAlive){
-  const img=$('#liveimg');let mjpegFailed=false;
+  const img=$('#liveimg');let mjpegFailed=false,gotFrame=false,polling=false;
   const framesPoll=async()=>{
+    if(polling)return;polling=true;
     while(isAlive()&&mjpegFailed){
-      try{const u=await blobUrl(snapPath);if(u&&isAlive()){const old=img.src;img.src=u;if(old&&old.startsWith('blob:'))URL.revokeObjectURL(old)}}catch{}
+      try{
+        const u=await blobUrl(snapPath);
+        if(u&&isAlive()){
+          gotFrame=true;
+          const old=img.src;img.src=u;
+          if(old&&old.startsWith('blob:'))URL.revokeObjectURL(old);
+        }
+      }catch{}
       await sleep(120);
     }
   };
-  img.onerror=()=>{
+  const fallback=()=>{
     if(!mjpegFailed&&isAlive()){
       mjpegFailed=true;
+      img.removeAttribute('src');
       framesPoll();
     }
   };
-  img.src=await API.mediaUrl(streamPath);
+  img.onload=()=>{if(img.naturalWidth>0)gotFrame=true};
+  img.onerror=fallback;
+  const streamUrl=await API.mediaUrl(streamPath);
+  if(!isAlive())return;
+  img.src=streamUrl;
+  setTimeout(()=>{if(!gotFrame&&isAlive())fallback()},1500);
 }
 async function resolveJobVideoURL(id){
   return API.mediaUrl(`/api/jobs/${id}/video`);

@@ -487,8 +487,10 @@ class RealRuntime:
             if r is None:
                 return -1, None, "error"
             return r["seq"], r["jpg"], r["st"]
+        job_status = self._view(j)["status"]
         with self.state.lock:
-            return self.state.frame_seq, self.state.frame_jpeg, self.state.status
+            st = "running" if job_status == "running" else self.state.status
+            return self.state.frame_seq, self.state.frame_jpeg, st
 
     def get_site_live_frame_with_seq(self, job_id: str) -> tuple[int, Optional[bytes], str]:
         j = self._site_jobs.get(job_id)

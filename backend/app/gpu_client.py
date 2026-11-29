@@ -11,7 +11,7 @@ import shutil
 import tempfile
 import zipfile
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Callable
 from urllib.parse import quote
 
 import httpx
@@ -372,21 +372,44 @@ class GPUClient:
         kind = "site-jobs" if is_site else "jobs"
         return await self._get_bytes(f"/internal/{kind}/{job_id}/live", timeout=5.0)
 
-    async def stream_mjpeg(self, job_id: str, is_site: bool = False) -> AsyncIterator[bytes]:
+    async def stream_mjpeg(
+        self,
+        job_id: str,
+        is_site: bool = False,
+        should_continue: Callable[[], bool] | None = None,
+    ) -> AsyncIterator[bytes]:
+        import time
+
         kind = "site-jobs" if is_site else "jobs"
         url = self._url(f"/internal/{kind}/{job_id}/live/stream")
         timeout = httpx.Timeout(connect=5.0, read=60.0, write=10.0, pool=5.0)
-        try:
-            async with self._client.stream(
-                "GET", url, headers=self._headers(), timeout=timeout
-            ) as resp:
-                if resp.status_code >= 400:
+        deadline = time.monotonic() + 120.0
+        yielded = False
+        while time.monotonic() < deadline:
+            if should_continue is not None and not should_continue():
+                return
+            try:
+                async with self._client.stream(
+                    "GET", url, headers=self._headers(), timeout=timeout
+                ) as resp:
+                    if resp.status_code in (404, 409) and not yielded:
+                        # Video upload or worker setup on GPU may still be in progress
+                        pass
+                    elif resp.status_code >= 400:
+                        return
+                    else:
+                        async for chunk in resp.aiter_bytes():
+                            if chunk:
+                                yielded = True
+                                yield chunk
+                        if yielded:
+                            return
+            except (GPUClientError, httpx.HTTPError):
+                if yielded:
                     return
-                async for chunk in resp.aiter_bytes():
-                    if chunk:
-                        yield chunk
-        except (GPUClientError, httpx.HTTPError):
-            return
+            if should_continue is not None and not should_continue():
+                return
+            await asyncio.sleep(0.25)
 
     async def live_events(self, job_id: str, after: int = 0) -> dict[str, Any] | None:
         try:
