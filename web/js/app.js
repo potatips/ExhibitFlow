@@ -226,11 +226,10 @@ function drawMap(c,o){
 
 /* ===================== Dashboard ===================== */
 const CFG=window.EF_CONFIG||{demo:false};
-const S={t:0,playing:false,speed:1,videoURL:null,file:null,filter:'all',alertScope:'current',loaded:false,running:false,cancel:false,jobId:null,
+const S={t:0,playing:false,speed:1,videoURL:null,file:null,filter:'all',loaded:false,running:false,cancel:false,jobId:null,
   progress:0,srcName:'',layers:{boxes:true,skel:false,labels:true,art:false},mlayers:{trails:true,zones:true,heat:false,all:false},mapTab:'events',heatMode:'presence'};
 const vid=$('#vid');
 let LIVE=null;
-let GLOBAL_ALERTS=[];
 let JOBS_FILTER='all';
 let globalSSE=null;
 S.mode=(()=>{try{return localStorage.getItem('ef_mode')==='rt'?'rt':'batch'}catch{return 'batch'}})();S.liveSim=false;
@@ -398,7 +397,6 @@ const API={
       updateChipAndBanner(null);
       if((stateChanged||forceRefresh)&&typeof loadSites==='function')loadSites();
       if((stateChanged||forceRefresh)&&typeof loadJobs==='function')loadJobs();
-      if((stateChanged||forceRefresh)&&S.alertScope==='global')renderAlerts();
     }else if(nextState==='auth'){
       if(stateChanged)this._sessionEpoch++;
       this.streamTicket='';
@@ -415,7 +413,6 @@ const API={
       updateChipAndBanner(health);
       if((stateChanged||forceRefresh)&&typeof loadSites==='function')loadSites();
       if((stateChanged||forceRefresh)&&typeof loadJobs==='function')loadJobs();
-      if((stateChanged||forceRefresh)&&S.alertScope==='global')renderAlerts();
     }else{
       const gpuStale=this._gpuSeq!==startGpuSeq;
       if(bmsg){bmsg.textContent='đã kết nối ✓';bmsg.style.color='var(--ok)'}
@@ -430,7 +427,6 @@ const API={
         loadGpuConfig();
         if(typeof loadSites==='function')loadSites();
         if(typeof loadJobs==='function')loadJobs();
-        if(S.alertScope==='global')renderAlerts();
       }else if((!gpuStale&&gpuCameOnline)||(this._sitesNeedRetry&&this._gpuOnline)){
         if(typeof loadSites==='function')loadSites();
       }
@@ -663,10 +659,6 @@ function applyAlertReviewLive(evData){
     const ev=DATA.events.find(x=>String(x.id)===String(evData.event_id)||String(x.alert_id)===String(evData.alert_id)||(S.jobId&&`${S.jobId}:${x.id}`===String(evData.alert_id)));
     if(ev)ev.review=evData.review;
   }
-  if(GLOBAL_ALERTS&&GLOBAL_ALERTS.length){
-    const item=GLOBAL_ALERTS.find(x=>x.alert_id===evData.alert_id||(x.job_id===evData.job_id&&String(x.event_id)===String(evData.event_id)));
-    if(item)item.review=evData.review;
-  }
   renderAlerts();
 }
 
@@ -732,52 +724,6 @@ function reviewBadge(rv){return rv==='ok'?'<span class="st ok">✓ Đã xác nh�
 async function renderAlerts(){
   const box=$('#alerts');
   if(!box)return;
-
-  if(S.alertScope==='global'){
-    if(!API.ok){
-      box.innerHTML='<p class="note">Chưa kết nối Backend. Mở Cài đặt để kết nối máy chủ và xem toàn bộ lịch sử cảnh báo.</p>';
-      return;
-    }
-    if(API.authRequired&&!API.authenticated){
-      box.innerHTML='<p class="note">Máy chủ Backend yêu cầu xác thực. Mở Cài đặt để nhập Mã truy cập Backend (API Key).</p>';
-      return;
-    }
-    box.innerHTML='<p class="note">Đang tải lịch sử cảnh báo…</p>';
-    try{
-      let q='/api/alerts?limit=100';
-      if(S.filter!=='all')q+=`&decision=${encodeURIComponent(S.filter)}`;
-      const res=await(await API.f(q)).json();
-      GLOBAL_ALERTS=res.items||[];
-      if(!GLOBAL_ALERTS.length){
-        box.innerHTML='<p class="note empty">Không có cảnh báo nào phù hợp bộ lọc.</p>';
-        return;
-      }
-      const fallbackImg=noImg();
-      const cards=await Promise.all(GLOBAL_ALERTS.map(async a=>{
-        const lab=evLabel(a);const col=evColor(a);
-        const imgUrl=a.img_url?(await API.mediaUrl(a.img_url)):fallbackImg;
-        const startStr=a.start_s!=null?fmt(a.start_s):'0:00';
-        const endStr=a.end_s!=null?fmt(a.end_s):'0:00';
-        const confStr=a.confidence==null?'—':((a.confidence*100)|0)+'%';
-        const jobLabel=a.job_name||a.job_id||'';
-        const camLabel=a.cam?` · ${a.cam}`:'';
-        const evText=(a.evidence||'').trim();
-        const whyHtml=evText?`<div class="why">“${esc(evText)}”</div>`:'';
-        const btn=a.review?reviewBadge(a.review)
-          :`<button type="button" class="btn sm" data-global-rv="ok" data-alert-id="${esc(a.alert_id)}">Xác nhận</button><button type="button" class="btn sm" data-global-rv="no" data-alert-id="${esc(a.alert_id)}">Bỏ qua</button>`;
-        return `<div class="al" data-alert-id="${esc(a.alert_id)}" style="--c:${col}"><img src="${imgUrl}" alt="" onerror="this.onerror=null;this.src=noImg()">
-          <div><div class="hd"><span class="badge">${lab}</span><b>Visitor #${a.track_id!=null?a.track_id:'?'}</b><span class="meta">→ ${esc(a.artifact_id||'Hiện vật')}</span></div>
-          <div class="meta">${startStr}–${endStr} · ${esc(jobLabel)}${esc(camLabel)} · VLM tin cậy ${confStr}</div>
-          ${whyHtml}<div class="acts">${btn}</div></div></div>`;
-      }));
-      box.innerHTML=cards.join('');
-    }catch(err){
-      box.innerHTML=`<p class="note err">Lỗi tải cảnh báo: ${esc(err.message)}</p>`;
-    }
-    return;
-  }
-
-  // S.alertScope === 'current'
   const list=listEvents().filter(e=>S.filter==='all'||e.decision===S.filter);
   if(!list.length){box.innerHTML='<p class="note empty">Chưa có cảnh báo.</p>';return}
   box.innerHTML=list.map(e=>{
@@ -1983,8 +1929,6 @@ $('#tl').onkeydown=e=>{
 };
 
 $('#filters').onclick=e=>{const b=e.target.closest('[data-f]');if(!b)return;S.filter=b.dataset.f;$$('#filters .tg').forEach(x=>x.classList.toggle('on',x===b));renderAlerts()};
-const _ass=$('#alertScopeSel');
-if(_ass)_ass.onclick=e=>{const b=e.target.closest('[data-scope]');if(!b)return;S.alertScope=b.dataset.scope;$$('#alertScopeSel .tg').forEach(x=>x.classList.toggle('on',x===b));renderAlerts()};
 
 const _jf=$('#jobsFilters');
 if(_jf)_jf.onclick=e=>{const b=e.target.closest('[data-jf]');if(!b)return;JOBS_FILTER=b.dataset.jf;$$('#jobsFilters .tg').forEach(x=>x.classList.toggle('on',x===b));loadJobs()};
@@ -2003,16 +1947,6 @@ if(_jl)_jl.onclick=async e=>{
 
 $('#alerts').onclick=async e=>{
   const sk=e.target.closest('[data-seek]');if(sk){seek(+sk.dataset.seek);return}
-  const grv=e.target.closest('[data-global-rv]');
-  if(grv){
-    const aid=grv.dataset.alertId,rv=grv.dataset.globalRv;
-    try{
-      await API.f(`/api/alerts/${encodeURIComponent(aid)}`,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({review:rv})});
-      const it=GLOBAL_ALERTS.find(x=>x.alert_id===aid);if(it)it.review=rv;
-      renderAlerts();
-    }catch(err){alert('Lỗi cập nhật đánh giá: '+err.message)}
-    return;
-  }
   const rv=e.target.closest('[data-rv]');
   if(rv){
     const ev=DATA.events.find(x=>x.id==rv.dataset.id);
@@ -2028,16 +1962,7 @@ $('#alerts').onclick=async e=>{
   }
 };
 
-$('#csvBtn').onclick=async()=>{
-  if(S.alertScope==='global'){
-    if(!API.ok){alert('Vui lòng kết nối Backend trước khi xuất CSV toàn lịch sử.');return}
-    if(API.authRequired&&!API.authenticated){alert('Vui lòng xác thực Backend (nhập Mã truy cập API Key) trước khi xuất CSV toàn lịch sử.');return}
-    let p='/api/alerts/export.csv?1=1';
-    if(S.filter!=='all')p+=`&decision=${encodeURIComponent(S.filter)}`;
-    const url=await API.mediaUrl(p);
-    const a=document.createElement('a');a.href=url;a.download='exhibitflow_alerts.csv';a.click();
-    return;
-  }
+$('#csvBtn').onclick=()=>{
   const rows=[['id','bat_dau_s','ket_thuc_s','khach','artifact_id','camera','hien_vat','hanh_vi','quyet_dinh','tin_cay','danh_gia','ghi_chu_vlm']];
   const list=S.filter==='all'?DATA.events:DATA.events.filter(e=>e.decision===S.filter);
   list.forEach(e=>{const a=DATA.arts.find(a=>a.id===e.art);

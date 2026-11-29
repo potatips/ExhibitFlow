@@ -25,5 +25,6 @@ test("v-dash places Cảnh báo hành vi left of Dừng chân theo hiện vật 
   const idxJobs = dash.indexOf('id="jobsCard"');
   assert.ok(idxJobs > idxGrid, "Expected #jobsCard (Lịch sử phân tích) at the bottom after .grid2");
 
+  assert.doesNotMatch(gridBody, /id=["']alertScopeSel["']|Toàn lịch sử/);
   assert.match(css, /\.grid2\s*\{[^}]*display:\s*grid[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/s);
 });
