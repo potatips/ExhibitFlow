@@ -1062,7 +1062,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             live_md = await gpu.live_map_data(job_id, is_site=True, init=init)
             if live_md is not None:
                 return live_md
-        return {"ready": False, "has_map": False, "t": 0.0, "events": []}
+        return {"ready": False, "has_map": False, "has_frame": False, "t": 0.0, "events": []}
 
     @app.get("/api/site-jobs/{job_id}/video/{cam}", dependencies=media_auth)
     def site_job_video(job_id: str, cam: str) -> Response:

@@ -32,4 +32,7 @@ test("live mode keeps render_live: true and uses rendered job video on completio
   assert.doesNotMatch(appJs, /\$\{i\+1\}\/\$\{n\}|\$\{j\.stage\+1\}\/\$\{j\.stages\.length\}/);
   assert.match(appJs, /siteMapLoop\(id,/);
   assert.match(appJs, /SITEDATA&&SITEDATA\.liveT!=null/);
+  assert.match(appJs, /LIVE&&!LIVE\.hasFrame/);
+  assert.match(appJs, /feedLiveDots/);
+  assert.match(appJs, /liveSceneFromDots/);
 });

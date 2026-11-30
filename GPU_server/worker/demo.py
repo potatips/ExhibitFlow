@@ -920,6 +920,7 @@ class DemoRuntime:
             mp = j["job_dir"] / "map.png"
             out: dict[str, Any] = {
                 "has_map": mp.is_file(),
+                "has_frame": j["status"] not in ("idle", "loading"),
                 "version": j["map_version"],
                 "frame": -1 if j["status"] in ("idle", "loading") else int(j.get("frame_idx", 0)),
                 "fps": j["fps"],
@@ -946,14 +947,16 @@ class DemoRuntime:
             jdir = Path(j["job_dir"])
             rpath = jdir / "site_result.json"
             if not rpath.is_file():
-                return {"ready": False, "has_map": False, "t": 0.0, "events": []}
+                return {"ready": False, "has_map": False, "has_frame": False, "t": 0.0, "events": []}
             raw = json.loads(rpath.read_text(encoding="utf-8"))
             frames = raw.get("frames") or []
             max_t = float(frames[-1]["t"]) if frames else 0.0
             res: dict[str, Any] = {
                 "ready": True,
                 "has_map": (jdir / "global_2d_map.png").is_file(),
+                "has_frame": True,
                 "t": max_t,
+                "people": None,
                 "events": [],
             }
             if init:

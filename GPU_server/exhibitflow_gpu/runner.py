@@ -209,6 +209,8 @@ class State:
             self.source = None
             self.frame_jpeg = None
             self.frame_seq = 0
+            self.frame_encoded_idx = -1
+            self.frame_people = []
             self.frame_size = (0, 0)
             self.people = []
             self.artifacts = []
@@ -235,7 +237,7 @@ class State:
         with self.lock:
             self.logs.append(f"{time.strftime('%H:%M:%S')}  {msg}")
 
-    def set_frame(self, bgr, tracks, size, idx, n, fps, e2e, force=False):
+    def set_frame(self, bgr, tracks, size, idx, n, fps, e2e, force=False, people=None):
         now = time.time()
         with self.lock:
             self.frame_idx, self.n_frames, self.fps, self.e2e_ms = idx, n, fps, e2e
@@ -247,6 +249,8 @@ class State:
             with self.lock:
                 self.frame_jpeg = buf.tobytes()
                 self.frame_seq += 1
+                self.frame_encoded_idx = int(idx)
+                self.frame_people = list(people) if people is not None else list(self.people)
                 self.frame_size = size
                 self._t_jpeg = now
 
@@ -276,6 +280,7 @@ class PipelineRunner:
         self.state, self.thread, self.ctx, self.cancel = state, None, None, threading.Event()
         self.local = local
         self.engine, self.loader, self.load_lock = None, None, threading.Lock()
+        self.frame_projector = None
         state.models_stage = lambda: getattr(self.engine, 'stage', '') if self.engine is not None else ''
 
     def running(self):
@@ -363,19 +368,22 @@ class PipelineRunner:
         if auto_map(st.settings):
             H = np.array(st.map_H, np.float64) if st.map_H is not None else np.eye(3)
         W, Hh = vis.shape[1], vis.shape[0]
-        people = []
-        pts = []
-        for r in p.tracks or []:
-            x1, y1, x2, y2 = r['box']
-            pts.append([[((x1 + x2) / 2) / W, y2 / Hh]])
         contact = {s['track_id'] for s in (p.states or []) if s['state'] == 'CONTACT_LIKE'}
-        if pts:
-            proj = cv2.perspectiveTransform(np.array(pts, np.float32), H)
-            alarms = ctx.board.active(p.idx, int(ctx.rt['alarm_show_sec'] * ctx.fps))
-            for r, q in zip(p.tracks, proj):
-                tid = r['id']
-                state = 'alert' if tid in alarms else 'contact' if tid in contact else 'idle'
-                people.append(dict(id=int(tid), x=float(q[0][0]), y=float(q[0][1]), state=state))
+        alarms = ctx.board.active(p.idx, int(ctx.rt['alarm_show_sec'] * ctx.fps), persist=ctx.rt.get('alarm_persist', True)) if (p.tracks) else {}
+        if self.frame_projector is not None:
+            people = self.frame_projector(p.tracks or [], (W, Hh), alarms, contact)
+        else:
+            people = []
+            pts = []
+            for r in p.tracks or []:
+                x1, y1, x2, y2 = r['box']
+                pts.append([[((x1 + x2) / 2) / W, y2 / Hh]])
+            if pts:
+                proj = cv2.perspectiveTransform(np.array(pts, np.float32), H)
+                for r, q in zip(p.tracks, proj):
+                    tid = r['id']
+                    state = 'alert' if tid in alarms else 'contact' if tid in contact else 'idle'
+                    people.append(dict(id=int(tid), x=float(q[0][0]), y=float(q[0][1]), state=state))
         st.timeline[int(p.idx)] = [
             [[int(r['id']), *(round(float(v), 4) for v in (r['box'][0] / W, r['box'][1] / Hh, r['box'][2] / W, r['box'][3] / Hh)),
               1 if r['id'] in contact else 0] for r in p.tracks or []],
@@ -406,7 +414,7 @@ class PipelineRunner:
         st.detections_total += len(p.tracks or [])
         st.set_frame(vis, [dict(id=r['id'], box=list(map(float, r['box']))) for r in p.tracks or []],
                      (W, Hh), p.idx, ctx.n, perf['fps'], perf['e2e_ms'],
-                     force=bool(getattr(p, 'redraw', False)))
+                     force=bool(getattr(p, 'redraw', False)), people=people)
 
     def _alert_hook(self, ctx, task, rec, behavior, conf):
         st = self.state

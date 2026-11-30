@@ -600,13 +600,19 @@ class RealRuntime:
         v = self._view(j)
         with self.state.lock:
             has = self.state.map_path is not None and Path(self.state.map_path).is_file()
+            seq = int(self.state.frame_seq)
+            enc_idx = int(getattr(self.state, "frame_encoded_idx", -1))
+            has_frame = bool(seq > 0 and self.state.status == "running")
             frame_idx = (
                 -1
                 if self.state.status in ("idle", "loading") and not self.state.timeline
-                else int(self.state.frame_idx)
+                else (enc_idx if enc_idx >= 0 else int(self.state.frame_idx))
             )
+            ppl = list(getattr(self.state, "frame_people", [])) if seq > 0 else list(self.state.people)
             out: dict[str, Any] = {
                 "has_map": has,
+                "has_frame": has_frame,
+                "seq": seq,
                 "version": self.state.map_version,
                 "frame": frame_idx,
                 "fps": vfps,
@@ -617,7 +623,7 @@ class RealRuntime:
                         "y": round(p["y"], 4),
                         "state": p.get("state", "idle"),
                     }
-                    for p in self.state.people
+                    for p in ppl
                 ],
                 "artifacts": [
                     {"id": a["id"], "x": round(a["x"], 4), "y": round(a["y"], 4)} for a in self.state.artifacts
@@ -669,24 +675,43 @@ class RealRuntime:
 
         has_map = (out_path / "global_2d_map.png").is_file()
         max_t = float(meta["max_t"])
-        t_cur = 0.0
+        t_cur: Optional[float] = None
+        has_frame = False
+        seq = 0
+        live_people: Optional[list[dict[str, Any]]] = None
         live_events: list[dict[str, Any]] = []
         stage = int(j.get("stage") or 0)
         if stage >= 3 or j.get("status") == "done":
             t_cur = max_t
+            has_frame = True
         elif stage == 2:
             if "par_progress" in j and not self.runner.running():
-                t_cur = round(float(j["par_progress"]) * max_t, 3)
+                prog = float(j["par_progress"])
+                t_cur = round(prog * max_t, 3)
+                has_frame = prog > 0.0
             elif self.runner.running():
                 with self.state.lock:
                     st = self.state.status
-                    fi = int(self.state.frame_idx)
+                    seq = int(self.state.frame_seq)
+                    enc_idx = int(getattr(self.state, "frame_encoded_idx", -1))
+                    fi = enc_idx if enc_idx >= 0 else int(self.state.frame_idx)
+                    f_ppl = list(getattr(self.state, "frame_people", []))
                     alerts = list(self.state.alerts)
-                if st == "running":
+                if st == "running" and seq > 0:
+                    has_frame = True
                     vfps = float(j.get("cur_fps") or meta["fps"] or 25.0)
                     t_cur = round(fi / max(vfps, 1.0), 3)
                     if max_t > 0:
                         t_cur = min(max_t, t_cur)
+                    live_people = [
+                        {
+                            "id": p["id"],
+                            "x": round(float(p["x"]), 4),
+                            "y": round(float(p["y"]), 4),
+                            "state": p.get("state", "idle"),
+                        }
+                        for p in f_ppl
+                    ]
                 votes = self._app_site_ids.get("votes") or {}
                 live_map = self._app_site_ids.get("map") or {}
                 for a in alerts:
@@ -710,7 +735,11 @@ class RealRuntime:
         res: dict[str, Any] = {
             "ready": True,
             "has_map": has_map,
+            "has_frame": has_frame,
+            "seq": seq,
+            "cam": j.get("cur_cam"),
             "t": t_cur,
+            "people": live_people,
             "events": live_events,
         }
         if init:
@@ -992,6 +1021,35 @@ class RealRuntime:
                                 (vi["width"], vi["height"]),
                                 gallery=gallery,
                             )
+                            vw0, vh0 = float(vi["width"] or 1.0), float(vi["height"] or 1.0)
+
+                            def _site_proj(tracks, wh, alarms, contact, _mp=mp0, _vw=vw0, _vh=vh0):
+                                if not tracks:
+                                    return []
+                                import numpy as np
+
+                                sx, sy = _vw / max(float(wh[0]), 1.0), _vh / max(float(wh[1]), 1.0)
+                                feet = [(((r["box"][0] + r["box"][2]) / 2.0) * sx, r["box"][3] * sy) for r in tracks]
+                                xy = np.asarray(_mp(feet), float).reshape(-1, 2)
+                                gm = self._app_site_ids.get("map") or {}
+                                out = []
+                                for r, pxy in zip(tracks, xy):
+                                    if not np.isfinite(pxy).all():
+                                        continue
+                                    tid = int(r["id"])
+                                    gid = int(gm.get(tid, tid))
+                                    st_name = "alert" if tid in alarms else "contact" if tid in contact else "idle"
+                                    out.append(
+                                        {
+                                            "id": gid,
+                                            "x": round(float(pxy[0]), 4),
+                                            "y": round(float(pxy[1]), 4),
+                                            "state": st_name,
+                                        }
+                                    )
+                                return out
+
+                            self.runner.frame_projector = _site_proj
                         except Exception as exc:  # noqa: BLE001
                             job["log"].append(f"[events] {cam}: không đổi được sang ID chung ({exc})")
                         tls[cam] = self._analyze_video(path)
@@ -1002,6 +1060,7 @@ class RealRuntime:
                         errors.append(f"{cam}: {type(exc).__name__}: {exc}")
                         job["log"].append(f"[events] {cam} error: {exc}")
             finally:
+                self.runner.frame_projector = None
                 job.pop("cur_cam", None)
                 job.pop("cur_fps", None)
                 self._app_site_ids["labeler"] = None

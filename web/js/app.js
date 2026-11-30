@@ -767,9 +767,51 @@ function loadData(data,videoURL,opts={}){
 function resetData(){resetMap();hideLive();S.liveSim=false;DATA=EMPTY;D=60;derive();S.loaded=false;S.t=0;document.body.classList.remove('real');$('#map').hidden=false;$('#mapNote').hidden=true;renderAll()}
 
 /* ---------- Map 2D thật (multicam-2d-floorplan-tracker qua backend): ảnh map + vị trí người / hiện vật ---------- */
-const MAP0=()=>({ver:-1,img:null,people:[],arts:[],frames:null,keys:null,fps:25,shown:0,hist:[],flagged:new Map(),series:null,part:null,heat:null,analytics:null,exStats:null});
+const MAP0=()=>({ver:-1,img:null,people:[],arts:[],frames:null,keys:null,fps:25,shown:0,hist:[],flagged:new Map(),series:null,part:null,heat:null,analytics:null,exStats:null,liveDots:null});
 let MAP=MAP0();
 function resetMap(){MAP=MAP0();if(typeof SITEDATA!=='undefined')SITEDATA=null}
+const newLiveDots=()=>({cam:null,dots:new Map(),trails:new Map(),flagged:new Map(),at:0});
+function feedLiveDots(box,people,cam,events,hasFrame){
+  if(!box||!hasFrame)return;
+  const ld=box.liveDots||(box.liveDots=newLiveDots());
+  if(cam&&ld.cam&&cam!==ld.cam){ld.dots.clear();ld.trails.clear();ld.flagged.clear()}
+  if(cam)ld.cam=cam;
+  const now=performance.now(),seen=new Set();ld.at=now;
+  for(const e of events||[]){if(e.id!=null&&!ld.flagged.has(e.id))ld.flagged.set(e.id,e.behavior||'touching')}
+  for(const p of people||[]){
+    if(!Number.isFinite(p.x)||!Number.isFinite(p.y))continue;
+    seen.add(p.id);
+    const cur=ld.dots.get(p.id);
+    if(!cur)ld.dots.set(p.id,{x:p.x,y:p.y,tx:p.x,ty:p.y,t:now,seen:now,state:p.state||'idle'});
+    else{cur.tx=p.x;cur.ty=p.y;cur.seen=now;cur.state=p.state||cur.state}
+    if(p.state==='alert'&&!ld.flagged.has(p.id))ld.flagged.set(p.id,'stealing');
+    const tr=ld.trails.get(p.id)||[];const lp=tr[tr.length-1];
+    if(!lp||Math.hypot(p.x-lp[0],p.y-lp[1])>0.01){tr.push([p.x,p.y]);if(tr.length>240)tr.shift();ld.trails.set(p.id,tr)}
+  }
+  for(const[id,d]of ld.dots)if(!seen.has(id)&&now-d.seen>380)ld.dots.delete(id);
+}
+function liveSceneFromDots(ld){
+  if(!ld)return null;
+  const now=performance.now();
+  for(const d of ld.dots.values()){
+    const dt=Math.min(0.1,(now-(d.t||now))/1000);d.t=now;
+    const a=1-Math.exp(-dt/0.075);
+    d.x+=(d.tx-d.x)*a;d.y+=(d.ty-d.y)*a;
+  }
+  if(ld.flagged.size){
+    const trails=[];
+    for(const[id,beh]of ld.flagged){
+      const d=ld.dots.get(id),tr=ld.trails.get(id)||[];
+      const pts=tr.length?tr.map(q=>[q[0],q[1]]):[];
+      if(d)pts.push([d.x,d.y]);
+      if(pts.length)trails.push({id,behavior:beh,pts});
+    }
+    if(trails.length)return{filtered:true,people:[],trails};
+  }
+  const people=[];
+  for(const[id,d]of ld.dots)people.push({id,x:d.x,y:d.y});
+  return{filtered:false,people,trails:[]};
+}
 async function pollMap(id,alive,full){
   try{const d=await(await API.f(`/api/jobs/${id}/map/data${full?'?full=1':''}`)).json();
     if(!alive()&&!full)return;
@@ -777,10 +819,11 @@ async function pollMap(id,alive,full){
     MAP.people=d.people||[];MAP.arts=d.artifacts||[];MAP.fps=d.fps||MAP.fps;
     if(!full&&d.frame>=0){const t=d.frame/MAP.fps,last=MAP.hist[MAP.hist.length-1];
       if(!last||t>last.t){MAP.hist.push({t,people:MAP.people.map(p=>({id:p.id,x:p.x,y:p.y}))});
-        for(const p of MAP.people)if(p.state==='alert'&&!MAP.flagged.has(p.id))MAP.flagged.set(p.id,{id:p.id,behavior:'stealing',start:t})}}
+        for(const p of MAP.people)if(p.state==='alert'&&!MAP.flagged.has(p.id))MAP.flagged.set(p.id,{id:p.id,behavior:'stealing',start:t})}
+      feedLiveDots(MAP,MAP.people,null,null,d.has_frame!==false)}
     if(full&&d.frames){MAP.frames=d.frames;MAP.keys=Object.keys(d.frames).map(Number).sort((a,b)=>a-b);MAP.series=null;MAP.part=null;MAP.heat=null;MAP.analytics=null;MAP.exStats=null;if(typeof renderAnalytics==='function')renderAnalytics();if(typeof renderExStats==='function')renderExStats()}
   }catch{}}
-async function mapLoop(id,alive){while(alive()){await pollMap(id,alive,false);await sleep(1000)}}
+async function mapLoop(id,alive){while(alive()){await pollMap(id,alive,false);await sleep(LIVE?150:1000)}}
 function mapScene(t){
   const done=!LIVE&&!!MAP.keys&&MAP.keys.length>0;
   if(done){
@@ -815,9 +858,10 @@ function drawRealBase(c){
   return{x,w,h,iw,ih,ox,oy,X:v=>ox+v*iw,Y:v=>oy+v*ih}}
 function drawRealMap(c,t){
   const b=drawRealBase(c);if(!b)return;
+  if(LIVE&&MAP.liveDots){const sc=liveSceneFromDots(MAP.liveDots);if(sc){drawScenePeople(b.x,sc,b.X,b.Y,'#111214',true);return}}
   const m=mapScene(t);
   drawScenePeople(b.x,EFPlay.sceneAt(m.tracks,m.events,m.t),b.X,b.Y,'#111214',true)}
-const mapOnHold=()=>S.running&&!LIVE&&S.mode==='batch'&&!camMode();
+const mapOnHold=()=>S.running&&((!LIVE&&S.mode==='batch'&&!camMode())||(LIVE&&!LIVE.hasFrame));
 function drawMapHold(c){const {x,w,h}=fit(c);if(w<30||h<30)return false;x.clearRect(0,0,w,h);x.fillStyle='#F7F8F6';x.fillRect(0,0,w,h);
   drawCanvasNotice(x,w,h,'Processing video…');MAP.shown=0;MAP.unit='people';setMapInfo('');return false}
 function drawMapPanel(t,c=$('#map')){   // true nếu đã vẽ map thật; false thì vẽ khung giữ chỗ như cũ
@@ -904,7 +948,6 @@ async function attachLiveStream(streamPath,snapPath,isAlive){
       try{
         const u=await blobUrl(snapPath);
         if(u&&isAlive()){
-          gotFrame=true;
           const old=img.src;img.src=u;
           if(old&&old.startsWith('blob:'))URL.revokeObjectURL(old);
         }
@@ -919,7 +962,7 @@ async function attachLiveStream(streamPath,snapPath,isAlive){
       framesPoll();
     }
   };
-  img.onload=()=>{if(img.naturalWidth>0)gotFrame=true};
+  img.onload=()=>{if(img.naturalWidth>0){gotFrame=true;if(isAlive()&&LIVE)LIVE.hasFrame=true}};
   img.onerror=fallback;
   const streamUrl=await API.mediaUrl(streamPath);
   if(!isAlive())return;
@@ -940,7 +983,7 @@ async function runLive(src){
   resetMap();
   if(liveOnly){
     prepareLiveView(S.file?S.file.name:(src.split(/[\/]/).pop()||'Live video'));
-    LIVE={id,after:0,meta:null,banner:null};mine=LIVE;
+    LIVE={id,after:0,meta:null,banner:null,hasFrame:false};mine=LIVE;
     mapLoop(id,()=>!stop&&LIVE===mine);
     attachLiveStream(`/api/jobs/${id}/live/stream`,`/api/jobs/${id}/live`,()=>!stop&&LIVE===mine);
   }else{
@@ -1033,7 +1076,7 @@ async function runLive(src){
 /* ---------- Realtime ---------- */
 function prepareLiveView(name){
   S.videoURL=null;vid.removeAttribute('src');vid.hidden=true;$('#vmsg').hidden=true;
-  $('#liveimg').hidden=false;$('#rthud').hidden=true;
+  $('#liveimg').removeAttribute('src');$('#liveimg').hidden=false;$('#rthud').hidden=true;
   DATA={real:true,raw:null,meta:{duration:60,camera_id:name,width:960,height:540,nw:960},arts:[],tracks:[],events:[]};D=60;derive();
   S.loaded=true;S.t=0;S.filter='all';document.body.classList.add('real');S.srcName=name;
   $('#map').hidden=false;$('#mapNote').hidden=true;renderAll()}
@@ -1064,7 +1107,7 @@ async function runRealtime(src,cam){
   setStatus('Realtime: starting');logLine('Realtime: sending request to backend…');
   const resSubmit=await(await API.f('/api/jobs',{method:'POST',body:fd})).json();
   const id=resSubmit.job_id;S.jobId=id;
-  prepareLiveView(cam?camChoice().name:(S.file?S.file.name:src));LIVE={id,after:0,meta:null,banner:null};const mine=LIVE;resetMap();mapLoop(id,()=>LIVE===mine);
+  prepareLiveView(cam?camChoice().name:(S.file?S.file.name:src));LIVE={id,after:0,meta:null,banner:null,hasFrame:false};const mine=LIVE;resetMap();mapLoop(id,()=>LIVE===mine);
 
   let stop=false;
   attachLiveStream(`/api/jobs/${id}/live/stream`,`/api/jobs/${id}/live`,()=>!stop&&LIVE===mine);
@@ -1263,7 +1306,7 @@ async function runSite(files,siteId){
       const stageFrac=(j.stage===2&&j.progress!=null)?(2+j.progress):(j.stage+.5);
       S.progress=stageFrac/(j.stages&&j.stages.length?j.stages.length:3)*100;renderKpis();
       if(S.liveStream&&j.stage>=2&&!siteLive){
-        prepareLiveView(site.name);LIVE={id,after:0,meta:null,banner:null};siteLive=LIVE;
+        prepareLiveView(site.name);LIVE={id,after:0,meta:null,banner:null,hasFrame:false};siteLive=LIVE;
         siteMapLoop(id,()=>!siteStop&&LIVE===siteLive);
         attachLiveStream(`/api/site-jobs/${id}/live/stream`,`/api/site-jobs/${id}/live`,()=>!siteStop&&LIVE===siteLive);
       }
@@ -1304,15 +1347,16 @@ async function siteMapLoop(id,alive){
       if(d&&d.ready){
         if(!inited&&Array.isArray(d.frames)){
           const sd=buildSiteData(d);
-          sd.liveT=typeof d.t==='number'?d.t:0;sd.liveAt=performance.now();sd.liveEvs=new Map();
+          sd.liveT=typeof d.t==='number'?d.t:0;sd.liveEvs=new Map();
           try{sd.heat=computeSiteHeat(sd)}catch{}
           sd.view=computeSiteView(sd);
           try{if(sd.heat)sd.analytics=EFAnalytics.computeMuseumAnalytics({heatmap:sd.heat,cams:sd.cams,exhibits:sd.artifacts})}catch{}
           SITEDATA=sd;inited=true;
           if(d.has_map)loadImg(`/api/site-jobs/${id}/map`).then(im=>{if(alive()&&SITEDATA===sd&&im){sd.mapImg=im;sd.view=computeSiteView(sd)}});
         }
-        if(SITEDATA){
-          if(typeof d.t==='number'){SITEDATA.liveT=d.t;SITEDATA.liveAt=performance.now()}
+        if(SITEDATA&&d.has_frame!==false){
+          if(typeof d.t==='number')SITEDATA.liveT=d.t;
+          if(Array.isArray(d.people))feedLiveDots(SITEDATA,d.people,d.cam||null,d.events,true);
           if(Array.isArray(d.events)&&d.events.length){
             const evMap=SITEDATA.liveEvs||(SITEDATA.liveEvs=new Map());
             for(const e of d.events){
@@ -1325,14 +1369,11 @@ async function siteMapLoop(id,alive){
         }
       }
     }catch{}
-    await sleep(900);
+    await sleep(150);
   }
 }
 function siteTime(t){
-  if(LIVE&&SITEDATA&&SITEDATA.liveT!=null){
-    const dt=SITEDATA.liveAt?(performance.now()-SITEDATA.liveAt)/1000:0;
-    return Math.min(SITEDATA.duration||Infinity,SITEDATA.liveT+Math.min(1.0,Math.max(0,dt)));
-  }
+  if(LIVE&&SITEDATA&&SITEDATA.liveT!=null)return SITEDATA.liveT;
   return S.videoURL?t:Infinity;
 }
 function buildSiteData(res){
@@ -1398,7 +1439,7 @@ function drawSiteMap(c,t){
   if(S.mapTab==='heat'){drawSiteHeat(B,T);return}
   if(S.mapTab==='bottleneck'||S.mapTab==='flow'||S.mapTab==='deadzone'){drawSiteOverlay(B,S.mapTab,T);return}
   siteCams(B,false);
-  const scene=EFPlay.sceneAt(D_.tracks,D_.evs,T);
+  const scene=(LIVE&&D_.liveDots)?liveSceneFromDots(D_.liveDots):EFPlay.sceneAt(D_.tracks,D_.evs,T);
   drawScenePeople(x,scene,X,Y,B.ink,!!D_.mapImg);
   if(D_.err){x.fillStyle='#555E66';x.font='500 13px '+UI_FONT;x.textAlign='center';x.fillText('Behavior analysis failed, please try again',w/2,h-18)}
   setMapInfo(scene.filtered?`${scene.trails.length} anomalies · ${D_.events.length} behaviors`
