@@ -366,3 +366,35 @@ def test_single_job_render_live_false_streams_frames(client: TestClient) -> None
     job_id = r.json()["job_id"]
     final = _wait_job_done(client, job_id)
     assert final["status"] == "done"
+    md = client.get(f"/internal/jobs/{job_id}/map/data", headers=HEADERS).json()
+    assert isinstance(md.get("frame"), int) and md["frame"] >= 0
+
+
+def test_site_job_live_map_endpoints(client: TestClient) -> None:
+    mp4 = minimal_mp4_bytes()
+    calib = json.dumps({"width": 640, "height": 360, "fps": 4.0, "K": [[500, 0, 320], [0, 500, 180], [0, 0, 1]]})
+    r = client.post(
+        "/internal/site-jobs",
+        headers=HEADERS,
+        data={"site": "__custom__", "events": "1", "label_0": "Cam1", "calib_0": calib},
+        files={"cam_0": ("c1.mp4", mp4, "video/mp4")},
+    )
+    assert r.status_code == 200
+    sjid = r.json()["job_id"]
+    # Initially stages 0/1: endpoint returns ready=False cleanly without 404
+    init_early = client.get(f"/internal/site-jobs/{sjid}/map/data?init=1", headers=HEADERS)
+    assert init_early.status_code == 200
+    _wait_site_job_done(client, sjid)
+
+    md_init = client.get(f"/internal/site-jobs/{sjid}/map/data?init=1", headers=HEADERS)
+    assert md_init.status_code == 200
+    body = md_init.json()
+    assert body["ready"] is True and body["has_map"] is True
+    assert "bounds" in body and "cameras" in body and len(body["frames"]) > 0
+
+    md_tick = client.get(f"/internal/site-jobs/{sjid}/map/data", headers=HEADERS)
+    assert md_tick.status_code == 200
+    assert md_tick.json()["ready"] is True and "frames" not in md_tick.json()
+
+    mp = client.get(f"/internal/site-jobs/{sjid}/map", headers=HEADERS)
+    assert mp.status_code == 200 and mp.content.startswith(b"\x89PNG")

@@ -30,4 +30,6 @@ test("live mode keeps render_live: true and uses rendered job video on completio
   assert.doesNotMatch(appJs, /\$\('#rthud'\)\.hidden=false/);
   assert.doesNotMatch(appJs, /VLM confidence|VLM judged|VLM concluded|VLM insufficient|waiting for VLM verdict/);
   assert.doesNotMatch(appJs, /\$\{i\+1\}\/\$\{n\}|\$\{j\.stage\+1\}\/\$\{j\.stages\.length\}/);
+  assert.match(appJs, /siteMapLoop\(id,/);
+  assert.match(appJs, /SITEDATA&&SITEDATA\.liveT!=null/);
 });

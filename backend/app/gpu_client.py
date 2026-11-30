@@ -419,13 +419,19 @@ class GPUClient:
         except GPUClientError:
             return None
 
-    async def live_map(self, job_id: str) -> bytes | None:
-        return await self._get_bytes(f"/internal/jobs/{job_id}/map", timeout=5.0)
+    async def live_map(self, job_id: str, is_site: bool = False) -> bytes | None:
+        kind = "site-jobs" if is_site else "jobs"
+        return await self._get_bytes(f"/internal/{kind}/{job_id}/map", timeout=5.0)
 
-    async def live_map_data(self, job_id: str, full: int = 0) -> dict[str, Any] | None:
+    async def live_map_data(
+        self, job_id: str, full: int = 0, is_site: bool = False, init: int = 0
+    ) -> dict[str, Any] | None:
+        kind = "site-jobs" if is_site else "jobs"
+        q = f"init={1 if init else 0}" if is_site else f"full={1 if full else 0}"
         try:
             return await self._get_json(
-                f"/internal/jobs/{job_id}/map/data?full={1 if full else 0}", timeout=5.0
+                f"/internal/{kind}/{job_id}/map/data?{q}",
+                timeout=10.0 if (is_site and init) else 5.0,
             )
         except GPUClientError:
             return None

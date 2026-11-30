@@ -321,6 +321,9 @@ def test_e2e_backend_gpu_queue_streaming_and_offline_replay(tmp_path: Path) -> N
 
         smap = httpx.get(f"{be_url}/api/site-jobs/{site_jid}/map", timeout=5.0)
         assert smap.status_code == 200 and smap.content.startswith(b"\x89PNG")
+        smap_data = httpx.get(f"{be_url}/api/site-jobs/{site_jid}/map/data?init=1", timeout=5.0)
+        assert smap_data.status_code == 200
+        assert smap_data.json()["ready"] is True and "frames" in smap_data.json()
 
         svid = httpx.get(
             f"{be_url}/api/site-jobs/{site_jid}/video/C1",

@@ -921,6 +921,7 @@ class DemoRuntime:
             out: dict[str, Any] = {
                 "has_map": mp.is_file(),
                 "version": j["map_version"],
+                "frame": -1 if j["status"] in ("idle", "loading") else int(j.get("frame_idx", 0)),
                 "fps": j["fps"],
                 "people": list(j["people"]),
                 "artifacts": list(j["artifacts"]),
@@ -928,6 +929,47 @@ class DemoRuntime:
             if full:
                 out["frames"] = dict(j["timeline_frames"])
             return out
+
+    def get_site_map_image(self, job_id: str) -> Optional[Path]:
+        with self._lock:
+            j = self._site_jobs.get(job_id)
+            if j is None:
+                return None
+            p = Path(j["job_dir"]) / "global_2d_map.png"
+            return p if p.is_file() else None
+
+    def get_site_map_data(self, job_id: str, init: int = 0) -> Optional[dict[str, Any]]:
+        with self._lock:
+            j = self._site_jobs.get(job_id)
+            if j is None:
+                return None
+            jdir = Path(j["job_dir"])
+            rpath = jdir / "site_result.json"
+            if not rpath.is_file():
+                return {"ready": False, "has_map": False, "t": 0.0, "events": []}
+            raw = json.loads(rpath.read_text(encoding="utf-8"))
+            frames = raw.get("frames") or []
+            max_t = float(frames[-1]["t"]) if frames else 0.0
+            res: dict[str, Any] = {
+                "ready": True,
+                "has_map": (jdir / "global_2d_map.png").is_file(),
+                "t": max_t,
+                "events": [],
+            }
+            if init:
+                res.update(
+                    {
+                        "bounds": raw.get("bounds"),
+                        "cameras": raw.get("cameras") or [],
+                        "fps": float(raw.get("fps") or 4.0),
+                        "frames": frames,
+                        "artifacts": raw.get("artifacts") or [],
+                        "exhibits": raw.get("exhibits") or [],
+                        "map_source": raw.get("map_source") or "",
+                        "map_note": raw.get("map_note"),
+                    }
+                )
+            return res
 
     def list_job_artifacts(self, job_id: str) -> Optional[tuple[str, Path, list[dict[str, Any]]]]:
         with self._lock:

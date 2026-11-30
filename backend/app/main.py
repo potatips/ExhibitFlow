@@ -1024,16 +1024,45 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return await _live_stream_response(job_id, is_site=True)
 
     @app.get("/api/site-jobs/{job_id}/map", dependencies=media_auth)
-    def site_job_map(job_id: str) -> Response:
+    async def site_job_map(job_id: str) -> Response:
         job = _get_job_or_404(job_id)
         if job.get("job_type") != "site":
             raise HTTPException(404, "Không tìm thấy site-job này")
         map_key = f"site_jobs/{job_id}/global_2d_map.png"
-        if job.get("artifacts_synced") and artifacts.exists(map_key):
-            return _serve_artifact(
-                map_key, media_type="image/png", headers={"Cache-Control": "no-store"}
-            )
+        if job.get("artifacts_synced"):
+            if artifacts.exists(map_key):
+                return _serve_artifact(
+                    map_key, media_type="image/png", headers={"Cache-Control": "no-store"}
+                )
+            raise HTTPException(404, "Không có ảnh mặt bằng")
+        if job.get("status") in ("running", "syncing"):
+            png = await gpu.live_map(job_id, is_site=True)
+            if png:
+                return Response(
+                    png, media_type="image/png", headers={"Cache-Control": "no-store"}
+                )
         raise HTTPException(404, "Không có ảnh mặt bằng")
+
+    @app.get("/api/site-jobs/{job_id}/map/data", dependencies=hdr_auth)
+    async def site_job_map_data(job_id: str, init: int = 0) -> dict[str, Any]:
+        job = _get_job_or_404(job_id)
+        if job.get("job_type") != "site":
+            raise HTTPException(404, "Không tìm thấy site-job này")
+        if job.get("artifacts_synced"):
+            res_key = f"site_jobs/{job_id}/site_result.json"
+            if artifacts.exists(res_key):
+                data = json.loads(artifacts.get_bytes(res_key).decode("utf-8"))
+                if isinstance(data, dict):
+                    data.setdefault("ready", True)
+                    data.setdefault(
+                        "has_map", artifacts.exists(f"site_jobs/{job_id}/global_2d_map.png")
+                    )
+                    return data
+        if job.get("status") in ("running", "syncing"):
+            live_md = await gpu.live_map_data(job_id, is_site=True, init=init)
+            if live_md is not None:
+                return live_md
+        return {"ready": False, "has_map": False, "t": 0.0, "events": []}
 
     @app.get("/api/site-jobs/{job_id}/video/{cam}", dependencies=media_auth)
     def site_job_video(job_id: str, cam: str) -> Response:

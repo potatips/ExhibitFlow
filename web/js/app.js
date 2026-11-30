@@ -1247,7 +1247,7 @@ async function runSite(files,siteId){
     map.forEach((m,i)=>{fd.append('cam_'+i,m.file);fd.append('label_'+i,site.labels[m.cam]);if(S.cal.per[i])fd.append('calib_'+i,S.cal.per[i])})}
   else map.forEach(m=>fd.append(m.cam,m.file));
   logLine(map.map(m=>`${site.labels[m.cam]||m.cam} ← ${m.file.name}`).join(' · '));setStatus('Stitching cameras');
-  const id=(await(await API.f('/api/site-jobs',{method:'POST',body:fd})).json()).job_id;S.jobId=id;
+  const id=(await(await API.f('/api/site-jobs',{method:'POST',body:fd})).json()).job_id;S.jobId=id;resetMap();
   let siteLive=null,siteStop=false;
   try{for(;;){
     if(S.cancel){siteStop=true;if(LIVE===siteLive)LIVE=null;resetMap();logLine('Stopped. Server is still finishing the active stitching batch.');return stopped()}
@@ -1264,6 +1264,7 @@ async function runSite(files,siteId){
       S.progress=stageFrac/(j.stages&&j.stages.length?j.stages.length:3)*100;renderKpis();
       if(S.liveStream&&j.stage>=2&&!siteLive){
         prepareLiveView(site.name);LIVE={id,after:0,meta:null,banner:null};siteLive=LIVE;
+        siteMapLoop(id,()=>!siteStop&&LIVE===siteLive);
         attachLiveStream(`/api/site-jobs/${id}/live/stream`,`/api/site-jobs/${id}/live`,()=>!siteStop&&LIVE===siteLive);
       }
     }
@@ -1294,7 +1295,46 @@ async function runSite(files,siteId){
     +(eng&&!SITEDATA.events.length?` Engine stats → ${eng}.`:'')+(SITEDATA.err?` Note: ${SITEDATA.err}`:'')+(res.map_source==='fallback'?` Note: could not reconstruct floorplan, drawing grid${res.map_note?' ('+String(res.map_note).slice(0,90)+')':''}.`:''));
   if(typeof loadJobs==='function')loadJobs();
   return true}
-function siteTime(t){return S.videoURL?t:Infinity}
+async function siteMapLoop(id,alive){
+  let inited=false;
+  while(alive()){
+    try{
+      const d=await(await API.f(`/api/site-jobs/${id}/map/data${inited?'':'?init=1'}`)).json();
+      if(!alive())return;
+      if(d&&d.ready){
+        if(!inited&&Array.isArray(d.frames)){
+          const sd=buildSiteData(d);
+          sd.liveT=typeof d.t==='number'?d.t:0;sd.liveAt=performance.now();sd.liveEvs=new Map();
+          try{sd.heat=computeSiteHeat(sd)}catch{}
+          sd.view=computeSiteView(sd);
+          try{if(sd.heat)sd.analytics=EFAnalytics.computeMuseumAnalytics({heatmap:sd.heat,cams:sd.cams,exhibits:sd.artifacts})}catch{}
+          SITEDATA=sd;inited=true;
+          if(d.has_map)loadImg(`/api/site-jobs/${id}/map`).then(im=>{if(alive()&&SITEDATA===sd&&im){sd.mapImg=im;sd.view=computeSiteView(sd)}});
+        }
+        if(SITEDATA){
+          if(typeof d.t==='number'){SITEDATA.liveT=d.t;SITEDATA.liveAt=performance.now()}
+          if(Array.isArray(d.events)&&d.events.length){
+            const evMap=SITEDATA.liveEvs||(SITEDATA.liveEvs=new Map());
+            for(const e of d.events){
+              if(e.id==null)continue;
+              const prev=evMap.get(e.id);
+              if(!prev||e.start<prev.start)evMap.set(e.id,{id:e.id,behavior:e.behavior||'touching',start:e.start});
+            }
+            SITEDATA.evs=[...evMap.values()];
+          }
+        }
+      }
+    }catch{}
+    await sleep(900);
+  }
+}
+function siteTime(t){
+  if(LIVE&&SITEDATA&&SITEDATA.liveT!=null){
+    const dt=SITEDATA.liveAt?(performance.now()-SITEDATA.liveAt)/1000:0;
+    return Math.min(SITEDATA.duration||Infinity,SITEDATA.liveT+Math.min(1.0,Math.max(0,dt)));
+  }
+  return S.videoURL?t:Infinity;
+}
 function buildSiteData(res){
   const d={bounds:res.bounds,cams:res.cameras,frames:res.frames,fps:res.fps,events:res.events||[],artifacts:res.artifacts||[],err:res.events_error||null,engine:res.engine||[],mapSource:res.map_source||'',mapNote:res.map_note||null,exhibits:res.exhibits||[]};
   d.tracks=EFPlay.buildTracks(d.frames);
@@ -1397,13 +1437,13 @@ function drawCanvasNotice(x,w,h,msg){
   x.fillStyle='#F4F6F5';x.textAlign='center';x.fillText(msg,w/2,by+21,tw-16);
   x.textAlign='left';x.restore()}
 /* vùng tính heatmap / phân tích = phòng (bao các vùng nhìn camera), không tính lề và tiêu đề của ảnh mặt bằng */
-function siteRoomBounds(){
-  const pts=(SITEDATA.cams||[]).flatMap(c=>c.fov||[]);if(pts.length<3)return SITEDATA.bounds;
+function siteRoomBounds(D_=SITEDATA){
+  const pts=(D_.cams||[]).flatMap(c=>c.fov||[]);if(pts.length<3)return D_.bounds;
   let x0=1e9,y0=1e9,x1=-1e9,y1=-1e9;for(const[a,b]of pts){if(a<x0)x0=a;if(a>x1)x1=a;if(b<y0)y0=b;if(b>y1)y1=b}
-  const B=SITEDATA.bounds,m=.3;return[Math.max(B[0],x0-m),Math.max(B[1],y0-m),Math.min(B[2],x1+m),Math.min(B[3],y1+m)]}
-function computeSiteHeat(){return EFHeat.computeSiteHeat({...SITEDATA,bounds:siteRoomBounds()})}
-function computeSiteView(){                   // khung nhìn thu gọn quanh người, camera và hành vi (không vẽ cả vùng đệm rộng của map)
-  const D_=SITEDATA,B=D_.bounds;if(D_.mapImg)return B;let x0=1e9,y0=1e9,x1=-1e9,y1=-1e9,n=0;
+  const B=D_.bounds,m=.3;return[Math.max(B[0],x0-m),Math.max(B[1],y0-m),Math.min(B[2],x1+m),Math.min(B[3],y1+m)]}
+function computeSiteHeat(D_=SITEDATA){return EFHeat.computeSiteHeat({...D_,bounds:siteRoomBounds(D_)})}
+function computeSiteView(D_=SITEDATA){                   // khung nhìn thu gọn quanh người, camera và hành vi (không vẽ cả vùng đệm rộng của map)
+  const B=D_.bounds;if(D_.mapImg)return B;let x0=1e9,y0=1e9,x1=-1e9,y1=-1e9,n=0;
   const add=(a,b)=>{if(a<x0)x0=a;if(a>x1)x1=a;if(b<y0)y0=b;if(b>y1)y1=b;n++};
   for(const f of D_.frames)for(const p of f.people)add(p.x,p.y);
   for(const e of D_.events||[]){add(e.x,e.y);for(const q of e.path||[])add(q[1],q[2])}

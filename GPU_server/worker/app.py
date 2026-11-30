@@ -638,6 +638,24 @@ def create_worker_app(
             raise HTTPException(404, "Site job not found")
         return _mjpeg_response(lambda: runtime.get_site_live_frame_with_seq(job_id))
 
+    @app.get("/internal/site-jobs/{job_id}/map", dependencies=auth_dep)
+    def site_job_map(job_id: str):
+        if runtime.get_site_job(job_id) is None:
+            raise HTTPException(404, "Site job not found")
+        mp = runtime.get_site_map_image(job_id)
+        if mp is None:
+            raise HTTPException(404, "No map available yet")
+        if isinstance(mp, bytes):
+            return Response(mp, media_type="image/png", headers={"Cache-Control": "no-store"})
+        return FileResponse(mp, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+    @app.get("/internal/site-jobs/{job_id}/map/data", dependencies=auth_dep)
+    def site_job_map_data(job_id: str, init: int = 0):
+        res = runtime.get_site_map_data(job_id, init=init)
+        if res is None:
+            raise HTTPException(404, "Site job not found")
+        return res
+
     @app.get("/internal/site-jobs/{job_id}/artifacts", dependencies=auth_dep)
     def list_site_artifacts(job_id: str):
         res = runtime.list_site_artifacts(job_id)

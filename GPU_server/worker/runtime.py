@@ -600,9 +600,15 @@ class RealRuntime:
         v = self._view(j)
         with self.state.lock:
             has = self.state.map_path is not None and Path(self.state.map_path).is_file()
+            frame_idx = (
+                -1
+                if self.state.status in ("idle", "loading") and not self.state.timeline
+                else int(self.state.frame_idx)
+            )
             out: dict[str, Any] = {
                 "has_map": has,
                 "version": self.state.map_version,
+                "frame": frame_idx,
                 "fps": vfps,
                 "people": [
                     {
@@ -620,6 +626,107 @@ class RealRuntime:
             if full and v["status"] == "done":
                 out["frames"] = {int(k): [[q[0], q[1], q[2]] for q in val[1]] for k, val in self.state.timeline.items() if val[1]}
         return out
+
+    def get_site_map_image(self, job_id: str) -> Optional[Path]:
+        j = self._site_jobs.get(job_id)
+        if j is None or j.get("out") is None:
+            return None
+        p = Path(j["out"]) / "global_2d_map.png"
+        return p if p.is_file() else None
+
+    def get_site_map_data(self, job_id: str, init: int = 0) -> Optional[dict[str, Any]]:
+        j = self._site_jobs.get(job_id)
+        if j is None:
+            return None
+        out_dir = j.get("out")
+        if out_dir is None:
+            return {"ready": False, "has_map": False, "t": 0.0, "events": []}
+        out_path = Path(out_dir)
+        rpath = out_path / "site_result.json"
+        if not rpath.is_file():
+            return {"ready": False, "has_map": False, "t": 0.0, "events": []}
+
+        meta = j.get("_site_meta")
+        if meta is None:
+            try:
+                raw = json.loads(rpath.read_text(encoding="utf-8"))
+                frames = raw.get("frames") or []
+                max_t = float(frames[-1]["t"]) if frames else 0.0
+                meta = {
+                    "bounds": raw.get("bounds"),
+                    "cameras": raw.get("cameras") or [],
+                    "fps": float(raw.get("fps") or 4.0),
+                    "frames": frames,
+                    "artifacts": raw.get("artifacts") or [],
+                    "exhibits": raw.get("exhibits") or [],
+                    "map_source": raw.get("map_source") or "",
+                    "map_note": raw.get("map_note"),
+                    "max_t": max_t,
+                }
+                j["_site_meta"] = meta
+            except Exception:  # noqa: BLE001
+                return {"ready": False, "has_map": False, "t": 0.0, "events": []}
+
+        has_map = (out_path / "global_2d_map.png").is_file()
+        max_t = float(meta["max_t"])
+        t_cur = 0.0
+        live_events: list[dict[str, Any]] = []
+        stage = int(j.get("stage") or 0)
+        if stage >= 3 or j.get("status") == "done":
+            t_cur = max_t
+        elif stage == 2:
+            if "par_progress" in j and not self.runner.running():
+                t_cur = round(float(j["par_progress"]) * max_t, 3)
+            elif self.runner.running():
+                with self.state.lock:
+                    st = self.state.status
+                    fi = int(self.state.frame_idx)
+                    alerts = list(self.state.alerts)
+                if st == "running":
+                    vfps = float(j.get("cur_fps") or meta["fps"] or 25.0)
+                    t_cur = round(fi / max(vfps, 1.0), 3)
+                    if max_t > 0:
+                        t_cur = min(max_t, t_cur)
+                votes = self._app_site_ids.get("votes") or {}
+                live_map = self._app_site_ids.get("map") or {}
+                for a in alerts:
+                    try:
+                        tid = int(a["track_id"])
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    v = votes.get(tid)
+                    gid = max(v, key=v.get) if v else live_map.get(tid)
+                    if gid is None:
+                        continue
+                    vt = float(a.get("video_time") or 0.0)
+                    live_events.append(
+                        {
+                            "id": int(gid),
+                            "behavior": a.get("behavior") or "touching",
+                            "start": max(0.0, round(vt - 3.0, 2)),
+                        }
+                    )
+
+        res: dict[str, Any] = {
+            "ready": True,
+            "has_map": has_map,
+            "t": t_cur,
+            "events": live_events,
+        }
+        if init:
+            res.update(
+                {
+                    "bounds": meta["bounds"],
+                    "cameras": meta["cameras"],
+                    "fps": meta["fps"],
+                    "frames": meta["frames"],
+                    "artifacts": meta["artifacts"],
+                    "exhibits": meta["exhibits"],
+                    "map_source": meta["map_source"],
+                    "map_note": meta["map_note"],
+                }
+            )
+        return res
 
     def _gated_result_path(self, j: dict[str, Any], rd: Path) -> Path:
         raw_path = rd / "result.json"
@@ -866,11 +973,13 @@ class RealRuntime:
             try:
                 for k, (cam, path) in enumerate(job["videos"].items()):
                     job["seq"] = (k, len(job["videos"]))
+                    job["cur_cam"] = cam
                     job["log"].append(f"[events] {site['cameras'][cam].get('label', cam)}: analyzing...")
                     try:
                         self._app_site_ids["labeler"], self._app_site_ids["votes"] = None, {}
                         try:
                             vi, spec0, H0 = cam_ctx(cam, path)
+                            job["cur_fps"] = vi["fps"]
                             mp0 = (
                                 homography_mapper(H0, spec0["K"], spec0.get("dist"))
                                 if H0
@@ -893,6 +1002,8 @@ class RealRuntime:
                         errors.append(f"{cam}: {type(exc).__name__}: {exc}")
                         job["log"].append(f"[events] {cam} error: {exc}")
             finally:
+                job.pop("cur_cam", None)
+                job.pop("cur_fps", None)
                 self._app_site_ids["labeler"] = None
                 self.state.save_settings({"max_frames": 0})
 
