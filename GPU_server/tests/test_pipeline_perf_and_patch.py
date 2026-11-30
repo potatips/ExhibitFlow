@@ -331,3 +331,7 @@ def test_single_cam_render_clean_floorplan_draws_no_text(monkeypatch: pytest.Mon
     assert img.shape == (240, 320, 3)
     assert np.any(img != 249)
 
+    sd_src = (Path(__file__).resolve().parents[1] / "exhibitflow_gpu" / "floorplan" / "site_driver.py").read_text(encoding="utf-8")
+    assert "render_clean_floorplan(config)" in sd_src
+    assert "draw_floorplan(" not in sd_src
+

@@ -66,47 +66,11 @@ def _grab_frame(video, size_max=1280):
 
 def _render_clean_floorplan(cfg):
     """Vẽ lại mặt bằng 2D chỉ giữ sàn, tường và cửa, bỏ toàn bộ chữ chú thích/thước đo."""
-    import cv2
-    import numpy as np
-    from src.geometry import project
-
-    width, height = cfg['canvas_size']
-    matrix = cfg['T_map_to_canvas']
-    image = np.full((height, width, 3), (249, 248, 244), np.uint8)
-    ink = (58, 57, 45)
-    for i, room in enumerate(cfg.get('rooms', [])):
-        polygon = np.rint(project(matrix, room['polygon'])).astype('int32')
-        cv2.fillPoly(image, [polygon], [(237, 231, 216), (225, 237, 229), (238, 226, 235)][i % 3])
-    for room in cfg.get('rooms', []):
-        doors = {d['id']: d for d in room.get('doors', [])}
-        for wall in room.get('walls', []):
-            a, b = np.asarray(wall['start']), np.asarray(wall['end'])
-            vec = (b - a) / max(wall['length_m'], 1e-8)
-            if wall.get('kind') == 'open_scene_limit':
-                for dist in np.arange(0, wall['length_m'], 0.25):
-                    pts = np.int32(project(matrix, [a + vec * dist, a + vec * min(dist + 0.13, wall['length_m'])]))
-                    cv2.line(image, tuple(pts[0]), tuple(pts[1]), (150, 140, 120), 2, cv2.LINE_AA)
-                continue
-            intervals = sorted([(doors[d]['offset_m'], doors[d]['offset_m'] + doors[d]['width_m']) for d in wall.get('openings', [])])
-            cursor = 0.0
-            for start, end in intervals + [(wall['length_m'], wall['length_m'])]:
-                if start > cursor:
-                    pts = np.rint(project(matrix, [a + vec * cursor, a + vec * start])).astype(int)
-                    cv2.line(image, tuple(pts[0]), tuple(pts[1]), ink, 8, cv2.LINE_AA)
-                cursor = max(cursor, end)
-            for door_id in wall.get('openings', []):
-                door = doors[door_id]
-                if door.get('connected_room') and room['id'] > door['connected_room']:
-                    continue
-                hinge = np.array(door['start'])
-                normal = -np.array(wall['outward_normal'])
-                closed = np.array(door['end']) - hinge
-                swing = normal * door['width_m']
-                pts = np.rint(project(matrix, [hinge, hinge + swing])).astype(int)
-                cv2.line(image, tuple(pts[0]), tuple(pts[1]), ink, 2, cv2.LINE_AA)
-                arc = [hinge + closed * np.cos(ang) + swing * np.sin(ang) for ang in np.linspace(0, np.pi / 2, 25)]
-                cv2.polylines(image, [np.int32(project(matrix, arc))], False, (135, 128, 110), 1, cv2.LINE_AA)
-    return image
+    try:
+        from exhibitflow_gpu.floorplan._repo_patch import render_clean_floorplan
+    except ImportError:
+        from _repo_patch import render_clean_floorplan
+    return render_clean_floorplan(cfg)
 
 
 def _fallback_map(image, h_metric, out_png):

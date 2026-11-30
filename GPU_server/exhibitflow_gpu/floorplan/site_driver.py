@@ -207,12 +207,11 @@ def repo_pipeline(dataset, out, weights, frames, device):
     import cv2
     ensure_structural_models()
     try:
-        from exhibitflow_gpu.floorplan._repo_patch import patch_structural_backends
+        from exhibitflow_gpu.floorplan._repo_patch import patch_structural_backends, render_clean_floorplan
     except ImportError:
-        from _repo_patch import patch_structural_backends
+        from _repo_patch import patch_structural_backends, render_clean_floorplan
     patch_structural_backends(device)
     from main import build
-    from src.map_builder import draw_floorplan
     from src.observations import collect
     from src.projection_pipeline import process
     build(dataset, out)
@@ -220,7 +219,7 @@ def repo_pipeline(dataset, out, weights, frames, device):
     records = process(out)
     config = json.loads((out / 'map_config.json').read_text())
     transforms = json.loads((out / 'transforms_refined.json').read_text())
-    if not cv2.imwrite(str(out / 'global_2d_map.png'), draw_floorplan(config, transforms['cameras'])):
+    if not cv2.imwrite(str(out / 'global_2d_map.png'), render_clean_floorplan(config)):
         raise RuntimeError('Không ghi được global_2d_map.png')
     return records, config, transforms
 
