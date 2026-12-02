@@ -65,7 +65,7 @@ def run(videos, root, settings, setup_args, log, local=False, max_parallel=None,
                 log(f'[parallel] {cam}: đã mở tiến trình riêng (pid {procs[cam].pid})')
             t0, last = time.time(), {}
             snap_dt = 0.5 if on_frame is not None else poll_s
-            sleep_dt = 0.06 if on_frame is not None else poll_s
+            sleep_dt = 0.025 if on_frame is not None else poll_s
             last_snap_t = 0.0
             snaps, views = {}, {}
             live_cam, last_seq = None, -1

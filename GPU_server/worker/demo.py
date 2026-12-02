@@ -16,6 +16,7 @@ import threading
 import time
 import uuid
 import zlib
+from collections import deque
 from pathlib import Path
 from typing import Any, Optional
 
@@ -498,6 +499,7 @@ class DemoRuntime:
                 "frame_idx": 0,
                 "live_jpeg": None,
                 "frame_seq": 0,
+                "frame_ring": deque(maxlen=6),
                 "events": [],
                 "people": [],
                 "artifacts": [{"id": a["id"], "x": a["x"], "y": a["y"]} for a in artifacts_meta],
@@ -624,6 +626,7 @@ class DemoRuntime:
                     job["people"] = ppl
                     job["live_jpeg"] = jpg
                     job["frame_seq"] += 1
+                    job["frame_ring"].append((job["frame_seq"], jpg, time.monotonic()))
                     job["timeline_frames"][str(idx)] = [[1, p1x, p1y], [2, p2x, p2y]]
                     if idx in scripted_events:
                         ev = dict(scripted_events[idx])
@@ -878,6 +881,17 @@ class DemoRuntime:
             if j is None:
                 return -1, None, "error"
             return j["frame_seq"], j["live_jpeg"], j["status"]
+
+    def get_live_frame_ring(self, job_id: str, after_seq: int = -1) -> tuple[list[tuple[int, bytes, float]], str]:
+        with self._lock:
+            j = self._jobs.get(job_id)
+            if j is None:
+                return [], "error"
+            if after_seq < 0:
+                if j["live_jpeg"] is None:
+                    return [], j["status"]
+                return [(j["frame_seq"], j["live_jpeg"], time.monotonic())], j["status"]
+            return [it for it in j.get("frame_ring", ()) if it[0] > after_seq], j["status"]
 
     def get_live_events(self, job_id: str, after: int = 0) -> Optional[dict[str, Any]]:
         with self._lock:

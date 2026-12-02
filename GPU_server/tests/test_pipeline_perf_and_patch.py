@@ -458,3 +458,53 @@ def test_vast_launcher_enables_parallel_and_runtime_streams_par_live(tmp_path: P
     assert md["people"] == [{"id": 2, "x": 0.5, "y": -0.3, "state": "idle"}]
 
 
+def test_live_resize_ring_buffer_and_cam_worker_order(tmp_path: Path) -> None:
+    import collections
+    import cv2
+    from exhibitflow_gpu import cam_worker
+    import exhibitflow_gpu.runner as ef_runner
+    import worker.runtime as wr
+
+    st = ef_runner.State(tmp_path)
+    big = np.zeros((720, 1280, 3), dtype=np.uint8)
+    st.set_frame(big, [], (1280, 720), idx=10, n=100, fps=30.0, e2e=20.0, force=True, people=[])
+    assert st.last_bgr.shape == (720, 1280, 3)
+    arr = np.frombuffer(st.frame_jpeg, dtype=np.uint8)
+    dec = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    assert dec.shape[1] == ef_runner.LIVE_MAX_WIDTH and dec.shape[0] == 540
+
+    small = np.zeros((360, 640, 3), dtype=np.uint8)
+    st.set_frame(small, [], (640, 360), idx=11, n=100, fps=30.0, e2e=20.0, force=True, people=[])
+    st.set_frame(small, [], (640, 360), idx=12, n=100, fps=30.0, e2e=20.0, force=True, people=[])
+    dec_small = cv2.imdecode(np.frombuffer(st.frame_jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
+    assert dec_small.shape == (360, 640, 3)
+
+    latest_only, _ = st.get_ring_frames(-1)
+    assert len(latest_only) == 1 and latest_only[0][0] == 3
+    after_first, _ = st.get_ring_frames(1)
+    assert [s for s, _j, _t in after_first] == [2, 3]
+
+    cam = cam_worker._Cam()
+    cam.state = st
+    cam.runner = SimpleNamespace(running=lambda: True)
+    snap = cam.frame(-1)
+    assert snap["seq"] == 3 and snap["jpg"] is not None
+    step1 = cam.frame(1)
+    assert step1["seq"] == 2 and step1["jpg"] is not None
+    step2 = cam.frame(2)
+    assert step2["seq"] == 3 and step2["jpg"] is not None
+
+    rt = object.__new__(wr.RealRuntime)
+    rt.runner = SimpleNamespace(running=lambda: False)
+    rt._site_jobs = {
+        "sj": {
+            "stage": 2,
+            "status": "running",
+            "par_ring": collections.deque([(10, b"a", 1.0), (11, b"b", 1.1)]),
+            "par_live": {"seq": 11, "jpg": b"b"},
+        }
+    }
+    frames_after, status = rt.get_site_live_frame_ring("sj", after_seq=10)
+    assert status == "running" and [f[0] for f in frames_after] == [11]
+
+

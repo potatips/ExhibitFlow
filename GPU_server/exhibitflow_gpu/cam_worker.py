@@ -264,6 +264,11 @@ class _Cam:
             enc = int(getattr(st, 'frame_encoded_idx', -1))
             fi = enc if enc >= 0 else int(st.frame_idx)
             ppl = list(getattr(st, 'frame_people', []))
+            if last >= 0:
+                for r_seq, r_jpg, _r_ts in getattr(st, 'frame_ring', ()):
+                    if r_seq > last:
+                        seq, jpg = r_seq, r_jpg
+                        break
         alive = self.runner.running()
         if jpg is not None and seq != last:
             return dict(seq=seq, jpg=jpg, st=s, alive=alive, fi=fi, ppl=ppl)

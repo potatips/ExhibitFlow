@@ -9,10 +9,12 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.parse
 import urllib.request
 import uuid
 import zipfile
+from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Optional
@@ -39,6 +41,94 @@ ALLOWED_VIDEO_EXTS = {".mp4", ".avi", ".mov", ".mkv", ".webm"}
 DEFAULT_MAX_MB = int(os.environ.get("EXHIBITFLOW_MAX_MB", "600"))
 MAX_BYTES = DEFAULT_MAX_MB * 1024 * 1024
 PKG_DIR = Path(__file__).resolve().parent.parent
+LIVE_STREAM_FPS = float(os.environ.get("EXHIBITFLOW_LIVE_STREAM_FPS", "28") or 28.0)
+LIVE_BUF_MAX = max(2, int(os.environ.get("EXHIBITFLOW_LIVE_BUF_MAX", "6") or 6))
+
+
+def _mjpeg_part(jpg: bytes) -> bytes:
+    return (
+        b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+        + str(len(jpg)).encode("ascii")
+        + b"\r\n\r\n"
+        + jpg
+        + b"\r\n"
+    )
+
+
+async def iter_paced_mjpeg(
+    get_seq_fn,
+    get_ring_fn=None,
+    *,
+    buf_max: int = LIVE_BUF_MAX,
+    target_fps: float = LIVE_STREAM_FPS,
+    poll_dt: float = 0.008,
+):
+    """Stream MJPEG frames via a small ring buffer + adaptive pacer to eliminate bursty stutter."""
+    local_q: deque[tuple[int, bytes, float]] = deque()
+    fetched_seq = -1
+    sent_any = False
+    last_fetch_seq = -1
+    last_fetch_t = 0.0
+    ema_dt: Optional[float] = None
+    default_dt = 1.0 / max(10.0, min(60.0, float(target_fps or 28.0)))
+    min_dt = 1.0 / 35.0
+    max_dt = 0.15
+    next_emit_t = 0.0
+    last_send_t = time.monotonic()
+
+    while True:
+        now = time.monotonic()
+        if get_ring_fn is not None:
+            batch, status = get_ring_fn(fetched_seq)
+        else:
+            seq, jpg, status = get_seq_fn()
+            batch = [(seq, jpg, now)] if (jpg is not None and seq != fetched_seq) else []
+
+        for s, jpg, ts in batch:
+            if get_ring_fn is None or s > fetched_seq:
+                if last_fetch_seq >= 0 and s == last_fetch_seq + 1:
+                    delta = now - last_fetch_t
+                    if 0.006 <= delta <= 0.45:
+                        ema_dt = delta if ema_dt is None else (0.8 * ema_dt + 0.2 * delta)
+                last_fetch_seq = s
+                last_fetch_t = now
+                fetched_seq = s
+                local_q.append((s, jpg, ts))
+
+        while len(local_q) > buf_max:
+            local_q.popleft()
+
+        done_state = status in ("done", "error", "cancelled")
+
+        if local_q:
+            due = (not sent_any) or done_state or (now >= next_emit_t)
+            if due:
+                _s, jpg, _ts = local_q.popleft()
+                sent_any = True
+                last_send_t = now
+                base_dt = max(min_dt, min(max_dt, ema_dt if ema_dt is not None else default_dt))
+                qlen = len(local_q)
+                if done_state:
+                    step = min(base_dt, 0.02)
+                elif qlen >= max(3, buf_max - 2):
+                    step = max(0.022, base_dt * 0.80)
+                elif qlen == 1:
+                    step = min(max_dt, base_dt * 1.15)
+                else:
+                    step = base_dt
+                if next_emit_t == 0.0 or (now - next_emit_t) > step * 0.5:
+                    next_emit_t = now + step
+                else:
+                    next_emit_t += step
+                yield _mjpeg_part(jpg)
+                continue
+        elif done_state and (now - last_send_t) > 0.45:
+            return
+
+        sleep_for = poll_dt
+        if local_q and sent_any and not done_state:
+            sleep_for = max(0.002, min(poll_dt, next_emit_t - time.monotonic()))
+        await asyncio.sleep(sleep_for)
 
 
 def sniff_ext(head: bytes) -> Optional[str]:
@@ -450,30 +540,9 @@ def create_worker_app(
             raise HTTPException(404, "Job not found")
         return res
 
-    def _mjpeg_response(get_seq_fn):
-        async def _gen():
-            last_seq = -1
-            idle = 0
-            while True:
-                seq, jpg, status = get_seq_fn()
-                if jpg is not None and seq != last_seq:
-                    last_seq = seq
-                    idle = 0
-                    yield (
-                        b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
-                        + str(len(jpg)).encode("ascii")
-                        + b"\r\n\r\n"
-                        + jpg
-                        + b"\r\n"
-                    )
-                else:
-                    idle += 1
-                    if status in ("done", "error", "cancelled") and idle > 15:
-                        return
-                await asyncio.sleep(0.03)
-
+    def _mjpeg_response(get_seq_fn, get_ring_fn=None):
         return StreamingResponse(
-            _gen(),
+            iter_paced_mjpeg(get_seq_fn, get_ring_fn=get_ring_fn),
             media_type="multipart/x-mixed-replace; boundary=frame",
             headers={"Cache-Control": "no-store"},
         )
@@ -491,7 +560,11 @@ def create_worker_app(
     async def live_stream(job_id: str):
         if runtime.get_job(job_id) is None:
             raise HTTPException(404, "Job not found")
-        return _mjpeg_response(lambda: runtime.get_live_frame_with_seq(job_id))
+        ring_fn = getattr(runtime, "get_live_frame_ring", None)
+        return _mjpeg_response(
+            lambda: runtime.get_live_frame_with_seq(job_id),
+            get_ring_fn=(lambda after: ring_fn(job_id, after)) if ring_fn is not None else None,
+        )
 
     @app.get("/internal/jobs/{job_id}/live/events", dependencies=auth_dep)
     def live_events(job_id: str, after: int = 0):
@@ -636,7 +709,11 @@ def create_worker_app(
     async def site_live_stream(job_id: str):
         if runtime.get_site_job(job_id) is None:
             raise HTTPException(404, "Site job not found")
-        return _mjpeg_response(lambda: runtime.get_site_live_frame_with_seq(job_id))
+        ring_fn = getattr(runtime, "get_site_live_frame_ring", None)
+        return _mjpeg_response(
+            lambda: runtime.get_site_live_frame_with_seq(job_id),
+            get_ring_fn=(lambda after: ring_fn(job_id, after)) if ring_fn is not None else None,
+        )
 
     @app.get("/internal/site-jobs/{job_id}/map", dependencies=auth_dep)
     def site_job_map(job_id: str):

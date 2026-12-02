@@ -9,6 +9,7 @@ import shutil
 import threading
 import time
 import uuid
+from collections import deque
 from pathlib import Path
 from typing import Any, Optional
 
@@ -493,6 +494,21 @@ class RealRuntime:
             st = "running" if job_status == "running" else self.state.status
             return self.state.frame_seq, self.state.frame_jpeg, st
 
+    def get_live_frame_ring(self, job_id: str, after_seq: int = -1) -> tuple[list[tuple[int, bytes, float]], str]:
+        j = self._jobs.get(job_id)
+        if j is None:
+            return [], "error"
+        if j.get("remote") is not None:
+            r = j["remote"].frame(after_seq)
+            if r is None:
+                return [], "error"
+            if r.get("jpg") is not None:
+                return [(int(r["seq"]), r["jpg"], time.monotonic())], r["st"]
+            return [], r["st"]
+        job_status = self._view(j)["status"]
+        frames, st = self.state.get_ring_frames(after_seq)
+        return frames, ("running" if job_status == "running" else st)
+
     def get_site_live_frame_with_seq(self, job_id: str) -> tuple[int, Optional[bytes], str]:
         j = self._site_jobs.get(job_id)
         if j is None:
@@ -505,6 +521,29 @@ class RealRuntime:
                 with self.state.lock:
                     return self.state.frame_seq, self.state.frame_jpeg, j["status"]
         return -1, None, j["status"]
+
+    def get_site_live_frame_ring(self, job_id: str, after_seq: int = -1) -> tuple[list[tuple[int, bytes, float]], str]:
+        j = self._site_jobs.get(job_id)
+        if j is None:
+            return [], "error"
+        if j.get("stage") == 2 and j["status"] == "running":
+            ring = j.get("par_ring")
+            if ring is not None:
+                items = list(ring)
+                if items:
+                    if after_seq < 0:
+                        return [items[-1]], j["status"]
+                    return [it for it in items if it[0] > after_seq], j["status"]
+            pl = j.get("par_live")
+            if pl and pl.get("jpg") is not None:
+                s = int(pl["seq"])
+                if s != after_seq:
+                    return [(s, pl["jpg"], time.monotonic())], j["status"]
+                return [], j["status"]
+            if self.runner.running():
+                frames, _ = self.state.get_ring_frames(after_seq)
+                return frames, j["status"]
+        return [], j["status"]
 
     def _art_boxes(self, j: dict[str, Any]) -> list[dict[str, Any]]:
         vi = self._vinfo_of(j)
@@ -1012,6 +1051,13 @@ class RealRuntime:
                         "people": ppl_v,
                         "alerts": alerts_v,
                     }
+                    rseq = int(job.get("_par_rseq") or 0) + 1
+                    job["_par_rseq"] = rseq
+                    ring = job.get("par_ring")
+                    if ring is None:
+                        ring = deque(maxlen=6)
+                        job["par_ring"] = ring
+                    ring.append((rseq, jpg_v, time.monotonic()))
 
                 got = site_parallel.run(
                     job["videos"],
@@ -1035,6 +1081,7 @@ class RealRuntime:
                 tls.clear()
             finally:
                 job.pop("par_live", None)
+                job.pop("par_ring", None)
                 self._parallel_vram_yielded = False
                 if self._preload_enabled and self.runner.engine is None:
                     self.runner.preload()

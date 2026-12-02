@@ -23,6 +23,24 @@ from . import tuning as _tuning
 
 SEVERITY = {'stealing': 'high', 'holding': 'medium', 'touching': 'low'}
 
+LIVE_MAX_WIDTH = int(os.environ.get('EXHIBITFLOW_LIVE_MAX_W', '960') or 960)
+LIVE_JPEG_QUALITY = max(30, min(95, int(os.environ.get('EXHIBITFLOW_LIVE_QUALITY', '75') or 75)))
+LIVE_MIN_ENCODE_DT = max(0.0, float(os.environ.get('EXHIBITFLOW_LIVE_MIN_DT', '0.025') or 0.025))
+LIVE_RING_SIZE = max(2, int(os.environ.get('EXHIBITFLOW_LIVE_RING_SIZE', '6') or 6))
+
+
+def encode_live_jpeg(bgr, max_w=LIVE_MAX_WIDTH, quality=LIVE_JPEG_QUALITY):
+    """Resize nhẹ (chỉ cho live stream) và nén JPEG để truyền qua mạng mượt, giảm burst."""
+    if bgr is None or getattr(bgr, 'size', 0) == 0:
+        return None
+    h, w = bgr.shape[:2]
+    img = bgr
+    if max_w > 0 and w > max_w:
+        nh = max(2, int(round(h * max_w / w)))
+        img = cv2.resize(bgr, (max_w, nh), interpolation=cv2.INTER_LINEAR)
+    ok, buf = cv2.imencode('.jpg', img, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+    return buf.tobytes() if ok else None
+
 DEFAULT_SETTINGS = dict(
     # --- model ---
     vlm_backend='llama.cpp',
@@ -217,6 +235,7 @@ class State:
             self.source = None
             self.frame_jpeg = None
             self.frame_seq = 0
+            self.frame_ring = deque(maxlen=LIVE_RING_SIZE)
             self.frame_encoded_idx = -1
             self.frame_people = []
             self.frame_size = (0, 0)
@@ -246,21 +265,31 @@ class State:
             self.logs.append(f"{time.strftime('%H:%M:%S')}  {msg}")
 
     def set_frame(self, bgr, tracks, size, idx, n, fps, e2e, force=False, people=None):
-        now = time.time()
+        now = time.monotonic()
         with self.lock:
             self.frame_idx, self.n_frames, self.fps, self.e2e_ms = idx, n, fps, e2e
             self.last_bgr, self.last_tracks = bgr, tracks
-        if not force and now - self._t_jpeg < 0.04:
+        if not force and self._t_jpeg > 0.0 and (now - self._t_jpeg) < LIVE_MIN_ENCODE_DT:
             return
-        ok, buf = cv2.imencode('.jpg', bgr, [cv2.IMWRITE_JPEG_QUALITY, 80])
-        if ok:
+        jpg = encode_live_jpeg(bgr)
+        if jpg is not None:
             with self.lock:
-                self.frame_jpeg = buf.tobytes()
+                self.frame_jpeg = jpg
                 self.frame_seq += 1
                 self.frame_encoded_idx = int(idx)
                 self.frame_people = list(people) if people is not None else list(self.people)
                 self.frame_size = size
                 self._t_jpeg = now
+                self.frame_ring.append((self.frame_seq, jpg, now))
+
+    def get_ring_frames(self, after_seq=-1):
+        """Trả danh sách (seq, jpg, ts) mới hơn after_seq; after_seq < 0 chỉ lấy frame mới nhất."""
+        with self.lock:
+            if after_seq < 0:
+                if self.frame_jpeg is None:
+                    return [], self.status
+                return [(self.frame_seq, self.frame_jpeg, self._t_jpeg or time.monotonic())], self.status
+            return [(s, jpg, ts) for s, jpg, ts in self.frame_ring if s > after_seq], self.status
 
     def add_alert(self, a):
         with self.lock:

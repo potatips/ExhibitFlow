@@ -398,3 +398,37 @@ def test_site_job_live_map_endpoints(client: TestClient) -> None:
 
     mp = client.get(f"/internal/site-jobs/{sjid}/map", headers=HEADERS)
     assert mp.status_code == 200 and mp.content.startswith(b"\x89PNG")
+
+
+def test_iter_paced_mjpeg_ring_buffer_and_overflow() -> None:
+    import asyncio
+    from worker.app import iter_paced_mjpeg
+
+    burst = [(i, f"JPG{i}".encode("ascii"), float(i) * 0.001) for i in range(1, 9)]
+    t_start = time.monotonic()
+
+    def get_seq():
+        return burst[-1][0], burst[-1][1], "done"
+
+    def get_ring(after_seq: int):
+        if after_seq < 0:
+            return [burst[0]], "running"
+        pending = [it for it in burst if it[0] > after_seq]
+        st = "done" if (time.monotonic() - t_start) >= 0.09 else "running"
+        return pending, st
+
+    async def _collect():
+        out = []
+        t0 = time.monotonic()
+        async for chunk in iter_paced_mjpeg(get_seq, get_ring_fn=get_ring, buf_max=4, target_fps=30.0, poll_dt=0.005):
+            payload = chunk.split(b"\r\n\r\n", 1)[1].rstrip(b"\r\n")
+            out.append((time.monotonic() - t0, payload))
+        return out
+
+    emitted = asyncio.run(_collect())
+    # First frame sent immediately, burst[1..7] trimmed cleanly to buf_max=4 -> total 5 frames
+    assert emitted[0][1] == b"JPG1"
+    assert emitted[-1][1] == b"JPG8"
+    assert 2 <= len(emitted) <= 5
+    # Verify pacing delay happened between initial live emissions while running (before done flush)
+    assert emitted[1][0] - emitted[0][0] >= 0.020
