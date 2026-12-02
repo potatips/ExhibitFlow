@@ -1021,6 +1021,7 @@ class DemoRuntime:
         site_def: dict[str, Any],
         videos: dict[str, Path],
         events: bool,
+        live_mode: bool = False,
     ) -> dict[str, Any]:
         with self._lock:
             if any(j["status"] == "running" for j in self._jobs.values()) or any(

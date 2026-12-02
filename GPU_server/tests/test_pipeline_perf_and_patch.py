@@ -507,4 +507,12 @@ def test_live_resize_ring_buffer_and_cam_worker_order(tmp_path: Path) -> None:
     frames_after, status = rt.get_site_live_frame_ring("sj", after_seq=10)
     assert status == "running" and [f[0] for f in frames_after] == [11]
 
+    # Sequential multi-cam reset: frame_seq resets per cam, while stream_seq & ring stay monotonic
+    st.reset()
+    assert st.frame_seq == 0 and st.stream_seq == 3
+    st.set_frame(small, [], (640, 360), idx=0, n=100, fps=30.0, e2e=20.0, force=True, people=[])
+    assert st.frame_seq == 1 and st.stream_seq == 4
+    c2_frames, _ = st.get_ring_frames(3)
+    assert [s for s, _j, _t in c2_frames] == [4]
+
 

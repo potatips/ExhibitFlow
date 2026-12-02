@@ -679,13 +679,14 @@ def create_worker_app(
                 )
 
         ev_flag = str(form.get("events", "1")) != "0"
+        live_mode = str(form.get("live", "0")) == "1"
         if demo:
             events_enabled = ev_flag
         else:
             events_enabled = ev_flag and os.environ.get("EXHIBITFLOW_SITE_EVENTS", "1") != "0"
 
         try:
-            return runtime.submit_site_job(jid, sid, site_def, videos, events_enabled)
+            return runtime.submit_site_job(jid, sid, site_def, videos, events_enabled, live_mode=live_mode)
         except RuntimeError as exc:
             raise HTTPException(409, str(exc)) from exc
 

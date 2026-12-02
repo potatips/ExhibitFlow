@@ -25,7 +25,7 @@ SEVERITY = {'stealing': 'high', 'holding': 'medium', 'touching': 'low'}
 
 LIVE_MAX_WIDTH = int(os.environ.get('EXHIBITFLOW_LIVE_MAX_W', '960') or 960)
 LIVE_JPEG_QUALITY = max(30, min(95, int(os.environ.get('EXHIBITFLOW_LIVE_QUALITY', '75') or 75)))
-LIVE_MIN_ENCODE_DT = max(0.0, float(os.environ.get('EXHIBITFLOW_LIVE_MIN_DT', '0.025') or 0.025))
+LIVE_MIN_ENCODE_DT = max(0.0, float(os.environ.get('EXHIBITFLOW_LIVE_MIN_DT', '0.02') or 0.02))
 LIVE_RING_SIZE = max(2, int(os.environ.get('EXHIBITFLOW_LIVE_RING_SIZE', '6') or 6))
 
 
@@ -211,6 +211,7 @@ class State:
         self.models_stage = lambda: ''
         self.models_state, self.models_msg = 'idle', ''
         self.map_version = 0
+        self.stream_seq = 0
         self.reset()
 
     def save_settings(self, new):
@@ -276,11 +277,12 @@ class State:
             with self.lock:
                 self.frame_jpeg = jpg
                 self.frame_seq += 1
+                self.stream_seq += 1
                 self.frame_encoded_idx = int(idx)
                 self.frame_people = list(people) if people is not None else list(self.people)
                 self.frame_size = size
                 self._t_jpeg = now
-                self.frame_ring.append((self.frame_seq, jpg, now))
+                self.frame_ring.append((self.stream_seq, jpg, now))
 
     def get_ring_frames(self, after_seq=-1):
         """Trả danh sách (seq, jpg, ts) mới hơn after_seq; after_seq < 0 chỉ lấy frame mới nhất."""
@@ -288,7 +290,7 @@ class State:
             if after_seq < 0:
                 if self.frame_jpeg is None:
                     return [], self.status
-                return [(self.frame_seq, self.frame_jpeg, self._t_jpeg or time.monotonic())], self.status
+                return [(self.stream_seq, self.frame_jpeg, self._t_jpeg or time.monotonic())], self.status
             return [(s, jpg, ts) for s, jpg, ts in self.frame_ring if s > after_seq], self.status
 
     def add_alert(self, a):

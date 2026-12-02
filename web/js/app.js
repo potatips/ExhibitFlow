@@ -941,7 +941,7 @@ async function runDemo(){
   if(S.cancel)return stopped();
   S.progress=100;loadData(makeMock(dur),S.videoURL,{name:S.file?S.file.name:'Sample data'});setStatus('Completed (sample data)');logLine('Completed.')}
 async function attachLiveStream(streamPath,snapPath,isAlive){
-  const img=$('#liveimg');let mjpegFailed=false,gotFrame=false,polling=false;
+  const img=$('#liveimg');let mjpegFailed=false,gotFrame=false,polling=false,retries=0;
   const framesPoll=async()=>{
     if(polling)return;polling=true;
     while(isAlive()&&mjpegFailed){
@@ -952,7 +952,7 @@ async function attachLiveStream(streamPath,snapPath,isAlive){
           if(old&&old.startsWith('blob:'))URL.revokeObjectURL(old);
         }
       }catch{}
-      await sleep(120);
+      await sleep(45);
     }
   };
   const fallback=()=>{
@@ -962,12 +962,24 @@ async function attachLiveStream(streamPath,snapPath,isAlive){
       framesPoll();
     }
   };
-  img.onload=()=>{if(img.naturalWidth>0){gotFrame=true;if(isAlive()&&LIVE)LIVE.hasFrame=true}};
-  img.onerror=fallback;
-  const streamUrl=await API.mediaUrl(streamPath);
+  let streamUrl=await API.mediaUrl(streamPath);
   if(!isAlive())return;
+  img.onload=()=>{if(img.naturalWidth>0){gotFrame=true;if(isAlive()&&LIVE)LIVE.hasFrame=true}};
+  img.onerror=()=>{
+    if(!isAlive()||mjpegFailed)return;
+    if(!gotFrame&&retries<2){
+      retries++;
+      setTimeout(async()=>{
+        if(!isAlive()||mjpegFailed||gotFrame)return;
+        streamUrl=await API.mediaUrl(streamPath);
+        if(isAlive()&&!mjpegFailed&&!gotFrame)img.src=streamUrl;
+      },1000);
+      return;
+    }
+    fallback();
+  };
   img.src=streamUrl;
-  setTimeout(()=>{if(!gotFrame&&isAlive())fallback()},1500);
+  setTimeout(()=>{if(!gotFrame&&isAlive())fallback()},30000);
 }
 async function resolveJobVideoURL(id){
   return API.mediaUrl(`/api/jobs/${id}/video`);
@@ -975,7 +987,7 @@ async function resolveJobVideoURL(id){
 async function runLive(src){
   const liveOnly=!!S.liveStream;
   const fd=new FormData();if(S.file)fd.append('video',S.file);else fd.append('source',src);
-  fd.append('options',JSON.stringify({conf:+$('#conf').value,render_live:true}));
+  fd.append('options',JSON.stringify({conf:+$('#conf').value,render_live:true,realtime:liveOnly,drop_frames:!liveOnly}));
   setStatus(liveOnly?'Live: starting':'Submitting request');logLine(S.file?'Uploading video to backend…':'Sending path / URL to backend…');
   const resSubmit=await(await API.f('/api/jobs',{method:'POST',body:fd})).json();
   const id=resSubmit.job_id;S.jobId=id;const seen=new Set();let key=null;
@@ -1285,7 +1297,7 @@ async function runSite(files,siteId){
   if(!map.length)throw EFErr.userError('Could not assign videos to this site’s cameras');
   if(files.length>map.length)logLine(`Site ${site.name} has only ${site.cameras.length} cameras: skipped ${files.length-map.length} extra video(s).`);
   CAMRES=[];CAMIDX=-1;renderCamTabs();resetMap();
-  const fd=new FormData();fd.append('site',siteId);fd.append('events','1');
+  const fd=new FormData();fd.append('site',siteId);fd.append('events','1');fd.append('live',S.liveStream?'1':'0');
   if(custom){if(S.cal.all)fd.append('calib_all',S.cal.all);
     map.forEach((m,i)=>{fd.append('cam_'+i,m.file);fd.append('label_'+i,site.labels[m.cam]);if(S.cal.per[i])fd.append('calib_'+i,S.cal.per[i])})}
   else map.forEach(m=>fd.append(m.cam,m.file));

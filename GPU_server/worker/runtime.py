@@ -391,6 +391,7 @@ class RealRuntime:
             raise ValueError(str(exc)) from exc
 
         realtime = bool(options.get("realtime"))
+        drop_frames = bool(options.get("drop_frames", not realtime))
         if efsource.is_stream(video_path):
             from exhibitflow_gpu import settings as efs
 
@@ -399,6 +400,7 @@ class RealRuntime:
             dict(
                 pipe,
                 realtime=realtime,
+                drop_frames=drop_frames,
                 render_live=True,
                 make_map=MAKE_MAP,
                 map_image="auto",
@@ -540,7 +542,9 @@ class RealRuntime:
                 if s != after_seq:
                     return [(s, pl["jpg"], time.monotonic())], j["status"]
                 return [], j["status"]
-            if self.runner.running():
+            if self.runner.running() or (
+                not self._parallel_vram_yielded and getattr(self.state, "frame_jpeg", None) is not None
+            ):
                 frames, _ = self.state.get_ring_frames(after_seq)
                 return frames, j["status"]
         return [], j["status"]
@@ -934,7 +938,7 @@ class RealRuntime:
     def extract_room_bounds(raw: Any) -> Any:
         return room_bounds_from(raw)
 
-    def _analyze_video(self, path: Path) -> dict[str, Any]:
+    def _analyze_video(self, path: Path, realtime: bool = False) -> dict[str, Any]:
         end = time.time() + 900
         while self.runner.loading() and time.time() < end:
             time.sleep(1.0)
@@ -944,7 +948,8 @@ class RealRuntime:
         t_start = time.time()
         self.state.save_settings(
             {
-                "realtime": False,
+                "realtime": bool(realtime),
+                "drop_frames": not bool(realtime),
                 "render_live": True,
                 "make_map": False,
                 "map_image": "auto",
@@ -1009,8 +1014,12 @@ class RealRuntime:
             H = next((c.get("H") for c in result.get("cameras", []) if c.get("id") == cam), None)
             return vi, spec, H
 
+        live_mode = bool(job.get("live_mode"))
         par_n = max(1, int(os.environ.get("EXHIBITFLOW_SITE_PARALLEL", "1") or 1))
-        if len(job["videos"]) > 1 and par_n > 1:
+        use_parallel = len(job["videos"]) > 1 and par_n > 1 and (
+            not live_mode or os.environ.get("EXHIBITFLOW_SITE_LIVE_PARALLEL", "0") == "1"
+        )
+        if use_parallel:
             try:
                 args = {}
                 for cam, path in job["videos"].items():
@@ -1062,7 +1071,15 @@ class RealRuntime:
                 got = site_parallel.run(
                     job["videos"],
                     self.state.root / "sites" / job["id"] / "cams",
-                    dict(self.state.settings, realtime=False, render_live=True, make_map=False, map_image="auto", max_frames=maxf),
+                    dict(
+                        self.state.settings,
+                        realtime=live_mode,
+                        drop_frames=not live_mode,
+                        render_live=True,
+                        make_map=False,
+                        map_image="auto",
+                        max_frames=maxf,
+                    ),
                     args,
                     job["log"].append,
                     local=self.local,
@@ -1115,7 +1132,7 @@ class RealRuntime:
                             )
                         except Exception as exc:  # noqa: BLE001
                             job["log"].append(f"[events] {cam}: không đổi được sang ID chung ({exc})")
-                        tls[cam] = self._analyze_video(path)
+                        tls[cam] = self._analyze_video(path, realtime=True) if live_mode else self._analyze_video(path)
                         id_maps[cam] = {
                             t: max(v, key=v.get) for t, v in self._app_site_ids.get("votes", {}).items() if v
                         }
@@ -1127,7 +1144,7 @@ class RealRuntime:
                 job.pop("cur_cam", None)
                 job.pop("cur_fps", None)
                 self._app_site_ids["labeler"] = None
-                self.state.save_settings({"max_frames": 0})
+                self.state.save_settings({"realtime": False, "drop_frames": True, "max_frames": 0})
 
         for cam, tl in tls.items():
             if tl.get("_live"):
@@ -1283,6 +1300,7 @@ class RealRuntime:
         site_def: dict[str, Any],
         videos: dict[str, Path],
         events: bool,
+        live_mode: bool = False,
     ) -> dict[str, Any]:
         job = {
             "id": job_id,
@@ -1296,6 +1314,7 @@ class RealRuntime:
             "out": None,
             "t0": time.time(),
             "events": events,
+            "live_mode": bool(live_mode),
             "stages": list(SITE_STAGES_EV if events else SITE_STAGES),
         }
         self._site_jobs[job_id] = job
