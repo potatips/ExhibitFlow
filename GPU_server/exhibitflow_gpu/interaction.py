@@ -1,4 +1,6 @@
 """Pairing người - hiện vật, state machine chạm, gom event, cắt ảnh cho VLM, quyết định từ VLM."""
+from types import SimpleNamespace
+
 from .common import *  # noqa: F401,F403
 from .perception import PoseSmoother
 
@@ -313,63 +315,123 @@ def _scene_ref_frame(ctx, frame_idx):
     return None, None
 
 
-def export_task(ctx, g):
-    """Cắt ảnh cho 1 đoạn VLM từ ring buffer (ảnh gốc thu nhỏ), lưu ra đĩa, trả task cho VLMWorker."""
+def _render_and_save_snapshot(g, snap):
+    """Render JPEG crops, contact sheet, and prompt on disk from an immutable RAM snapshot."""
+    t0 = time.perf_counter()
+    gdir, snap_ctx, used = snap['gdir'], snap['ctx'], snap['used']
+    ws, fps = snap['ws'], snap['fps']
+    ref_idx, ref_img = snap['ref_idx'], snap['ref_img']
+    frame_imgs, image_set = snap['frame_imgs'], snap['image_set']
+    prompt = snap['prompt']
+    (gdir / 'marked').mkdir(parents=True, exist_ok=True)
+    (gdir / 'clean').mkdir(exist_ok=True)
+    tiles, images, times = [], [], []
+    if ref_img is not None:
+        r_img = mask_regions(ref_img)
+        b_marked = render_crop(r_img, ref_idx, g, snap_ctx, marked=True, before=True)
+        b_clean = render_crop(r_img, ref_idx, g, snap_ctx, marked=False, before=True)
+        pb_m = gdir / 'marked' / f'00_before_f{ref_idx:05d}.jpg'
+        pb_c = gdir / 'clean' / f'00_before_f{ref_idx:05d}.jpg'
+        cv2.imwrite(str(pb_m), b_marked, [cv2.IMWRITE_JPEG_QUALITY, 92])
+        cv2.imwrite(str(pb_c), b_clean, [cv2.IMWRITE_JPEG_QUALITY, 92])
+        tiles.append(b_marked)
+        images.append(str(pb_m if image_set == 'marked' else pb_c))
+        times.append(None)
+    off = 1 if ref_img is not None else 0
+    for k, fi in enumerate(used):
+        f_img = mask_regions(frame_imgs[fi])
+        marked = render_crop(f_img, fi, g, snap_ctx)
+        p_m, p_c = gdir / 'marked' / f'{k + off:02d}_f{fi:05d}.jpg', gdir / 'clean' / f'{k + off:02d}_f{fi:05d}.jpg'
+        cv2.imwrite(str(p_m), marked, [cv2.IMWRITE_JPEG_QUALITY, 92])
+        cv2.imwrite(str(p_c), render_crop(f_img, fi, g, snap_ctx, False), [cv2.IMWRITE_JPEG_QUALITY, 92])
+        tiles.append(marked)
+        images.append(str(p_m if image_set == 'marked' else p_c))
+        times.append(round((fi - ws) / fps, 3))
+    sheet = contact_sheet(tiles)
+    if sheet is not None:
+        cv2.imwrite(str(gdir / 'sheet.jpg'), sheet)
+    (gdir / 'prompt.txt').write_text(prompt, encoding='utf-8')
+    g['export_ms'] = round((time.perf_counter() - t0) * 1e3, 2)
+    return dict(images=images, times=times)
+
+
+def prepare_task_for_vlm(ctx, g, async_export=False):
+    """Lấy tham chiếu frame trong RAM (~<1ms); nếu async_export=True thì đẩy bước vẽ/nén/ghi JPEG sang VLMWorker."""
     t0 = time.perf_counter()
     ws, we = g['window']
     ws = max(ws, ctx.store.oldest())
     g['window'] = [ws, we]
-    g['samples'] = sorted(set(np.linspace(ws, we, min(EXPORT['n_sample_frames'], we - ws + 1)).round().astype(int).tolist()))
+    samples = sorted(set(np.linspace(ws, we, min(EXPORT['n_sample_frames'], we - ws + 1)).round().astype(int).tolist()))
+    g['samples'] = samples
     g['crop'], g['scale'] = plan_crop(g, ctx)
     gdir = ctx.dir / 'vlm_inputs' / g['name']
-    (gdir / 'marked').mkdir(parents=True, exist_ok=True)
-    (gdir / 'clean').mkdir(exist_ok=True)
-    tiles, images, times, used = [], [], [], []
-    has_before, ref_idx = False, None
-    if EXPORT.get('before_ref', True):
-        ref_idx, ref_img = _scene_ref_frame(ctx, g['start'])
-        if ref_img is not None:
-            ref_img = mask_regions(ref_img)
-            b_marked = render_crop(ref_img, ref_idx, g, ctx, marked=True, before=True)
-            b_clean = render_crop(ref_img, ref_idx, g, ctx, marked=False, before=True)
-            pb_m = gdir / 'marked' / f'00_before_f{ref_idx:05d}.jpg'
-            pb_c = gdir / 'clean' / f'00_before_f{ref_idx:05d}.jpg'
-            cv2.imwrite(str(pb_m), b_marked, [cv2.IMWRITE_JPEG_QUALITY, 92])
-            cv2.imwrite(str(pb_c), b_clean, [cv2.IMWRITE_JPEG_QUALITY, 92])
-            tiles.append(b_marked)
-            images.append(str(pb_m if settings.VLM_IMAGE_SET == 'marked' else pb_c))
-            times.append(None)
-            has_before = True
-    off = 1 if has_before else 0
-    for k, fi in enumerate(g['samples']):
+    ref_idx, ref_img = (_scene_ref_frame(ctx, g['start']) if EXPORT.get('before_ref', True) else (None, None))
+    frame_imgs = {}
+    used = []
+    for fi in samples:
         img = ctx.store.get(fi)
-        if img is None:
-            continue
-        img = mask_regions(img)
-        marked = render_crop(img, fi, g, ctx)
-        p_m, p_c = gdir / 'marked' / f'{k + off:02d}_f{fi:05d}.jpg', gdir / 'clean' / f'{k + off:02d}_f{fi:05d}.jpg'
-        cv2.imwrite(str(p_m), marked, [cv2.IMWRITE_JPEG_QUALITY, 92])
-        cv2.imwrite(str(p_c), render_crop(img, fi, g, ctx, False), [cv2.IMWRITE_JPEG_QUALITY, 92])
-        tiles.append(marked)
-        images.append(str(p_m if settings.VLM_IMAGE_SET == 'marked' else p_c))
-        times.append(round((fi - ws) / ctx.fps, 3))
-        used.append(fi)
+        if img is not None:
+            frame_imgs[fi] = img
+            used.append(fi)
+    has_before = ref_img is not None
+    all_idxs = ([ref_idx] if has_before else []) + used
+    tracks_snap = {fi: list(ctx.tracks.get(fi) or []) for fi in all_idxs}
+    arts_snap = {aid: dict(ctx.artifact_by_id[aid]) for aid in g['artifact_ids'] if aid in ctx.artifact_by_id}
+    art_obj = getattr(ctx, 'art', None)
+    contours_snap = {aid: list(art_obj.contours.get(aid, [])) for aid in g['artifact_ids']} if art_obj is not None else {}
+    snap_ctx = SimpleNamespace(
+        Sst=ctx.Sst,
+        fps=ctx.fps,
+        tracks=tracks_snap,
+        artifact_by_id=arts_snap,
+        art=SimpleNamespace(contours=contours_snap),
+    )
     g['samples'] = used
     g['has_before'] = has_before
     g['before_frame'] = ref_idx if has_before else None
-    sheet = contact_sheet(tiles)
-    if sheet is not None:
-        cv2.imwrite(str(gdir / 'sheet.jpg'), sheet)
-    dt = (used[1] - used[0]) / ctx.fps if len(used) > 1 else 0.0
-    before_note = getattr(settings, 'BEFORE_NOTE', '') if has_before else ''
-    prompt = settings.PROMPT_TEMPLATE.format(n=len(images), dt=dt, tid=g['tid'], before_note=before_note)
-    (gdir / 'prompt.txt').write_text(prompt, encoding='utf-8')
     g['dir'] = gdir
     g['task_id'] = f"{ctx.exp}/{ctx.key}/{g['name']}"
-    g['export_ms'] = round((time.perf_counter() - t0) * 1e3, 2)
-    return dict(task_id=g['task_id'], video_key=ctx.key, segment=g['name'], tid=g['tid'], images=images, times=times,
-                has_before=has_before, before_frame=ref_idx if has_before else None,
-                prompt=prompt, system=settings.SYSTEM_PROMPT, t_emit=time.perf_counter())
+    dt = (used[1] - used[0]) / ctx.fps if len(used) > 1 else 0.0
+    before_note = getattr(settings, 'BEFORE_NOTE', '') if has_before else ''
+    n_total = len(used) + (1 if has_before else 0)
+    prompt = settings.PROMPT_TEMPLATE.format(n=n_total, dt=dt, tid=g['tid'], before_note=before_note)
+    snap = dict(
+        gdir=gdir,
+        ctx=snap_ctx,
+        used=used,
+        ws=ws,
+        fps=ctx.fps,
+        ref_idx=ref_idx,
+        ref_img=ref_img,
+        frame_imgs=frame_imgs,
+        image_set=settings.VLM_IMAGE_SET,
+        prompt=prompt,
+    )
+    task = dict(
+        task_id=g['task_id'],
+        video_key=ctx.key,
+        segment=g['name'],
+        tid=g['tid'],
+        images=[],
+        times=[],
+        has_before=has_before,
+        before_frame=ref_idx if has_before else None,
+        prompt=prompt,
+        system=settings.SYSTEM_PROMPT,
+        t_emit=time.perf_counter(),
+    )
+    if async_export:
+        g['snap_ms'] = round((time.perf_counter() - t0) * 1e3, 2)
+        task['_export'] = lambda g=g, snap=snap: _render_and_save_snapshot(g, snap)
+        return task
+    exported = _render_and_save_snapshot(g, snap)
+    task.update(exported)
+    return task
+
+
+def export_task(ctx, g):
+    """Cắt ảnh cho 1 đoạn VLM từ ring buffer (ảnh gốc thu nhỏ), lưu ra đĩa, trả task cho VLMWorker."""
+    return prepare_task_for_vlm(ctx, g, async_export=False)
 
 
 # ---------------- Quyết định từ VLM (như Phase 7) ----------------
@@ -1247,7 +1309,7 @@ class OnlineInteraction:
             g['vlm_status'] = 'skipped_max_tasks'
             self._reject(g['start'], g['tid'], 'skipped_max_tasks')
             return
-        task = export_task(self.ctx, g)
+        task = prepare_task_for_vlm(self.ctx, g, async_export=bool(getattr(self.ctx.vlm, 'async_export', False)))
         g['t_emit'] = task['t_emit']
         g['emit_frame'] = self.ctx.last_frame
         self.ctx.vlm.submit(task, self.ctx.on_vlm_result)

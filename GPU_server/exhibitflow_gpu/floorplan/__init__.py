@@ -20,6 +20,7 @@ from .calibration import (  # noqa: F401
     fit_to_video,
     floor_mapper,
     homography_mapper,
+    make_site_frame_projector,
     normalize_calibration,
     room_bounds_from,
     split_calibration,

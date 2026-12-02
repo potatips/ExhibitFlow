@@ -30,6 +30,7 @@ from exhibitflow_gpu.floorplan import (  # noqa: E402
     fit_to_video,
     floor_mapper,
     homography_mapper,
+    make_site_frame_projector,
     normalize_calibration,
     room_bounds_from,
     site_fusion,
@@ -166,8 +167,8 @@ class RealRuntime:
         self.state.save_settings(
             {
                 "tracker_process": True,
-                "hand_process": True,
-                "pose_process": True,
+                "hand_process": False,
+                "pose_process": False,
                 "hand_batch": True,
                 "drop_frames": True,
                 "vlm_sync": False,
@@ -496,9 +497,13 @@ class RealRuntime:
         j = self._site_jobs.get(job_id)
         if j is None:
             return -1, None, "error"
-        if j.get("stage") == 2 and j["status"] == "running" and self.runner.running():
-            with self.state.lock:
-                return self.state.frame_seq, self.state.frame_jpeg, j["status"]
+        if j.get("stage") == 2 and j["status"] == "running":
+            pl = j.get("par_live")
+            if pl and pl.get("jpg") is not None:
+                return int(pl["seq"]), pl["jpg"], j["status"]
+            if self.runner.running():
+                with self.state.lock:
+                    return self.state.frame_seq, self.state.frame_jpeg, j["status"]
         return -1, None, j["status"]
 
     def _art_boxes(self, j: dict[str, Any]) -> list[dict[str, Any]]:
@@ -685,7 +690,29 @@ class RealRuntime:
             t_cur = max_t
             has_frame = True
         elif stage == 2:
-            if "par_progress" in j and not self.runner.running():
+            if "par_live" in j and not self.runner.running():
+                pl = j["par_live"]
+                seq = int(pl.get("seq") or 0)
+                if seq > 0:
+                    has_frame = True
+                    vfps = float(pl.get("fps") or meta["fps"] or 25.0)
+                    t_cur = round(int(pl.get("fi") or 0) / max(vfps, 1.0), 3)
+                    if max_t > 0:
+                        t_cur = min(max_t, t_cur)
+                    live_people = list(pl.get("people") or [])
+                    for a in pl.get("alerts") or []:
+                        gid = a.get("track_id")
+                        if gid is None:
+                            continue
+                        vt = float(a.get("video_time") or 0.0)
+                        live_events.append(
+                            {
+                                "id": int(gid),
+                                "behavior": a.get("behavior") or "touching",
+                                "start": max(0.0, round(vt - 3.0, 2)),
+                            }
+                        )
+            elif "par_progress" in j and not self.runner.running():
                 prog = float(j["par_progress"])
                 t_cur = round(prog * max_t, 3)
                 has_frame = prog > 0.0
@@ -973,6 +1000,19 @@ class RealRuntime:
                         vlm_url = st_vlm["url"]
                 maxf = int(SITE_MAX_SECONDS * max(_video_info(p)["fps"] for p in job["videos"].values()))
                 job["log"].append(f"[events] chạy song song {len(job['videos'])} camera...")
+
+                def _on_par_frame(cam_id, fps_v, fi_v, seq_v, jpg_v, ppl_v, alerts_v):
+                    job["cur_cam"] = cam_id
+                    job["par_live"] = {
+                        "cam": cam_id,
+                        "fps": fps_v,
+                        "fi": fi_v,
+                        "seq": seq_v,
+                        "jpg": jpg_v,
+                        "people": ppl_v,
+                        "alerts": alerts_v,
+                    }
+
                 got = site_parallel.run(
                     job["videos"],
                     self.state.root / "sites" / job["id"] / "cams",
@@ -983,6 +1023,7 @@ class RealRuntime:
                     max_parallel=par_n,
                     on_progress=lambda f: job.__setitem__("par_progress", f),
                     vlm_url=vlm_url,
+                    on_frame=_on_par_frame,
                 )
                 for cam, (tl, idm) in got.items():
                     tls[cam], id_maps[cam] = tl, idm
@@ -993,6 +1034,7 @@ class RealRuntime:
                 job.pop("par_progress", None)
                 tls.clear()
             finally:
+                job.pop("par_live", None)
                 self._parallel_vram_yielded = False
                 if self._preload_enabled and self.runner.engine is None:
                     self.runner.preload()
@@ -1021,35 +1063,9 @@ class RealRuntime:
                                 (vi["width"], vi["height"]),
                                 gallery=gallery,
                             )
-                            vw0, vh0 = float(vi["width"] or 1.0), float(vi["height"] or 1.0)
-
-                            def _site_proj(tracks, wh, alarms, contact, _mp=mp0, _vw=vw0, _vh=vh0):
-                                if not tracks:
-                                    return []
-                                import numpy as np
-
-                                sx, sy = _vw / max(float(wh[0]), 1.0), _vh / max(float(wh[1]), 1.0)
-                                feet = [(((r["box"][0] + r["box"][2]) / 2.0) * sx, r["box"][3] * sy) for r in tracks]
-                                xy = np.asarray(_mp(feet), float).reshape(-1, 2)
-                                gm = self._app_site_ids.get("map") or {}
-                                out = []
-                                for r, pxy in zip(tracks, xy):
-                                    if not np.isfinite(pxy).all():
-                                        continue
-                                    tid = int(r["id"])
-                                    gid = int(gm.get(tid, tid))
-                                    st_name = "alert" if tid in alarms else "contact" if tid in contact else "idle"
-                                    out.append(
-                                        {
-                                            "id": gid,
-                                            "x": round(float(pxy[0]), 4),
-                                            "y": round(float(pxy[1]), 4),
-                                            "state": st_name,
-                                        }
-                                    )
-                                return out
-
-                            self.runner.frame_projector = _site_proj
+                            self.runner.frame_projector = make_site_frame_projector(
+                                mp0, (vi["width"], vi["height"]), lambda: self._app_site_ids.get("map") or {}
+                            )
                         except Exception as exc:  # noqa: BLE001
                             job["log"].append(f"[events] {cam}: không đổi được sang ID chung ({exc})")
                         tls[cam] = self._analyze_video(path)

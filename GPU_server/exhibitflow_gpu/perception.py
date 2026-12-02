@@ -775,6 +775,15 @@ class RemotePose(_RemoteProc):
         self._smoother.update(recs)
 
 
+@register('pose', 'rtmw_wholebody_proc')
+class RemoteWholebodyPose(RemotePose):
+    """RTMW WholeBody ở tiến trình riêng (nếu bật pose_process=True)."""
+
+    def __init__(self, startup_timeout=300, threads=4, **spec):
+        _RemoteProc.__init__(self, 'pose', dict(spec, backend='rtmw_wholebody'), startup_timeout, threads)
+        self._smoother = PoseSmoother()
+
+
 class _UltralyticsTracker:
     TYPE = 'bytetrack'
 
@@ -1453,16 +1462,25 @@ class RTMWWholebodyPose(RTMWHand):
             self._smoother.reset()
 
     def __call__(self, native, recs, S):
+        with _span('pose.call'):
+            self._run(native, recs, S)
+
+    def _run(self, native, recs, S):
         nh, nw = native.shape[:2]
+        items, valid = [], []
         for rec in recs:
             (x1, y1, x2, y2), _ = _crop_box(rec, S, nw, nh)
             x1, y1, x2, y2 = max(0.0, x1), max(0.0, y1), min(float(nw), x2), min(float(nh), y2)
             if (x2 - x1) < CFG['pose_min_crop_px'] or (y2 - y1) < CFG['pose_min_crop_px']:
                 continue
-            try:   # rtmlib tự cắt + affine theo bbox (đã nới 1.25) trên ảnh gốc
-                kp_all, kc_all = self.pose_model(native, bboxes=np.array([[x1, y1, x2, y2]], dtype=np.float32))
-            except Exception:
+            valid.append(rec)
+            items.append((native, [x1, y1, x2, y2]))
+        if not valid:
+            return
+        for rec, res in zip(valid, self._pose_all(items)):
+            if res is None:
                 continue
+            kp_all, kc_all = res
             if kp_all is None or len(kp_all) == 0 or kp_all.shape[1] < 133:
                 continue
             kp_native, kc = np.asarray(kp_all[0], np.float32), np.asarray(kc_all[0], np.float32)
@@ -1475,7 +1493,8 @@ class RTMWWholebodyPose(RTMWHand):
                 hand_kc[side] = kc[sl].tolist()
                 hand_quality[side] = dict(status=q, n_visible=n_vis)
             rec.update(hand_kp=hand_kp, hand_kc=hand_kc, hand_quality=hand_quality)
-        self._smoother.update(recs)
+        if self._smoother is not None:
+            self._smoother.update(recs)
 
 
 @register('hand', 'none')

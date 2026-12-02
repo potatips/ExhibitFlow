@@ -335,3 +335,126 @@ def test_single_cam_render_clean_floorplan_draws_no_text(monkeypatch: pytest.Mon
     assert "render_clean_floorplan(config)" in sd_src
     assert "draw_floorplan(" not in sd_src
 
+
+def test_merged_pose_hand_defaults_and_batched_wholebody() -> None:
+    from exhibitflow_gpu import perception as ep, runner as er, settings as es
+
+    assert es.MODELS["pose"]["backend"] == "rtmw_wholebody"
+    assert es.MODELS["hand"]["backend"] == "none"
+    assert ep.NoHand.enabled is False
+
+    ov = er.overrides_from_settings(er.DEFAULT_SETTINGS)
+    assert ov["models"]["pose"]["backend"] == "rtmw_wholebody"
+    assert ov["models"]["hand"] == {}
+
+    inst = ep.RTMWWholebodyPose.__new__(ep.RTMWWholebodyPose)
+    inst._smoother = None
+    batched_calls = []
+
+    def fake_pose_all(items):
+        batched_calls.append(len(items))
+        return [(np.zeros((1, 133, 2), np.float32), np.ones((1, 133), np.float32)) for _ in items]
+
+    inst._pose_all = fake_pose_all
+    native = np.zeros((360, 640, 3), np.uint8)
+    recs = [{"id": 1, "box": [10, 20, 80, 200]}, {"id": 2, "box": [120, 20, 200, 220]}]
+    inst(native, recs, 1.0)
+    assert batched_calls == [2]
+    assert all("kp" in r and "hand_kp" in r and len(r["kp"]) == 17 for r in recs)
+
+
+def test_async_export_offloaded_to_vlm_worker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from exhibitflow_gpu import interaction as ei, vlm as ev
+    from exhibitflow_gpu.engine import FrameStore
+
+    store = FrameStore(capacity=16, native_wh=(320, 180), store_long=320)
+    for fi in range(5):
+        store.put(fi, np.full((180, 320, 3), fi * 20, np.uint8))
+
+    ctx = SimpleNamespace(
+        exp="exp1",
+        key="cam1",
+        fps=10.0,
+        Sst=1.0,
+        dir=tmp_path,
+        store=store,
+        ref_frames={0: store.get(0)},
+        tracks={fi: [{"id": 7, "box": [40, 30, 100, 150]}] for fi in range(5)},
+        artifact_by_id={1: {"id": 1, "box": [90, 40, 130, 90]}},
+        art=SimpleNamespace(contours={1: [np.array([[90, 40], [130, 40], [130, 90], [90, 90]])]}),
+        scene_at=lambda fi: {"ref_idx": 0, "start": 0},
+        get_ref_frame=lambda fi: (0, store.get(0)),
+    )
+    g = {"tid": 7, "name": "seg_000_id7_ex1_f1-4", "artifact_ids": [1], "start": 1, "end": 4, "window": [1, 4]}
+
+    task = ei.prepare_task_for_vlm(ctx, g, async_export=True)
+    # Sync caller did NOT write images/sheet.jpg yet
+    assert callable(task.get("_export"))
+    assert not (tmp_path / "vlm_inputs" / g["name"] / "sheet.jpg").exists()
+
+    seen = {}
+
+    class FakeModel:
+        devices = []
+
+        def infer(self, t):
+            seen["n_images"] = len(t["images"])
+            return '{"label": "touching", "confidence": 0.9}', 100, {}
+
+    w = ev.VLMWorker({"backend": "dry_run"})
+    monkeypatch.setattr(ev, "build", lambda kind, spec: FakeModel())
+    monkeypatch.setattr(ev, "adapt_task", lambda t, spec: t)
+    w.start()
+    try:
+        done = {}
+        w.submit(task, lambda t, rec: done.update(task=t, rec=rec))
+        w.drain()
+    finally:
+        w.stop()
+
+    assert seen["n_images"] == 5
+    assert done["rec"]["n_images"] == 5
+    assert done["rec"]["label"] == "touching"
+    assert (tmp_path / "vlm_inputs" / g["name"] / "sheet.jpg").is_file()
+    assert (tmp_path / "vlm_inputs" / g["name"] / "prompt.txt").is_file()
+
+
+def test_vast_launcher_enables_parallel_and_runtime_streams_par_live(tmp_path: Path) -> None:
+    import worker.runtime as wr
+
+    vast_sh = (Path(__file__).resolve().parents[1] / "start_vast.sh").read_text(encoding="utf-8")
+    assert "EXHIBITFLOW_SITE_PARALLEL" in vast_sh
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    (out_dir / "site_result.json").write_text(
+        json.dumps({"bounds": [-2, -2, 2, 2], "cameras": [], "fps": 25.0, "frames": [{"t": 0.0, "people": []}, {"t": 10.0, "people": []}]}),
+        encoding="utf-8",
+    )
+    rt = object.__new__(wr.RealRuntime)
+    rt.runner = SimpleNamespace(running=lambda: False)
+    rt._site_jobs = {
+        "sj": {
+            "id": "sj",
+            "out": out_dir,
+            "stage": 2,
+            "status": "running",
+            "cur_cam": "C1",
+            "par_live": {
+                "cam": "C1",
+                "fps": 25.0,
+                "fi": 50,
+                "seq": 9,
+                "jpg": b"\xff\xd8\xff\xd9",
+                "people": [{"id": 2, "x": 0.5, "y": -0.3, "state": "idle"}],
+                "alerts": [],
+            },
+        }
+    }
+    seq, jpg, st = rt.get_site_live_frame_with_seq("sj")
+    assert seq == 9 and jpg == b"\xff\xd8\xff\xd9" and st == "running"
+    md = rt.get_site_map_data("sj", init=0)
+    assert md["has_frame"] is True and md["seq"] == 9 and md["t"] == 2.0
+    assert md["people"] == [{"id": 2, "x": 0.5, "y": -0.3, "state": "idle"}]
+
+

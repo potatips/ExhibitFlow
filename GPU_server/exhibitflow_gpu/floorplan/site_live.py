@@ -38,10 +38,17 @@ def setup(args, cam):
 
     def run_video(*a, **k):
         svc.RT['render_live'] = True
-        _apply_det_conf(getattr(cam, 'runner', None), args.get('det_conf'))
+        runner = getattr(cam, 'runner', None)
+        _apply_det_conf(runner, args.get('det_conf'))
+        if runner is not None:
+            runner.frame_projector = site_events.make_site_frame_projector(
+                mapper, args['wh'], lambda: {int(k): int(v) for k, v in ids['map'].items()}
+            )
         try:
             return orig_run_video(*a, **k)
         finally:
+            if runner is not None:
+                runner.frame_projector = None
             try:
                 root.mkdir(parents=True, exist_ok=True)
                 (root / 'id_votes.json').write_text(json.dumps(ids['votes']), encoding='utf-8')

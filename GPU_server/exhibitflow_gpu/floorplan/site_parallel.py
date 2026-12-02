@@ -37,7 +37,7 @@ def collect(croot):
     return out, {int(t): int(max(v, key=v.get)) for t, v in votes.items() if v}
 
 
-def run(videos, root, settings, setup_args, log, local=False, max_parallel=None, poll_s=2.0, timeout_s=7200, on_progress=None, vlm_url=None):
+def run(videos, root, settings, setup_args, log, local=False, max_parallel=None, poll_s=2.0, timeout_s=7200, on_progress=None, vlm_url=None, on_frame=None):
     """videos {cam: đường dẫn}; setup_args {cam: tham số cho site_live.setup}. Trả {cam: (timeline, id_map)}."""
     from exhibitflow_gpu import cam_worker
     root = Path(root)
@@ -64,23 +64,53 @@ def run(videos, root, settings, setup_args, log, local=False, max_parallel=None,
                 procs[cam] = cam_worker.CamProc(cfg)
                 log(f'[parallel] {cam}: đã mở tiến trình riêng (pid {procs[cam].pid})')
             t0, last = time.time(), {}
+            snap_dt = 0.5 if on_frame is not None else poll_s
+            sleep_dt = 0.06 if on_frame is not None else poll_s
+            last_snap_t = 0.0
+            snaps, views = {}, {}
+            live_cam, last_seq = None, -1
             while True:
-                views = {c: cam_worker.view_of(p.snap()) for c, p in procs.items()}
-                for c, v in views.items():
-                    if v['status'] == 'error':
-                        raise RuntimeError(f'{c}: {v["error"]}')
-                    key = (v['status'], round(v['progress'], 1))
-                    if last.get(c) != key:
-                        last[c] = key
-                        log(f'[parallel] {c}: {v["status"]} {int(v["progress"] * 100)}%')
-                if on_progress:
-                    slow = min(v['progress'] if v['status'] != 'done' else 1.0 for v in views.values())
-                    on_progress((i + slow * len(batch)) / len(cams))
-                if all(v['status'] == 'done' for v in views.values()):
-                    break
-                if time.time() - t0 > timeout_s:
+                now = time.time()
+                if not views or now - last_snap_t >= snap_dt:
+                    last_snap_t = now
+                    snaps = {c: p.snap() for c, p in procs.items()}
+                    views = {c: cam_worker.view_of(s) for c, s in snaps.items()}
+                    for c, v in views.items():
+                        if v['status'] == 'error':
+                            raise RuntimeError(f'{c}: {v["error"]}')
+                        key = (v['status'], round(v['progress'], 1))
+                        if last.get(c) != key:
+                            last[c] = key
+                            log(f'[parallel] {c}: {v["status"]} {int(v["progress"] * 100)}%')
+                    if on_progress:
+                        slow = min(v['progress'] if v['status'] != 'done' else 1.0 for v in views.values())
+                        on_progress((i + slow * len(batch)) / len(cams))
+                    if all(v['status'] == 'done' for v in views.values()):
+                        break
+                if on_frame is not None and views:
+                    cand = next((c for c in batch if views[c]['status'] != 'done'), None)
+                    if cand is not None:
+                        if cand != live_cam:
+                            live_cam, last_seq = cand, -1
+                        try:
+                            fr = procs[live_cam].frame(last_seq)
+                        except Exception:  # noqa: BLE001
+                            fr = None
+                        if fr and fr.get('jpg') is not None:
+                            last_seq = int(fr['seq'])
+                            alerts = (snaps.get(live_cam) or {}).get('alerts') or []
+                            on_frame(
+                                live_cam,
+                                float(setup_args[live_cam].get('fps') or 25.0),
+                                int(fr.get('fi') if fr.get('fi') is not None else 0),
+                                last_seq,
+                                fr['jpg'],
+                                fr.get('ppl') or [],
+                                alerts,
+                            )
+                if now - t0 > timeout_s:
                     raise RuntimeError('quá thời gian chờ các camera chạy song song')
-                time.sleep(poll_s)
+                time.sleep(sleep_dt)
             for cam in batch:
                 out[cam] = collect(root / cam)
         finally:

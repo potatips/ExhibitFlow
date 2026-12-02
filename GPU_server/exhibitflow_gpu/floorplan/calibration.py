@@ -283,6 +283,30 @@ class GlobalIdLabeler:
         return out
 
 
+def make_site_frame_projector(to_floor, video_wh, id_map_fn=None):
+    """Tạo callback chiếu bbox của frame đang render lên toạ độ sàn 2D kèm Global ID."""
+    vw, vh = float(video_wh[0] or 1.0), float(video_wh[1] or 1.0)
+
+    def _project(tracks, wh, alarms, contact):
+        if not tracks or np is None:
+            return []
+        sx, sy = vw / max(float(wh[0]), 1.0), vh / max(float(wh[1]), 1.0)
+        feet = [(((r['box'][0] + r['box'][2]) / 2.0) * sx, r['box'][3] * sy) for r in tracks]
+        xy = np.asarray(to_floor(feet), float).reshape(-1, 2)
+        gm = (id_map_fn() if callable(id_map_fn) else id_map_fn) or {}
+        out = []
+        for r, pxy in zip(tracks, xy):
+            if not np.isfinite(pxy).all():
+                continue
+            tid = int(r['id'])
+            gid = int(gm.get(tid, tid))
+            st_name = 'alert' if tid in alarms else 'contact' if tid in contact else 'idle'
+            out.append({'id': gid, 'x': round(float(pxy[0]), 4), 'y': round(float(pxy[1]), 4), 'state': st_name})
+        return out
+
+    return _project
+
+
 def stitch_ids(frames, max_gap_s=3.0, gate_m=0.8, speed_mps=0.8):
     """Nối các ID bị đứt thành một và đánh số lại gọn 1..N theo thời điểm xuất hiện."""
     tracks = {}

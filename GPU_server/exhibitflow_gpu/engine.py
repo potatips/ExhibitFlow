@@ -534,10 +534,11 @@ def _stage_fns(ctx):
         p.tracks = ctx.person_filter.filter_post_pose(p.tracks, posed_ids=[r['id'] for r in recs], frame_idx=p.idx)
 
     def hand(p):
-        dist = ctx.scene_at(p.idx)['dist']
-        h_recs = p.tracks if hand_gate is None else [r for r in p.tracks if need_hand(r, dist)]
-        if h_recs:
-            M.hand(p.native, h_recs, ctx.S)
+        if getattr(M.hand, 'enabled', True):
+            dist = ctx.scene_at(p.idx)['dist']
+            h_recs = p.tracks if hand_gate is None else [r for r in p.tracks if need_hand(r, dist)]
+            if h_recs:
+                M.hand(p.native, h_recs, ctx.S)
         p.native = None    # giải phóng ảnh gốc (ring buffer đã giữ bản thu nhỏ)
 
     def interact(p):

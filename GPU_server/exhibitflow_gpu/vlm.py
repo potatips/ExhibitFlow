@@ -450,6 +450,8 @@ class VLMWorker(threading.Thread):
         self.records = []
         self.results = {}
 
+    async_export = True
+
     def run(self):
         t0 = time.perf_counter()
         try:
@@ -488,6 +490,11 @@ class VLMWorker(threading.Thread):
             try:
                 if self.load_error:
                     raise RuntimeError('VLM không nạp được')
+                exp_fn = task.pop('_export', None)
+                if callable(exp_fn):
+                    exported = exp_fn()
+                    task = {**task, **exported}
+                    rec['n_images'] = len(task['images'])
                 for i in dev_idx:
                     reset_peak_mem(i)
                 text, n_in, extra = self.model.infer(adapt_task(task, self.spec))

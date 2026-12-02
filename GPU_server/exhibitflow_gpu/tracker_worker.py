@@ -78,7 +78,7 @@ def main():
                     img = np.ndarray(shape, np.uint8, buffer=shm.buf)
                     recs = [dict(box=b) for b in boxes]
                     model(img, recs, s)
-                    keys = ('kp', 'kc', 'pose_crop', 'pose_box')
+                    keys = ('kp', 'kc', 'pose_crop', 'pose_box', 'hand_kp', 'hand_kc', 'hand_quality')
                     conn.send(('ok', [{k: r[k] for k in keys if k in r} if 'kp' in r else None for r in recs]))
                 elif op == 'prof':
                     from exhibitflow_gpu.prof import take

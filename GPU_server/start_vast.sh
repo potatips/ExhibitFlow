@@ -32,6 +32,7 @@ export HF_HOME="${HF_HOME:-/workspace/.hf_home}"
 export HF_XET_HIGH_PERFORMANCE="${HF_XET_HIGH_PERFORMANCE:-1}"
 export EF_WEIGHTS_DIR="${EF_WEIGHTS_DIR:-$SCRIPT_DIR/weights}"
 export EXHIBITFLOW_WORK="${EXHIBITFLOW_WORK:-$SCRIPT_DIR/.make/work}"
+export EXHIBITFLOW_SITE_PARALLEL="${EXHIBITFLOW_SITE_PARALLEL:-2}"
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 
 echo "[vast] Cleaning up any leftover worker / model / tunnel processes..."

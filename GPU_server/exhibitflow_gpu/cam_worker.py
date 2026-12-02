@@ -257,14 +257,17 @@ class _Cam:
 
     def frame(self, last):
         if self.state is None:
-            return dict(seq=last, jpg=None, st='idle', alive=False)
+            return dict(seq=last, jpg=None, st='idle', alive=False, fi=-1, ppl=[])
         st = self.state
         with st.lock:
             seq, jpg, s = st.frame_seq, st.frame_jpeg, st.status
+            enc = int(getattr(st, 'frame_encoded_idx', -1))
+            fi = enc if enc >= 0 else int(st.frame_idx)
+            ppl = list(getattr(st, 'frame_people', []))
         alive = self.runner.running()
         if jpg is not None and seq != last:
-            return dict(seq=seq, jpg=jpg, st=s, alive=alive)
-        return dict(seq=last, jpg=None, st=s, alive=alive)
+            return dict(seq=seq, jpg=jpg, st=s, alive=alive, fi=fi, ppl=ppl)
+        return dict(seq=last, jpg=None, st=s, alive=alive, fi=fi, ppl=[])
 
     def stop(self):
         self.stop_flag = True

@@ -68,14 +68,20 @@ def overrides_from_settings(s):
         else dict(backend='bytetrack_dma_ltc')
     from . import settings
     hand = {}
-    if settings.MODELS['hand'].get('backend') in ('rtmw', 'rtmw_proc'):
+    hb = settings.MODELS['hand'].get('backend')
+    if hb in ('rtmw', 'rtmw_proc'):
         hand = dict(backend='rtmw_proc', threads=max(1, int(s.get('hand_threads') or 1))) if s.get('hand_process') else dict(backend='rtmw')
         hand['batch'] = bool(s.get('hand_batch', True))
     pose = {}
-    if settings.MODELS['pose'].get('backend') in ('ultralytics_pose', 'ultralytics_pose_proc'):
+    pb = settings.MODELS['pose'].get('backend')
+    if pb in ('ultralytics_pose', 'ultralytics_pose_proc'):
         pose = dict(backend='ultralytics_pose_proc', threads=max(1, int(s.get('pose_threads') or 1))) if s.get('pose_process') \
             else dict(backend='ultralytics_pose')
         pose['gpu_preproc'] = bool(s.get('pose_gpu_preproc'))
+    elif pb in ('rtmw_wholebody', 'rtmw_wholebody_proc'):
+        pose = dict(backend='rtmw_wholebody_proc', threads=max(1, int(s.get('pose_threads') or 1))) if s.get('pose_process') \
+            else dict(backend='rtmw_wholebody')
+        pose['batch'] = bool(s.get('hand_batch', True))
     legacy = dict(models=dict(vlm=vlm, tracker=tracker, pose=pose, hand=hand),
                   rt=dict(pose_gate_norm_dist=float(s['pose_gate_norm_dist']) or None, queue_size=int(s['queue_size']),
                           alarm_show_sec=float(s['alarm_show_sec']), realtime=bool(s.get('realtime')),
@@ -145,12 +151,14 @@ def models_info():
     d, t, p, h, sg, v = (M.get(k) or {} for k in ('detector', 'tracker', 'pose', 'hand', 'segmenter', 'vlm'))
     vname = (f"{str(v.get('repo_id', '')).split('/')[-1].replace('-GGUF', '')} {v.get('quant_file', '')}".strip()
              if v.get('backend') == 'llama_cpp' else v.get('backend'))
+    p_name = (f"RTMW WholeBody {p.get('mode', '')}".strip() if 'rtmw_wholebody' in str(p.get('backend'))
+              else str(p.get('weights') or p.get('backend')))
     return [dict(role='Detector', name='YOLOX', detail=f"{d.get('ckpt')} · {d.get('test_size')} · fp16={d.get('fp16')}"),
             dict(role='Tracker', name='ByteTrack-DMA-LTC',
                  detail=f"ReID {t.get('reid_model') if t.get('with_reid') else 'off'} · LTC {t.get('ltc_ckpt')} · DMA {t.get('dma_ckpt')}"),
-            dict(role='Pose', name=str(p.get('weights') or p.get('backend')), detail=p.get('backend')),
-            dict(role='Hand', name=f"RTMW {h.get('mode', '')}".strip() if h.get('backend') == 'rtmw' else str(h.get('backend')),
-                 detail=h.get('backend')),
+            dict(role='Pose', name=p_name, detail=p.get('backend')),
+            dict(role='Hand', name=f"RTMW {h.get('mode', '')}".strip() if h.get('backend') in ('rtmw', 'rtmw_proc') else str(h.get('backend')),
+                 detail='bundled in rtmw_wholebody' if 'rtmw_wholebody' in str(p.get('backend')) and h.get('backend') == 'none' else h.get('backend')),
             dict(role='Segmenter · DINO', name=str(sg.get('dino')), detail='Grounding-DINO · fp16=%s' % sg.get('fp16')),
             dict(role='Segmenter · SAM', name=str(sg.get('sam')), detail='SAM 2.1'),
             dict(role='VLM', name=vname, detail=f"{v.get('repo_id', '')} · mmproj {v.get('mmproj', '')} · ctx {v.get('ctx')}")]

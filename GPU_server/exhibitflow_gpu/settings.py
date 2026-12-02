@@ -56,8 +56,8 @@ MODELS = dict(
                  dma_ckpt='dma_gbm_mot17.gbm', min_box_area=100, max_aspect=1.6,
                  keep_predicted_frames=8, attach_min_iou=0.30, attach_stable_min_iou=0.15,
                  attach_stable_frames=10, predicted_score_decay=0.9, reid_stride=2),
-    pose=dict(backend='ultralytics_pose', device=GPU_A, weights='yolov8n-pose.pt', batch=True, gpu_preproc=True, fp16=True),
-    hand=dict(backend='rtmw', device='cuda' if N_GPU else 'cpu', mode='lightweight'),          # | dict(backend='none')
+    pose=dict(backend='rtmw_wholebody', device='cuda' if N_GPU else 'cpu', mode='lightweight', batch=True),
+    hand=dict(backend='none'),
     segmenter=dict(backend='gdino_sam', device=GPU_A, fp16=True,
                    dino='openmmlab-community/mm_grounding_dino_large_all', sam='sam2.1_b.pt'),
     vlm=dict(backend='llama_cpp', repo_id='unsloth/Qwen3-VL-8B-Instruct-GGUF', quant_file='Q4_K_M', mmproj='F16',
