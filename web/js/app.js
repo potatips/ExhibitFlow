@@ -764,7 +764,7 @@ function loadData(data,videoURL,opts={}){
   S.srcName=opts.name||(data.real?data.meta.camera_id:(S.file?S.file.name:'Sample data'));
   $$('#filters .tg').forEach(b=>b.classList.toggle('on',b.dataset.f==='all'));
   setPlaying(false);renderAll()}
-function resetData(){resetMap();hideLive();S.liveSim=false;DATA=EMPTY;D=60;derive();S.loaded=false;S.t=0;document.body.classList.remove('real');$('#map').hidden=false;$('#mapNote').hidden=true;renderAll()}
+function resetData(){resetMap();hideLive();S.liveSim=false;DATA=EMPTY;D=60;derive();S.loaded=false;S.t=0;document.body.classList.remove('real');$('#map').hidden=false;$('#mapNote').hidden=true;setPlaying(false);renderAll()}
 
 /* ---------- Map 2D thật (multicam-2d-floorplan-tracker qua backend): ảnh map + vị trí người / hiện vật ---------- */
 const MAP0=()=>({ver:-1,img:null,people:[],arts:[],frames:null,keys:null,fps:25,shown:0,hist:[],flagged:new Map(),series:null,part:null,heat:null,analytics:null,exStats:null,liveDots:null});
@@ -893,14 +893,14 @@ function drawMapPanels(t){
   S.mapTab=keep.tab;_infoId='mapInfo';MAP.shown=keep.shown;MAP.unit=keep.unit}
 
 /* ---------- Phát lại ---------- */
-function setPlaying(p){S.playing=p;$('#play').textContent=p?'⏸':'▶';if(S.videoURL)p?vid.play().catch(()=>{}):vid.pause()}
-function seek(t){S.t=clamp(t,0,D);if(S.videoURL)vid.currentTime=S.t}
+function setPlaying(p){if(p&&LIVE&&!S.liveSim)return;S.playing=p;$('#play').textContent=p?'⏸':'▶';if(S.videoURL)p?vid.play().catch(()=>{}):vid.pause()}
+function seek(t){if(LIVE&&!S.liveSim)return;S.t=clamp(t,0,D);if(S.videoURL)vid.currentTime=S.t}
 vid.addEventListener('loadedmetadata',()=>{if(!S.loaded&&vid.duration)D=vid.duration});
 let last=performance.now();
 function tick(now){
   try{
     const dt=(now-last)/1000;last=now;
-    if(S.videoURL)S.t=vid.currentTime||0;else if(S.playing){S.t+=dt*S.speed;if(S.t>=D){S.t=D;setPlaying(false)}}
+    if(S.videoURL)S.t=vid.currentTime||0;else if(S.playing&&(!LIVE||S.liveSim)){S.t+=dt*S.speed;if(S.t>=D){S.t=D;setPlaying(false)}}
     paint();
   }finally{
     requestAnimationFrame(tick);
@@ -1087,11 +1087,12 @@ async function runLive(src){
 
 /* ---------- Realtime ---------- */
 function prepareLiveView(name){
+  const d0=(S.videoURL&&Number.isFinite(vid.duration)&&vid.duration>0)?vid.duration:60;
   S.videoURL=null;vid.removeAttribute('src');vid.hidden=true;$('#vmsg').hidden=true;
   $('#liveimg').removeAttribute('src');$('#liveimg').hidden=false;$('#rthud').hidden=true;
-  DATA={real:true,raw:null,meta:{duration:60,camera_id:name,width:960,height:540,nw:960},arts:[],tracks:[],events:[]};D=60;derive();
+  DATA={real:true,raw:null,meta:{duration:d0,camera_id:name,width:960,height:540,nw:960},arts:[],tracks:[],events:[]};D=d0;derive();
   S.loaded=true;S.t=0;S.filter='all';document.body.classList.add('real');S.srcName=name;
-  $('#map').hidden=false;$('#mapNote').hidden=true;renderAll()}
+  $('#map').hidden=false;$('#mapNote').hidden=true;setPlaying(false);renderAll()}
 function applyLive(le){
   const L=LIVE;if(!L)return;
   if(le.meta&&!L.meta){L.meta=le.meta;
@@ -1111,7 +1112,7 @@ function applyLive(le){
       logLine(`Event: ${e.label||e.decision}${e.confidence==null?'':' '+e.confidence} (Visitor #${e.track})`);
       if(e.decision==='ANOMALY')L.banner={text:bannerText(row),cls:'red',until:performance.now()+8000}}}
   const st=le.status;
-  if(st){S.t=st.t_s||0;S.progress=st.n_frames?Math.max(0,st.frame)/st.n_frames*100:0}
+  if(st){S.t=(L.hasFrame||st.frame>0)?(st.t_s||0):0;S.progress=st.n_frames?Math.max(0,st.frame)/st.n_frames*100:0}
   renderAll()}
 async function runRealtime(src,cam){
   const fd=new FormData();if(!cam&&S.file)fd.append('video',S.file);else fd.append('source',src);
@@ -1219,7 +1220,7 @@ async function startAnalysis(){
   if(cam&&!src&&!CFG.demo){setStatus('Missing camera URL');logLine('Camera missing URL: go to Settings → Camera List to enter it (e.g. rtsp://...).');return}
   if(!cam&&!S.file&&!src){setStatus('No video selected');logLine('No video selected: click Upload Video or enter a path / URL.');return}
   if(API.ok&&API.authRequired&&!API.authenticated){setStatus('Backend auth required');logLine('Backend not authenticated: go to Settings to enter the Backend Access Key (API Key).');return}
-  S.cancel=false;S.progress=0;setBusy(true);renderKpis();
+  setPlaying(false);S.cancel=false;S.progress=0;setBusy(true);renderKpis();
   try{
     if(API.isReady()&&!cam&&S.mode==='batch'&&S.files.length>=1&&($('#siteSel').value||calOn()))await runSite(S.files,$('#siteSel').value||'__custom__');
     else if(API.isReady()&&!cam&&S.mode==='batch'&&S.files.length>1)await runMulti(S.files);
