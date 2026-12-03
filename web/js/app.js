@@ -90,15 +90,15 @@ if($('#exCsv'))$('#exCsv').onclick=()=>{
 };
 
 /* ---------- Convert pipeline result.json to web data ---------- */
-function fromResult(res,imgFor){
+function fromResult(res,imgFor,clipFor){
   const v=res.video,fps=v.fps||25,nw=Math.min((((res.config||{}).thresholds||{}).CFG||{}).width||960,v.width);
   const arts=(res.artifacts||[]).map(a=>({id:a.id,name:a.label||('Exhibit '+a.id),box:a.box,pedestal:!!a.pedestal}));
   const al=Object.fromEntries((res.alerts||[]).map(a=>[a.event_id,a]));
   const why={NORMAL:'No anomalous behavior detected.',CANDIDATE:'Uncertain behavior, needs review.',ANOMALY:'Anomalous behavior detected.'};
   const events=(res.events||[]).map(e=>{const a=al[e.event_id];
-    return{id:e.event_id,track:e.track_id,art:e.artifact_id,start:e.start_time_s,end:e.end_time_s,onset:EFPlay.alarmOnset(e,a),
+    return{id:e.event_id,task:e.task||null,track:e.track_id,art:e.artifact_id,start:e.start_time_s,end:e.end_time_s,onset:EFPlay.alarmOnset(e,a),
       behavior:e.decision==='CANDIDATE'?'uncertain':e.behavior,decision:e.decision,conf:e.vlm_confidence==null?(a?a.confidence:null):e.vlm_confidence,
-      reason:(a&&a.evidence)||e.vlm_evidence||why[e.decision]||'',review:null,img:imgFor?imgFor(e):null}});
+      reason:(a&&a.evidence)||e.vlm_evidence||why[e.decision]||'',review:null,img:imgFor?imgFor(e):null,clipUrl:clipFor?clipFor(e):null}});
   return{real:true,raw:res,meta:{sequence_id:v.key,camera_id:v.name,duration:v.n_frames/fps,fps,width:v.width,height:v.height,nw},arts,tracks:[],events};
 }
 
@@ -227,12 +227,14 @@ function drawMap(c,o){
 /* ===================== Dashboard ===================== */
 const CFG=window.EF_CONFIG||{demo:false};
 const S={t:0,playing:false,speed:1,videoURL:null,file:null,filter:'all',loaded:false,running:false,cancel:false,jobId:null,
-  progress:0,srcName:'',liveStream:false,layers:{boxes:true,skel:false,labels:true,art:false},mlayers:{trails:true,zones:true,heat:false,all:false},mapTab:'events',heatMode:'presence'};
+  progress:0,srcName:'',liveStream:false,rtGpu:true,rtVlm:false,layers:{boxes:true,skel:false,labels:true,art:false},mlayers:{trails:true,zones:true,heat:false,all:false},mapTab:'events',heatMode:'presence'};
 const vid=$('#vid');
 let LIVE=null;
 let JOBS_FILTER='all';
 let globalSSE=null;
 S.mode=(()=>{try{return localStorage.getItem('ef_mode')==='rt'?'rt':'batch'}catch{return 'batch'}})();S.liveSim=false;
+S.rtGpu=(()=>{try{return localStorage.getItem('ef_rt_gpu')!=='0'}catch{return true}})();
+S.rtVlm=(()=>{try{return localStorage.getItem('ef_rt_vlm')==='1'}catch{return false}})();
 const EMPTY={meta:{duration:60,camera_id:'',width:1280,height:720,nw:960},arts:[],tracks:[],events:[]};
 
 /* ---------- Backend ---------- */
@@ -272,6 +274,7 @@ const API={
   _gpuSeq:0,
   _gpuOnline:false,
   _gpuUrl:'',
+  _gpuCliMode:'full',
   _sitesNeedRetry:false,
 
   isReady(){return this.ok&&(!this.authRequired||this.authenticated)},
@@ -438,6 +441,7 @@ const API={
   async job(id){return (await this.f(`/api/jobs/${id}`)).json()},
   async result(id){return (await this.f(`/api/jobs/${id}/result`)).json()},
   async cancel(id){try{await this.f(`/api/jobs/${id}/cancel`,{method:'POST'})}catch{}},
+  async finish(id){try{await this.f(`/api/jobs/${id}/finish`,{method:'POST'})}catch{}},
   async blob(id,p){try{return URL.createObjectURL(await (await this.f(`/api/jobs/${id}/${p}`)).blob())}catch{return null}}
 };
 
@@ -590,6 +594,9 @@ function syncGpuStatus(gpu){
   const becameOnline=nextOnline&&(!API._gpuOnline||(!!nextUrl&&!!API._gpuUrl&&nextUrl!==API._gpuUrl));
   API._gpuOnline=nextOnline;
   if(nextUrl||!nextOnline)API._gpuUrl=nextUrl;
+  if(g.cli_mode)API._gpuCliMode=g.cli_mode;
+  else if(!nextOnline)API._gpuCliMode='full';
+  if(typeof renderRealtimeSettingsUI==='function')renderRealtimeSettingsUI();
   return becameOnline;
 }
 
@@ -861,9 +868,9 @@ function drawRealMap(c,t){
   if(LIVE&&MAP.liveDots){const sc=liveSceneFromDots(MAP.liveDots);if(sc){drawScenePeople(b.x,sc,b.X,b.Y,'#111214',true);return}}
   const m=mapScene(t);
   drawScenePeople(b.x,EFPlay.sceneAt(m.tracks,m.events,m.t),b.X,b.Y,'#111214',true)}
-const mapOnHold=()=>S.running&&((!LIVE&&S.mode==='batch'&&!camMode())||(LIVE&&!LIVE.hasFrame));
+const mapOnHold=()=>S.running&&((!LIVE&&S.mode==='batch'&&!camMode())||(LIVE&&!LIVE.hasFrame)||(LIVE&&LIVE.preview));
 function drawMapHold(c){const {x,w,h}=fit(c);if(w<30||h<30)return false;x.clearRect(0,0,w,h);x.fillStyle='#F7F8F6';x.fillRect(0,0,w,h);
-  drawCanvasNotice(x,w,h,'Processing video…');MAP.shown=0;MAP.unit='people';setMapInfo('');return false}
+  drawCanvasNotice(x,w,h,(LIVE&&LIVE.preview)?'GPU Off — connection preview only':'Processing video…');MAP.shown=0;MAP.unit='people';setMapInfo('');return false}
 function drawMapPanel(t,c=$('#map')){   // true nếu đã vẽ map thật; false thì vẽ khung giữ chỗ như cũ
   if(mapOnHold())return drawMapHold(c);
   if(typeof SITEDATA!=='undefined'&&SITEDATA){drawSiteMap(c,t);return true}
@@ -1105,19 +1112,89 @@ function applyLive(le){
       logLine(`Touch: Visitor #${e.track} → exhibit ${e.artifact}`)}
     else if(e.kind==='vlm'){
       const art=(e.artifacts||[])[0],i=DATA.events.findIndex(x=>x.provisional&&x.track===e.track&&x.art===art);
-      const row={id:'v'+e.seq,track:e.track,art,start:e.start_s!=null?e.start_s:(i>=0?DATA.events[i].start:S.t),end:e.end_s!=null?e.end_s:S.t,
+      const clipRef=e.task||e.seq;
+      const clipUrl=(S.jobId&&clipRef!=null&&e.decision==='ANOMALY')?`/api/jobs/${S.jobId}/alerts/${encodeURIComponent(clipRef)}/clip`:null;
+      const row={id:'v'+e.seq,seq:e.seq,task:e.task||null,track:e.track,art,start:e.start_s!=null?e.start_s:(i>=0?DATA.events[i].start:S.t),end:e.end_s!=null?e.end_s:S.t,
         behavior:e.decision==='ANOMALY'?(e.behavior||'touching'):e.decision==='CANDIDATE'?'uncertain':'normal',decision:e.decision,conf:e.confidence,
-        reason:e.evidence||(e.decision==='NORMAL'?'No anomalous behavior detected.':e.decision==='ANOMALY'?'Anomalous behavior detected.':'Uncertain behavior, needs review.'),review:null,img:null};
+        reason:e.evidence||(e.decision==='NORMAL'?'No anomalous behavior detected.':e.decision==='ANOMALY'?'Anomalous behavior detected.':'Uncertain behavior, needs review.'),
+        review:null,img:null,hasClip:!!e.clip_ready,clipUrl};
       if(i>=0)DATA.events.splice(i,1,row);else DATA.events.push(row);
+      if(S.jobId&&(e.has_sheet||e.task)&&e.seq!=null){
+        const sheetRef=e.task||e.seq;
+        API.mediaUrl(`/api/jobs/${S.jobId}/alerts/${encodeURIComponent(sheetRef)}/sheet`).then(u=>{
+          if(u&&LIVE===L){row.img=u;renderAlerts()}
+        }).catch(()=>{});
+      }
       logLine(`Event: ${e.label||e.decision}${e.confidence==null?'':' '+e.confidence} (Visitor #${e.track})`);
       if(e.decision==='ANOMALY')L.banner={text:bannerText(row),cls:'red',until:performance.now()+8000}}}
   const st=le.status;
   if(st){S.t=(L.hasFrame||st.frame>0)?(st.t_s||0):0;S.progress=st.n_frames?Math.max(0,st.frame)/st.n_frames*100:0}
   renderAll()}
+function effectiveRealtimeMode(){
+  if(S.rtVlm)return 'full';
+  return API._gpuCliMode==='tracking'?'tracking':'tracking_seg';
+}
+async function runRealtimePreview(src,cam){
+  const name=cam?camChoice().name:src;
+  prepareLiveView(name);
+  LIVE={id:'preview',preview:true,after:0,meta:null,banner:{text:'● PREVIEW · GPU OFF',cls:'grn',until:Infinity},hasFrame:false};
+  const mine=LIVE;
+  resetMap();
+  setStatus('Preview: connecting');
+  logLine('Realtime preview (GPU Off): connecting to stream to check stability…');
+  const img=$('#liveimg');
+  let gotFrame=false,streamErr=false;
+  const previewUrl=await API.mediaUrl(`/api/realtime/preview/stream?source=${encodeURIComponent(src)}`);
+  if(S.cancel||LIVE!==mine){hideLive();return stopped()}
+  img.onload=()=>{
+    if(LIVE!==mine)return;
+    if(img.naturalWidth>0){
+      if(!gotFrame)logLine('Camera stream connected (GPU Off — connection check only).');
+      gotFrame=true;mine.hasFrame=true;
+      setStatus('Preview · LIVE (GPU Off)');
+    }
+  };
+  img.onerror=()=>{if(LIVE===mine)streamErr=true};
+  img.src=previewUrl;
+  const startedAt=Date.now();
+  try{
+    while(!S.cancel&&!streamErr&&LIVE===mine){
+      if(!gotFrame&&Date.now()-startedAt>20000){streamErr=true;break}
+      await sleep(200);
+    }
+    if(S.cancel){hideLive();return stopped()}
+    if(streamErr){throw new Error('Could not open camera preview stream. Check the RTSP URL and camera reachability.')}
+  }finally{
+    if(LIVE===mine)hideLive();
+  }
+}
+async function runDemoPreview(cam){
+  const name=cam?camChoice().name:'Camera Preview';
+  prepareLiveView(name);
+  LIVE={id:'preview-demo',preview:true,after:0,meta:null,banner:{text:'● PREVIEW · GPU OFF',cls:'grn',until:Infinity},hasFrame:true};
+  setStatus('Preview · LIVE (GPU Off)');
+  logLine('Demo preview (GPU Off): showing simulated camera feed without GPU processing.');
+  const c=document.createElement('canvas');c.width=640;c.height=360;
+  const ctx=c.getContext('2d');
+  let f=0;
+  try{
+    while(!S.cancel){
+      ctx.fillStyle='#1c2128';ctx.fillRect(0,0,640,360);
+      ctx.fillStyle='#2b3440';ctx.fillRect(0,220,640,140);
+      ctx.fillStyle='#3b82f6';ctx.fillRect(150,140,70,110);ctx.fillRect(360,150,70,100);
+      ctx.fillStyle='#e5e7eb';ctx.font='600 14px '+UI_FONT;
+      ctx.fillText(`RTSP PREVIEW (GPU OFF) · ${name} · #${++f}`,18,28);
+      $('#liveimg').src=c.toDataURL('image/jpeg',0.75);
+      await sleep(200);
+    }
+    return stopped();
+  }finally{hideLive()}
+}
 async function runRealtime(src,cam){
+  const pipelineMode=effectiveRealtimeMode();
   const fd=new FormData();if(!cam&&S.file)fd.append('video',S.file);else fd.append('source',src);
-  fd.append('options',JSON.stringify({conf:+$('#conf').value,realtime:true,camera:!!cam}));
-  setStatus('Realtime: starting');logLine('Realtime: sending request to backend…');
+  fd.append('options',JSON.stringify({conf:+$('#conf').value,realtime:true,camera:!!cam,pipeline_mode:pipelineMode,vlm_enabled:!!S.rtVlm}));
+  setStatus('Realtime: starting');logLine(`Realtime (${pipelineMode}): sending request to backend…`);
   const resSubmit=await(await API.f('/api/jobs',{method:'POST',body:fd})).json();
   const id=resSubmit.job_id;S.jobId=id;
   prepareLiveView(cam?camChoice().name:(S.file?S.file.name:src));LIVE={id,after:0,meta:null,banner:null,hasFrame:false};const mine=LIVE;resetMap();mapLoop(id,()=>LIVE===mine);
@@ -1136,21 +1213,31 @@ async function runRealtime(src,cam){
     }catch{}
   }
 
-  const seen=new Set();let key=null;
+  const seen=new Set();let key=null,finishing=false,curStatus='queued';
   try{
     for(;;){
-      if(S.cancel){if(jobSSE)jobSSE.close();await API.cancel(id);stop=true;LIVE=null;return stopped()}
+      if(S.cancel){
+        if(cam&&curStatus==='running'&&!finishing){
+          finishing=true;S.cancel=false;
+          setStatus('Finalizing…');logLine('Stopping camera stream and saving results & alert clips…');
+          await API.finish(id);
+        }else{
+          if(jobSSE)jobSSE.close();await API.cancel(id);stop=true;LIVE=null;return stopped();
+        }
+      }
       let j=lastJobData;
       if(!j||(j.status!=='done'&&j.status!=='error'&&j.status!=='cancelled')){
         try{j=await API.job(id)}catch{}
       }
       if(j){
+        curStatus=j.status||curStatus;
         if(j.status==='queued'){
           setStatus(`Queued (#${j.queue_position||1})`);
           logLine(`Queued (#${j.queue_position||1}) waiting for GPU…`);
         }else if(j.status==='running'){
           stageLine(j,seen);
-          if(j.stage>=3||j.status==='done')setStatus('Realtime · LIVE');
+          if(finishing)setStatus('Finalizing…');
+          else if(j.stage>=3||j.status==='done')setStatus(`Realtime · LIVE (${pipelineMode})`);
         }else if(j.status==='syncing'){
           setStatus('Syncing');logLine('Syncing results to backend…');
         }else if(j.status==='done'){
@@ -1178,21 +1265,25 @@ async function runRealtime(src,cam){
   const alertMap=new Map();
   savedAlerts.forEach(a=>{if(a.event_id!=null)alertMap.set(String(a.event_id),a)});
 
-  const imgs={};
+  const imgs={},clips={};
   await Promise.all((res.events||[]).filter(e=>e.task||alertMap.has(String(e.event_id))).map(async e=>{
     const a=alertMap.get(String(e.event_id));
     if(a&&a.img_url)imgs[e.event_id]=await API.mediaUrl(a.img_url);
     else if(e.task)imgs[e.event_id]=await API.blob(id,`files/${key}/vlm_inputs/${e.task}/sheet.jpg`);
+    if(a&&a.clip_url)clips[e.event_id]=a.clip_url;
+    else if(e.task&&(e.decision==='ANOMALY'||e.decision==='CANDIDATE'))clips[e.event_id]=`/api/jobs/${id}/alerts/${encodeURIComponent(e.task)}/clip`;
   }));
 
   const videoURL=await API.mediaUrl(`/api/jobs/${id}/video`);
   S.progress=100;
   await pollMap(id,()=>true,true);
-  const dataObj=fromResult(res,e=>imgs[e.event_id]);
+  const dataObj=fromResult(res,e=>imgs[e.event_id],e=>clips[e.event_id]||null);
+  dataObj.isRealtime=true;
   await Promise.all((dataObj.events||[]).map(async e=>{
     const a=alertMap.get(String(e.id));
     if(a&&a.review)e.review=a.review;
     if(a&&a.img_url&&!imgs[e.id])e.img=await API.mediaUrl(a.img_url);
+    if(a&&a.clip_url)e.clipUrl=a.clip_url;
   }));
 
   loadData(dataObj,videoURL,{liveVideo:false,name:S.file?S.file.name:(src.split(/[\/]/).pop()||undefined)});
@@ -1222,7 +1313,11 @@ async function startAnalysis(){
   if(API.ok&&API.authRequired&&!API.authenticated){setStatus('Backend auth required');logLine('Backend not authenticated: go to Settings to enter the Backend Access Key (API Key).');return}
   setPlaying(false);S.cancel=false;S.progress=0;setBusy(true);renderKpis();
   try{
-    if(API.isReady()&&!cam&&S.mode==='batch'&&S.files.length>=1&&($('#siteSel').value||calOn()))await runSite(S.files,$('#siteSel').value||'__custom__');
+    if(cam&&!S.rtGpu){
+      if(API.isReady())await runRealtimePreview(src,cam);
+      else if(CFG.demo)await runDemoPreview(cam);
+      else{setStatus('Disconnected');logLine('Backend not connected. Go to Settings to enter the server URL, or enable "Run directly on backend server" if opened from the server itself.')}
+    }else if(API.isReady()&&!cam&&S.mode==='batch'&&S.files.length>=1&&($('#siteSel').value||calOn()))await runSite(S.files,$('#siteSel').value||'__custom__');
     else if(API.isReady()&&!cam&&S.mode==='batch'&&S.files.length>1)await runMulti(S.files);
     else if(API.isReady())await(S.mode==='rt'?runRealtime(src,cam):runLive(src));
     else if(CFG.demo)await((S.mode==='rt'||S.liveStream)?runDemoRealtime(cam):runDemo());
@@ -1978,21 +2073,25 @@ async function replaySingleJob(job){
   const alertMap=new Map();
   savedAlerts.forEach(a=>{if(a.event_id!=null)alertMap.set(String(a.event_id),a)});
 
-  const imgs={};
+  const imgs={},clips={};
   await Promise.all((res.events||[]).filter(e=>e.task||alertMap.has(String(e.event_id))).map(async e=>{
     const a=alertMap.get(String(e.event_id));
     if(a&&a.img_url)imgs[e.event_id]=await API.mediaUrl(a.img_url);
     else if(e.task)imgs[e.event_id]=await API.blob(id,`files/${job.key||(res.video&&res.video.key)}/vlm_inputs/${e.task}/sheet.jpg`);
+    if(a&&a.clip_url)clips[e.event_id]=a.clip_url;
+    else if(e.task&&(e.decision==='ANOMALY'||e.decision==='CANDIDATE'))clips[e.event_id]=`/api/jobs/${id}/alerts/${encodeURIComponent(e.task)}/clip`;
   }));
 
   const videoURL=await API.mediaUrl(`/api/jobs/${id}/video`);
   S.progress=100;
   await pollMap(id,()=>true,true);
-  const dataObj=fromResult(res,e=>imgs[e.event_id]);
+  const dataObj=fromResult(res,e=>imgs[e.event_id],e=>clips[e.event_id]||null);
+  dataObj.isRealtime=!!job.realtime;
   await Promise.all((dataObj.events||[]).map(async e=>{
     const a=alertMap.get(String(e.id));
     if(a&&a.review)e.review=a.review;
     if(a&&a.img_url&&!imgs[e.id])e.img=await API.mediaUrl(a.img_url);
+    if(a&&a.clip_url)e.clipUrl=a.clip_url;
   }));
 
   loadData(dataObj,videoURL,{liveVideo:false,name:job.name||('Replay: '+id)});
@@ -2078,8 +2177,72 @@ if(_jl)_jl.onclick=async e=>{
   }
 };
 
+function closeAlertClipModal(){
+  const modal=$('#clipModal');if(!modal||modal.hidden)return;
+  const v=$('#clipModalVideo');
+  if(v){v.pause();v.onerror=null;v.onloadeddata=null;v.removeAttribute('src');v.load()}
+  modal.hidden=true;
+}
+async function openAlertClipModal(ev){
+  const modal=$('#clipModal');if(!modal||!ev)return;
+  const v=$('#clipModalVideo'),msg=$('#clipModalMsg'),badge=$('#clipModalBadge'),title=$('#clipModalTitle'),meta=$('#clipModalMeta'),reason=$('#clipModalReason');
+  badge.textContent=ev.provisional?'Touching':evLabel(ev);
+  badge.style.background=ev.provisional?'#C98A00':evColor(ev);
+  title.textContent=`Visitor #${ev.track} → ${artFull(ev.art)}`;
+  meta.textContent=`${fmt(eventStart(ev))}–${fmt(ev.end)}${ev.conf==null?'':' · '+((ev.conf*100)|0)+'%'}`;
+  if(reason){
+    const r=(ev.reason||'').trim();
+    reason.textContent=r;reason.hidden=!r;
+  }
+  msg.hidden=false;msg.textContent='Loading alert clip…';
+  v.hidden=true;v.onerror=null;v.onloadeddata=null;v.removeAttribute('src');
+  modal.hidden=false;
+
+  const rawPath=ev.clipUrl||((S.jobId&&(ev.task||ev.seq!=null))?`/api/jobs/${S.jobId}/alerts/${encodeURIComponent(ev.task||ev.seq)}/clip`:null);
+  if(!rawPath){
+    msg.textContent='No video clip was exported for this alert.';
+    return;
+  }
+  let clipSrc=rawPath;
+  try{clipSrc=await API.mediaUrl(rawPath)}catch{}
+  if(modal.hidden)return;
+
+  let retried=false;
+  v.onloadeddata=()=>{if(!modal.hidden){msg.hidden=true;v.hidden=false;v.play().catch(()=>{})}};
+  v.onerror=async()=>{
+    if(modal.hidden)return;
+    if(!retried){
+      retried=true;
+      msg.hidden=false;msg.textContent='Preparing alert clip…';v.hidden=true;
+      await sleep(900);
+      if(modal.hidden)return;
+      let retrySrc=rawPath;
+      try{retrySrc=await API.mediaUrl(rawPath)}catch{}
+      const sep=retrySrc.includes('?')?'&':'?';
+      v.src=retrySrc+sep+'_t='+Date.now();
+      return;
+    }
+    v.hidden=true;msg.hidden=false;
+    msg.textContent='Alert video clip is unavailable or still encoding.';
+  };
+  v.src=clipSrc;
+}
+if($('#clipModalClose'))$('#clipModalClose').onclick=closeAlertClipModal;
+if($('#clipModal'))$('#clipModal').onclick=e=>{if(e.target===$('#clipModal'))closeAlertClipModal()};
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&$('#clipModal')&&!$('#clipModal').hidden)closeAlertClipModal()});
+
 $('#alerts').onclick=async e=>{
-  const sk=e.target.closest('[data-seek]');if(sk){seek(+sk.dataset.seek);return}
+  const sk=e.target.closest('[data-seek]');
+  if(sk){
+    const alEl=sk.closest('.al');
+    const ev=alEl&&DATA&&DATA.events?DATA.events.find(x=>String(x.id)===String(alEl.dataset.id)):null;
+    if(ev&&(S.mode==='rt'||LIVE||(DATA&&DATA.isRealtime)||!S.videoURL)){
+      openAlertClipModal(ev);
+      return;
+    }
+    seek(+sk.dataset.seek);
+    return;
+  }
   const rv=e.target.closest('[data-rv]');
   if(rv){
     const ev=DATA.events.find(x=>x.id==rv.dataset.id);
@@ -2215,6 +2378,38 @@ function renderLiveModeBtn(on){S.liveStream=!!on;const b=$('#liveModeBtn');if(!b
 if($('#liveModeBtn'))$('#liveModeBtn').onclick=()=>{const next=!S.liveStream;renderLiveModeBtn(next);try{localStorage.setItem('ef_live_stream',next?'1':'0')}catch{}logLine('Live stream while processing (Live): '+(next?'On':'Off'))};
 renderLiveModeBtn((()=>{try{return localStorage.getItem('ef_live_stream')==='1'}catch{return false}})());
 
+/* Realtime Settings: rtGpu (Off = raw RTSP connection check without GPU), rtVlm (Off = tracking or tracking_seg depending on GPU CLI mode) */
+function renderRealtimeSettingsUI(){
+  const gb=$('#rtGpuBtn'),vb=$('#rtVlmBtn'),tag=$('#rtModeTag');
+  if(gb){gb.setAttribute('aria-pressed',String(!!S.rtGpu));gb.classList.toggle('pri',!!S.rtGpu);gb.textContent=S.rtGpu?'On':'Off'}
+  if(vb){
+    vb.setAttribute('aria-pressed',String(!!S.rtVlm));
+    vb.classList.toggle('pri',!!S.rtVlm);
+    vb.textContent=S.rtVlm?'On':'Off';
+    vb.disabled=!S.rtGpu;
+  }
+  if(tag){
+    const cli=API._gpuCliMode||'full';
+    if(!S.rtGpu)tag.textContent='Preview only (GPU Off)';
+    else if(S.rtVlm)tag.textContent='full (Tracking + Seg + VLM)';
+    else tag.textContent=cli==='tracking'?'tracking (CLI: tracking)':`tracking_seg (CLI: ${cli})`;
+  }
+}
+if($('#rtGpuBtn'))$('#rtGpuBtn').onclick=()=>{
+  S.rtGpu=!S.rtGpu;
+  try{localStorage.setItem('ef_rt_gpu',S.rtGpu?'1':'0')}catch{}
+  renderRealtimeSettingsUI();
+  applySourceUI();
+  logLine('Realtime GPU processing: '+(S.rtGpu?'On':'Off (preview only)'));
+};
+if($('#rtVlmBtn'))$('#rtVlmBtn').onclick=()=>{
+  S.rtVlm=!S.rtVlm;
+  try{localStorage.setItem('ef_rt_vlm',S.rtVlm?'1':'0')}catch{}
+  renderRealtimeSettingsUI();
+  logLine('Realtime VLM analysis: '+(S.rtVlm?'On (full)':'Off ('+(API._gpuCliMode==='tracking'?'tracking':'tracking_seg')+')'));
+};
+renderRealtimeSettingsUI();
+
 const _gsb=$('#gpuSaveBtn');
 if(_gsb)_gsb.onclick=async()=>{
   if(!API.ok){alert('Please connect to the Backend before configuring the GPU Worker.');return}
@@ -2249,8 +2444,8 @@ function renderCams(){
 function applySourceUI(){
   const rt=S.mode==='rt',cam=camMode();
   $('#srcFile').hidden=cam;$('#srcCam').hidden=!cam;$('#camUrl').hidden=!(cam&&$('#camSel').value==='__url');
-  $('#runBtn').textContent=rt?'Start':'Analyze';
-  $('#vtitle').textContent=cam?`Live camera: ${camChoice().name}`:'Analysis'}
+  $('#runBtn').textContent=rt?(S.rtGpu?'Start':'Preview'):'Analyze';
+  $('#vtitle').textContent=cam?`Live camera: ${camChoice().name}${S.rtGpu?'':' (Preview · GPU Off)'}`:'Analysis'}
 $('#camSel').onchange=applySourceUI;
 $('#camAdd').onclick=()=>{const name=$('#camName').value.trim(),url=$('#camAddUrl').value.trim();if(!name)return;CAMS.push({name,url});saveCams();$('#camName').value='';$('#camAddUrl').value='';renderCams()};
 $('#camList').onclick=e=>{const b=e.target.closest('[data-del]');if(!b)return;CAMS.splice(+b.dataset.del,1);saveCams();renderCams()};

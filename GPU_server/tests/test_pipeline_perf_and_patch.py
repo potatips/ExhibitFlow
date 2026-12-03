@@ -516,3 +516,65 @@ def test_live_resize_ring_buffer_and_cam_worker_order(tmp_path: Path) -> None:
     assert [s for s, _j, _t in c2_frames] == [4]
 
 
+def test_suspect_missing_selects_3_to_4_images_with_closest_person(tmp_path: Path) -> None:
+    import types
+    import exhibitflow_gpu.interaction as ei
+    import exhibitflow_gpu.settings as es
+    import exhibitflow_gpu.vlm as ev
+
+    assert es.RT["missing_detect"]["person_range_norm"] == 1.5
+    assert ei._missing_detect_cfg()["person_range_norm"] == 1.5
+
+    ref_img = np.zeros((180, 320, 3), dtype=np.uint8)
+    frames = {fi: ref_img for fi in range(10, 31)}
+    store = SimpleNamespace(
+        size=(320, 180),
+        oldest=lambda: 10,
+        get=lambda fi: frames.get(fi),
+    )
+    # Person moves: far at f=10, touches artifact (x=200..240) at f=18, away at f=30
+    tracks = {}
+    for fi in range(10, 31):
+        if fi == 18:
+            box = [195.0, 40.0, 235.0, 160.0]  # touching artifact box [200, 60, 240, 120]
+        elif fi == 14:
+            box = [170.0, 40.0, 210.0, 160.0]  # second closest
+        else:
+            box = [20.0, 40.0, 60.0, 160.0]    # far away
+        tracks[fi] = [{"id": 3, "box": box}]
+
+    gdir_root = tmp_path / "run"
+    ctx = types.SimpleNamespace(
+        dir=gdir_root,
+        exp="exp",
+        key="cam1",
+        Sst=1.0,
+        fps=30.0,
+        store=store,
+        tracks=tracks,
+        artifact_by_id={0: {"id": 0, "box": [200.0, 60.0, 240.0, 120.0]}},
+        art=types.SimpleNamespace(contours={0: []}),
+        get_ref_frame=lambda _idx: (0, ref_img),
+    )
+    g = {
+        "name": "seg_000_id3_ex0_f10-30",
+        "tid": 3,
+        "artifact_ids": [0],
+        "start": 10,
+        "end": 30,
+        "peak": 18,
+        "window": [10, 30],
+        "missing": True,
+        "event_type": "suspect_missing",
+    }
+    task = ei.prepare_task_for_vlm(ctx, g, async_export=False)
+    # 1 BEFORE + 3 frames (including closest f=18 and AFTER f=30) = 4 images total
+    assert len(task["images"]) == 4
+    assert 18 in g["samples"] and 30 in g["samples"]
+    assert "The 4 images" in task["prompt"]
+
+    adapted = ev.adapt_task(task, {"n_images": 8, "max_side": 512, "short_json": True})
+    assert len(adapted["images"]) == 4
+    assert "The 4 images" in adapted["prompt"]
+
+

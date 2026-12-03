@@ -163,8 +163,12 @@ class RealRuntime:
         self._parallel_vram_yielded = False
         self.vlm_sync = False
 
-        if mode:
+        if mode and mode in PIPE_MODES:
+            self.cli_mode = mode
             self.state.save_settings({"pipeline_mode": mode})
+        else:
+            saved_mode = self.state.settings.get("pipeline_mode")
+            self.cli_mode = saved_mode if saved_mode in PIPE_MODES else "full"
         self.state.save_settings(
             {
                 "tracker_process": True,
@@ -283,6 +287,8 @@ class RealRuntime:
             "vlm": vlm_info,
             "busy": busy,
             "active_job_id": active_id,
+            "cli_mode": self.cli_mode,
+            "pipeline_mode": self.state.settings.get("pipeline_mode", self.cli_mode),
             **self.det_conf_state(),
         }
 
@@ -392,6 +398,14 @@ class RealRuntime:
 
         realtime = bool(options.get("realtime"))
         drop_frames = bool(options.get("drop_frames", not realtime))
+        eff_mode = pipe.pop("pipeline_mode", None)
+        if eff_mode is None:
+            if options.get("vlm_enabled") is False:
+                eff_mode = "tracking" if self.cli_mode == "tracking" else "tracking_seg"
+            elif options.get("vlm_enabled") is True:
+                eff_mode = "full"
+            else:
+                eff_mode = self.cli_mode
         if efsource.is_stream(video_path):
             from exhibitflow_gpu import settings as efs
 
@@ -399,6 +413,7 @@ class RealRuntime:
         self.state.save_settings(
             dict(
                 pipe,
+                pipeline_mode=self.cli_mode,
                 realtime=realtime,
                 drop_frames=drop_frames,
                 render_live=True,
@@ -406,7 +421,7 @@ class RealRuntime:
                 map_image="auto",
             )
         )
-        self.runner.start(str(video_path))
+        self.runner.start(str(video_path), mode=eff_mode)
         self._jobs[job_id] = {
             "id": job_id,
             "path": Path(video_path),
@@ -615,6 +630,8 @@ class RealRuntime:
                 continue
             vt = float(a.get("video_time") or 0)
             art_ids = a.get("artifact_ids") or []
+            clip_p = a.get("clip_path")
+            sheet_p = a.get("sheet_path")
             events.append(
                 {
                     "seq": a["id"],
@@ -627,8 +644,11 @@ class RealRuntime:
                     "confidence": a["confidence"],
                     "evidence": a.get("evidence") or "",
                     "label": a["behavior"],
-                    "start_s": max(0.0, vt - 3.0),
-                    "end_s": vt + 1.0,
+                    "task": a.get("segment"),
+                    "clip_ready": bool(clip_p and Path(clip_p).is_file()),
+                    "has_sheet": bool(sheet_p and Path(sheet_p).is_file()),
+                    "start_s": a.get("start_s") if a.get("start_s") is not None else max(0.0, vt - 3.0),
+                    "end_s": a.get("end_s") if a.get("end_s") is not None else vt + 1.0,
                 }
             )
         return {"meta": meta, "status": status, "events": events, "job": self._view(j)["status"]}
@@ -906,6 +926,66 @@ class RealRuntime:
         _key, _rd, mapping = res
         target = mapping.get(rel_path)
         return target if target is not None and target.is_file() else None
+
+    def resolve_alert_file(self, job_id: str, alert_ref: str, filename: str) -> Optional[Path]:
+        """Resolve clip.mp4 or sheet.jpg for an alert by numeric seq or segment/task name (works live and post-run)."""
+        if not alert_ref or any(c in alert_ref for c in ("/", "\\", "\x00")) or alert_ref in (".", ".."):
+            raise ValueError("Invalid alert reference")
+        if filename not in ("clip.mp4", "sheet.jpg"):
+            raise ValueError("Unsupported alert file")
+        j = self._jobs.get(job_id)
+        if j is None:
+            return None
+
+        seg_name: Optional[str] = None
+        if alert_ref.isdigit() and self._cur["id"] == job_id:
+            seq_num = int(alert_ref)
+            with self.state.lock:
+                found = next((a for a in self.state.alerts if int(a.get("id") or -1) == seq_num), None)
+            if found:
+                key_path = "clip_path" if filename == "clip.mp4" else "sheet_path"
+                if found.get(key_path) and Path(found[key_path]).is_file():
+                    return Path(found[key_path])
+                seg_name = found.get("segment")
+
+        seg_cand = seg_name or alert_ref
+        if self._cur["id"] == job_id:
+            ctx = getattr(self.runner, "ctx", None)
+            ctx_dir = getattr(ctx, "dir", None) if ctx is not None else None
+            if ctx_dir is not None:
+                p = Path(ctx_dir) / "vlm_inputs" / seg_cand / filename
+                if p.is_file():
+                    return p
+
+        rd = self._result_dir(j)
+        if rd is not None:
+            p = rd / "vlm_inputs" / seg_cand / filename
+            if p.is_file():
+                return p
+            res_p = rd / "result.json"
+            if res_p.is_file():
+                try:
+                    res = json.loads(res_p.read_text(encoding="utf-8"))
+                    for ev in res.get("events") or []:
+                        if str(ev.get("event_id")) == alert_ref or str(ev.get("task")) == alert_ref:
+                            tname = ev.get("task")
+                            if tname:
+                                cand = rd / "vlm_inputs" / tname / filename
+                                if cand.is_file():
+                                    return cand
+                except Exception:  # noqa: BLE001
+                    pass
+        return None
+
+    def open_preview_capture(self, src_path: Path):
+        """Open CPU-only VideoCapture/LiveCapture for RTSP/video preview without touching GPU models."""
+        return efsource.open_capture(src_path)
+
+    @staticmethod
+    def encode_preview_jpeg(frame) -> Optional[bytes]:
+        from exhibitflow_gpu.runner import encode_live_jpeg
+
+        return encode_live_jpeg(frame)
 
     # ---- Calibrated Site Jobs ----
     def normalize_custom_cam(

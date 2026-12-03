@@ -494,10 +494,11 @@ class VLMWorker(threading.Thread):
                 if callable(exp_fn):
                     exported = exp_fn()
                     task = {**task, **exported}
-                    rec['n_images'] = len(task['images'])
+                adapted = adapt_task(task, self.spec)
+                rec['n_images'] = len(adapted['images'])
                 for i in dev_idx:
                     reset_peak_mem(i)
-                text, n_in, extra = self.model.infer(adapt_task(task, self.spec))
+                text, n_in, extra = self.model.infer(adapted)
                 parsed = parse_response(text)
                 rec.update(status='ok', raw=text, n_input_tokens=n_in, parsed=parsed,
                            label=(parsed or {}).get('label', 'parse_error'), **extra)

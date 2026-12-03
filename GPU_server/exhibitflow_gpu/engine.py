@@ -407,6 +407,8 @@ class VideoRun:
         )
         self.sink_times = deque(maxlen=30)
         self.writer = None
+        self.pending_clips = {}
+        self.pending_clips_lock = threading.Lock()
 
     def pause_overlap(self, a, b):
         """Tổng thời gian dừng chờ VLM nằm trong khoảng [a, b] (perf_counter) - trừ ra khi tính FPS / latency."""
@@ -456,10 +458,79 @@ class VideoRun:
                 img = cv2.resize(img, (sw, sh), interpolation=cv2.INTER_AREA)
         return ref_idx, img
 
+    def _export_alert_clip(self, clip_snap, decision, behavior):
+        """Render the event window frames into an H.264 MP4 clip inside vlm_inputs/<segment>/clip.mp4."""
+        frames = clip_snap.get('frames') or []
+        if not frames:
+            return None
+        gdir = Path(clip_snap['gdir'])
+        gdir.mkdir(parents=True, exist_ok=True)
+        out_mp4 = gdir / 'clip.mp4'
+        tmp_mp4 = gdir / 'clip_raw.mp4'
+        _, first_img, _ = frames[0]
+        sh, sw = first_img.shape[:2]
+        scale_out = min(1.0, 960.0 / max(sw, 1))
+        ow = max(2, (int(round(sw * scale_out)) // 2) * 2)
+        oh = max(2, (int(round(sh * scale_out)) // 2) * 2)
+        sst = float(clip_snap.get('sst') or 1.0)
+        kx = sst * (ow / float(max(sw, 1)))
+        ky = sst * (oh / float(max(sh, 1)))
+        fps = max(1.0, float(clip_snap.get('fps') or 25.0))
+        tid = int(clip_snap['tid'])
+        contours = clip_snap.get('contours') or {}
+        arts = clip_snap.get('arts') or {}
+        label_beh = str(behavior or ('uncertain' if decision == 'CANDIDATE' else 'anomaly')).upper()
+
+        writer = cv2.VideoWriter(str(tmp_mp4), cv2.VideoWriter_fourcc(*'mp4v'), fps, (ow, oh))
+        if not writer.isOpened():
+            return None
+        try:
+            for fi, img, tracks in frames:
+                canvas = (cv2.resize(img, (ow, oh), interpolation=cv2.INTER_AREA)
+                          if (img.shape[1] != ow or img.shape[0] != oh) else img.copy())
+                for aid in clip_snap.get('artifact_ids') or []:
+                    for poly in contours.get(aid, []):
+                        pts = np.asarray(poly, np.float32)
+                        if pts.ndim == 2 and len(pts) >= 3:
+                            pts_scaled = np.column_stack([pts[:, 0] * kx, pts[:, 1] * ky]).astype(np.int32)
+                            cv2.polylines(canvas, [pts_scaled], True, (255, 110, 20), 2)
+                    art = arts.get(aid)
+                    if art and art.get('box'):
+                        ax1, _ay1, _ax2, ay2 = art['box']
+                        put_label(canvas, f'EXHIBIT {aid}', (int(ax1 * kx), int(ay2 * ky) + 18), (200, 70, 0), 0.5)
+                for rec in tracks:
+                    rtid = int(rec['id'])
+                    x1, y1, x2, y2 = rec['box']
+                    bx1, by1, bx2, by2 = int(x1 * kx), int(y1 * ky), int(x2 * kx), int(y2 * ky)
+                    is_target = (rtid == tid)
+                    col = (0, 0, 255) if is_target else (0, 200, 0)
+                    cv2.rectangle(canvas, (bx1, by1), (bx2, by2), col, 3 if is_target else 2)
+                    txt = f'ID {rtid} | {label_beh}' if is_target else f'ID {rtid}'
+                    put_label(canvas, txt, (bx1, max(16, by1 - 4)), (0, 0, 0), 0.5, fg=col)
+                put_label(canvas, f't={fi / fps:.2f}s', (8, 22), (0, 0, 0), 0.55, fg=(255, 255, 255))
+                writer.write(canvas)
+        finally:
+            writer.release()
+
+        try:
+            return encode_browser_mp4(tmp_mp4, out_mp4)
+        except Exception:
+            if tmp_mp4.is_file():
+                tmp_mp4.replace(out_mp4)
+                return out_mp4
+            return None
+
     # ---- callback từ VLMWorker (thread VLM) ----
     def on_vlm_result(self, task, rec):
         decision, behavior, conf = decide(rec)
         rec['decision'] = decision
+        with self.pending_clips_lock:
+            clip_snap = self.pending_clips.pop(task['task_id'], None)
+        if decision in ('ANOMALY', 'CANDIDATE') and clip_snap is not None:
+            try:
+                self._export_alert_clip(clip_snap, decision, behavior)
+            except Exception:
+                pass
         if decision == 'ANOMALY':
             g = next((g for g in self.inter.tasks if g.get('task_id') == task['task_id']), None)
             self.board.add(dict(tid=task['tid'], behavior=behavior, conf=conf, segment=task['segment'],
@@ -769,6 +840,13 @@ def run_video(exp, key, d, M, vlm, art, mode='parallel', rt=None):
 
 def finalize_video(ctx):
     """Sau khi VLM trả lời: gán quyết định cho từng event, tính đoạn báo động (như Phase 7)."""
+    if hasattr(ctx, 'pending_clips'):
+        lock = getattr(ctx, 'pending_clips_lock', None)
+        if lock is not None:
+            with lock:
+                ctx.pending_clips.clear()
+        else:
+            ctx.pending_clips.clear()
     for e in ctx.inter.events:
         e.update(decision='CANDIDATE', behavior=None, vlm_conf=None, vlm_evidence=None, task=None, alarm_spans=[],
                  alarm_onset_source=None, t_alarm=None)

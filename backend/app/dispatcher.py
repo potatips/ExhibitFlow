@@ -97,6 +97,8 @@ class JobDispatcher:
             bool(health.get("demo")),
             (health.get("models") or {}).get("state"),
             (health.get("vlm") or {}).get("state"),
+            health.get("cli_mode"),
+            health.get("pipeline_mode"),
             health.get("url"),
             health.get("error"),
         )
@@ -530,10 +532,14 @@ class JobDispatcher:
                     )
                     task = ev.get("task")
                     img_url: str | None = None
+                    clip_url: str | None = None
                     if task and resolved_key:
                         sheet_rel = f"{resolved_key}/vlm_inputs/{task}/sheet.jpg"
                         if self.artifacts.exists(f"{prefix}/files/{sheet_rel}"):
                             img_url = f"/api/jobs/{job_id}/files/{sheet_rel}"
+                        clip_rel = f"{resolved_key}/vlm_inputs/{task}/clip.mp4"
+                        if self.artifacts.exists(f"{prefix}/files/{clip_rel}"):
+                            clip_url = f"/api/jobs/{job_id}/files/{clip_rel}"
                     alerts_to_save.append(
                         {
                             "event_id": ev_id,
@@ -550,6 +556,7 @@ class JobDispatcher:
                             "end_s": ev.get("end_time_s", ev.get("end_s")),
                             "task": task,
                             "img_url": img_url,
+                            "clip_url": clip_url,
                         }
                     )
 

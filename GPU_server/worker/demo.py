@@ -394,6 +394,7 @@ class DemoRuntime:
         (self.root / "site_jobs").mkdir(parents=True, exist_ok=True)
         (self.root / "uploads").mkdir(parents=True, exist_ok=True)
         self.mode = mode or "full"
+        self.cli_mode = self.mode
         self.det_conf = det_conf
         self.vlm_sync = False
         self._lock = threading.RLock()
@@ -439,6 +440,8 @@ class DemoRuntime:
             },
             "busy": busy,
             "active_job_id": active_id,
+            "cli_mode": self.cli_mode,
+            "pipeline_mode": self.mode,
             **self.det_conf_state(),
         }
 
@@ -470,6 +473,14 @@ class DemoRuntime:
             job_dir.mkdir(parents=True, exist_ok=True)
             duration_s = _demo_duration(options)
             realtime = bool(options.get("realtime"))
+            eff_mode = options.get("pipeline_mode")
+            if eff_mode not in ("tracking", "tracking_seg", "full"):
+                if options.get("vlm_enabled") is False:
+                    eff_mode = "tracking" if self.cli_mode == "tracking" else "tracking_seg"
+                elif options.get("vlm_enabled") is True:
+                    eff_mode = "full"
+                else:
+                    eff_mode = self.cli_mode
             artifacts_meta = [
                 {"id": 1, "label": "Bronze Statue", "box": [180.0, 120.0, 280.0, 310.0], "pedestal": True, "x": 0.25, "y": 0.55},
                 {"id": 2, "label": "Ceramic Vase", "box": [460.0, 140.0, 560.0, 295.0], "pedestal": True, "x": 0.55, "y": 0.50},
@@ -493,6 +504,7 @@ class DemoRuntime:
                 "video_path": video_path,
                 "source": source,
                 "options": options,
+                "pipeline_mode": eff_mode,
                 "duration_s": duration_s,
                 "n_frames": 15,
                 "fps": 5.0,
@@ -533,67 +545,78 @@ class DemoRuntime:
         else:
             live_mp4.write_bytes(minimal_mp4_bytes())
 
-        scripted_events = {
-            3: {
-                "seq": 1,
-                "kind": "contact",
-                "track": 1,
-                "artifact": 1,
-                "artifacts": [1],
-                "decision": "CANDIDATE",
-                "behavior": "touching",
-                "confidence": 0.62,
-                "evidence": "Hand entered contact zone near Bronze Statue",
-                "label": "touching",
-                "start_s": 0.4,
-                "end_s": 0.8,
-            },
-            6: {
-                "seq": 2,
-                "kind": "vlm",
-                "track": 1,
-                "artifact": 1,
-                "artifacts": [1],
-                "decision": "ANOMALY",
-                "behavior": "touching",
-                "confidence": 0.88,
-                "evidence": "Visitor touched Bronze Statue surface with right hand",
-                "label": "touching",
-                "start_s": 0.4,
-                "end_s": 1.2,
-                "task": "t001",
-            },
-            10: {
-                "seq": 3,
-                "kind": "vlm",
-                "track": 2,
-                "artifact": 2,
-                "artifacts": [2],
-                "decision": "NORMAL",
-                "behavior": "normal",
-                "confidence": 0.91,
-                "evidence": "Visitor observing Ceramic Vase without physical contact",
-                "label": "normal",
-                "start_s": 1.4,
-                "end_s": 2.0,
-                "task": "t002",
-            },
-            12: {
-                "seq": 4,
-                "kind": "vlm",
-                "track": 1,
-                "artifact": 1,
-                "artifacts": [1],
-                "decision": "ANOMALY",
-                "behavior": "stealing",
-                "confidence": 0.93,
-                "evidence": "Visitor attempting to lift Bronze Statue off pedestal",
-                "label": "stealing",
-                "start_s": 2.0,
-                "end_s": 2.6,
-                "task": "t003",
-            },
-        }
+        vlm_enabled = job.get("pipeline_mode", "full") == "full"
+        scripted_events = (
+            {
+                3: {
+                    "seq": 1,
+                    "kind": "contact",
+                    "track": 1,
+                    "artifact": 1,
+                    "artifacts": [1],
+                    "decision": "CANDIDATE",
+                    "behavior": "touching",
+                    "confidence": 0.62,
+                    "evidence": "Hand entered contact zone near Bronze Statue",
+                    "label": "touching",
+                    "start_s": 0.4,
+                    "end_s": 0.8,
+                },
+                6: {
+                    "seq": 2,
+                    "kind": "vlm",
+                    "track": 1,
+                    "artifact": 1,
+                    "artifacts": [1],
+                    "decision": "ANOMALY",
+                    "behavior": "touching",
+                    "confidence": 0.88,
+                    "evidence": "Visitor touched Bronze Statue surface with right hand",
+                    "label": "touching",
+                    "start_s": 0.4,
+                    "end_s": 1.2,
+                    "task": "t001",
+                    "clip_ready": True,
+                    "has_sheet": True,
+                },
+                10: {
+                    "seq": 3,
+                    "kind": "vlm",
+                    "track": 2,
+                    "artifact": 2,
+                    "artifacts": [2],
+                    "decision": "NORMAL",
+                    "behavior": "normal",
+                    "confidence": 0.91,
+                    "evidence": "Visitor observing Ceramic Vase without physical contact",
+                    "label": "normal",
+                    "start_s": 1.4,
+                    "end_s": 2.0,
+                    "task": "t002",
+                    "clip_ready": False,
+                    "has_sheet": True,
+                },
+                12: {
+                    "seq": 4,
+                    "kind": "vlm",
+                    "track": 1,
+                    "artifact": 1,
+                    "artifacts": [1],
+                    "decision": "ANOMALY",
+                    "behavior": "stealing",
+                    "confidence": 0.93,
+                    "evidence": "Visitor attempting to lift Bronze Statue off pedestal",
+                    "label": "stealing",
+                    "start_s": 2.0,
+                    "end_s": 2.6,
+                    "task": "t003",
+                    "clip_ready": True,
+                    "has_sheet": True,
+                },
+            }
+            if vlm_enabled
+            else {}
+        )
 
         try:
             for idx in range(n_frames):
@@ -630,6 +653,16 @@ class DemoRuntime:
                     job["timeline_frames"][str(idx)] = [[1, p1x, p1y], [2, p2x, p2y]]
                     if idx in scripted_events:
                         ev = dict(scripted_events[idx])
+                        tname = ev.get("task")
+                        if tname:
+                            tdir = job_dir / "files" / key / "vlm_inputs" / tname
+                            tdir.mkdir(parents=True, exist_ok=True)
+                            art_id = (ev.get("artifacts") or [1])[0]
+                            (tdir / "sheet.jpg").write_bytes(
+                                _render_evidence_sheet_jpeg(tname, ev["behavior"], ev["track"], art_id)
+                            )
+                            if ev["decision"] == "ANOMALY":
+                                (tdir / "clip.mp4").write_bytes(minimal_mp4_bytes())
                         job["events"].append(ev)
                         job["log"].append(f"[demo] event #{ev['seq']}: {ev['decision']} {ev['behavior']}")
 
@@ -641,38 +674,48 @@ class DemoRuntime:
                 job["stage"] = 4
                 job["log"].append("[demo] Writing artifacts...")
 
-            tasks_spec = [
-                ("t001", 1, [1], [2, 6], "ANOMALY", "touching", 0.88, "Visitor touched Bronze Statue surface with right hand"),
-                ("t002", 2, [2], [7, 10], "NORMAL", "normal", 0.91, "Visitor observing Ceramic Vase without physical contact"),
-                ("t003", 1, [1], [10, 13], "ANOMALY", "stealing", 0.93, "Visitor attempting to lift Bronze Statue off pedestal"),
-            ]
+            tasks_spec = (
+                [
+                    ("t001", 1, [1], [2, 6], "ANOMALY", "touching", 0.88, "Visitor touched Bronze Statue surface with right hand"),
+                    ("t002", 2, [2], [7, 10], "NORMAL", "normal", 0.91, "Visitor observing Ceramic Vase without physical contact"),
+                    ("t003", 1, [1], [10, 13], "ANOMALY", "stealing", 0.93, "Visitor attempting to lift Bronze Statue off pedestal"),
+                ]
+                if vlm_enabled
+                else []
+            )
 
             vlm_tasks = []
-            events_out = [
-                {
-                    "event_id": "e0",
-                    "track_id": 1,
-                    "artifact_id": 1,
-                    "hand": "right",
-                    "start_frame": 2,
-                    "end_frame": 4,
-                    "start_time_s": 0.4,
-                    "end_time_s": 0.8,
-                    "decision": "CANDIDATE",
-                    "behavior": "touching",
-                    "vlm_confidence": 0.62,
-                    "vlm_evidence": "Hand entered contact zone near Bronze Statue",
-                    "task": None,
-                    "alarm_spans": [],
-                    "alarm_onset_source": None,
-                }
-            ]
+            events_out = (
+                [
+                    {
+                        "event_id": "e0",
+                        "track_id": 1,
+                        "artifact_id": 1,
+                        "hand": "right",
+                        "start_frame": 2,
+                        "end_frame": 4,
+                        "start_time_s": 0.4,
+                        "end_time_s": 0.8,
+                        "decision": "CANDIDATE",
+                        "behavior": "touching",
+                        "vlm_confidence": 0.62,
+                        "vlm_evidence": "Hand entered contact zone near Bronze Statue",
+                        "task": None,
+                        "alarm_spans": [],
+                        "alarm_onset_source": None,
+                    }
+                ]
+                if vlm_enabled
+                else []
+            )
             alerts_out = []
 
             for idx_t, (tname, tid, art_ids, win, dec, beh, conf, evid) in enumerate(tasks_spec, start=1):
                 sheet_dir = job_dir / "files" / key / "vlm_inputs" / tname
                 sheet_dir.mkdir(parents=True, exist_ok=True)
                 (sheet_dir / "sheet.jpg").write_bytes(_render_evidence_sheet_jpeg(tname, beh, tid, art_ids[0]))
+                if dec in ("ANOMALY", "CANDIDATE") and not (sheet_dir / "clip.mp4").is_file():
+                    (sheet_dir / "clip.mp4").write_bytes(minimal_mp4_bytes())
 
                 vlm_tasks.append(
                     {
@@ -1005,6 +1048,36 @@ class DemoRuntime:
             job_dir = j["job_dir"]
         target = _safe_rel_path(job_dir, rel_path)
         return target if target.is_file() else None
+
+    def resolve_alert_file(self, job_id: str, alert_ref: str, filename: str) -> Optional[Path]:
+        if not alert_ref or any(c in alert_ref for c in ("/", "\\", "\x00")) or alert_ref in (".", ".."):
+            raise ValueError("Invalid alert reference")
+        if filename not in ("clip.mp4", "sheet.jpg"):
+            raise ValueError("Unsupported alert file")
+        with self._lock:
+            j = self._jobs.get(job_id)
+            if j is None:
+                return None
+            key = j["key"]
+            job_dir = j["job_dir"]
+            events = list(j["events"])
+        seg_name: Optional[str] = None
+        if alert_ref.isdigit():
+            seq_num = int(alert_ref)
+            found = next((e for e in events if int(e.get("seq") or -1) == seq_num), None)
+            if found:
+                seg_name = found.get("task")
+        elif alert_ref.startswith("e") and alert_ref[1:].isdigit():
+            idx = int(alert_ref[1:])
+            seg_name = f"t{idx:03d}" if idx >= 1 else None
+        cand = seg_name or alert_ref
+        target = _safe_rel_path(job_dir, f"files/{key}/vlm_inputs/{cand}/{filename}")
+        return target if target.is_file() else None
+
+    @staticmethod
+    def render_preview_jpeg(frame_idx: int) -> bytes:
+        arts = [{"id": 1, "x": 0.25, "y": 0.55}, {"id": 2, "x": 0.55, "y": 0.50}, {"id": 3, "x": 0.80, "y": 0.60}]
+        return _render_frame_jpeg(frame_idx, 9999, [], arts)
 
     def get_site_live_frame_with_seq(self, job_id: str) -> tuple[int, Optional[bytes], str]:
         with self._lock:

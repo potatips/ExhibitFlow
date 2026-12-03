@@ -428,10 +428,47 @@
         <button type="button" class="btn sm" id="liveModeBtn" aria-pressed="false">Off</button>
       </div>
     </div>
+
+    <div class="card set-card" id="rtSettingsCard">
+      <div class="panel-head">
+        <h3>Realtime Settings</h3>
+        <span class="status-tag" id="rtModeTag">mode: tracking_seg</span>
+      </div>
+
+      <div class="opt opt-row">
+        <label for="rtGpuBtn">Use GPU Processing (<code>GPU</code>)</label>
+        <button type="button" class="btn sm pri" id="rtGpuBtn" aria-pressed="true">On</button>
+      </div>
+      <p class="opt-desc" id="rtGpuDesc">On: analyze stream with AI models on GPU. Off: preview raw RTSP feed only to check connection stability without using GPU.</p>
+
+      <div class="opt opt-row">
+        <label for="rtVlmBtn">Enable VLM Analysis (<code>VLM</code>)</label>
+        <button type="button" class="btn sm" id="rtVlmBtn" aria-pressed="false">Off</button>
+      </div>
+      <p class="opt-desc" id="rtVlmDesc">Off: runs tracking or tracking_seg only depending on GPU CLI mode. On: activates VLM behavior detection &amp; alert replay clips.</p>
+    </div>
   </div>
 </section>
 </main>
 </div>
+</div>
+
+<div class="clip-modal-backdrop" id="clipModal" hidden role="dialog" aria-modal="true" aria-labelledby="clipModalTitle">
+  <div class="clip-modal">
+    <div class="clip-modal-head">
+      <div class="clip-modal-title-group">
+        <span class="badge" id="clipModalBadge">Alert</span>
+        <h3 id="clipModalTitle">Alert Replay</h3>
+        <span class="meta" id="clipModalMeta"></span>
+      </div>
+      <button type="button" class="btn sm" id="clipModalClose" aria-label="Close replay popup">✕</button>
+    </div>
+    <div class="clip-modal-body">
+      <video id="clipModalVideo" controls autoplay playsinline></video>
+      <div class="clip-modal-msg" id="clipModalMsg" hidden></div>
+    </div>
+    <div class="clip-modal-foot" id="clipModalReason" hidden></div>
+  </div>
 </div>
 
 <script src="js/config.js"></script>

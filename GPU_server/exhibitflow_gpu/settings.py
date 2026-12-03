@@ -125,7 +125,7 @@ RT = dict(
         edge_diff_scale=64.0,
         color_diff_scale=48.0,
         max_person_occlude=0.25,
-        person_range_norm=2.0,
+        person_range_norm=1.5,
         global_luma_diff=25.0,
         global_hist_thr=0.35,
         cooldown_sec=4.0,
@@ -197,7 +197,7 @@ EXCLUDE_ARTIFACTS = {}
 MANUAL_ARTIFACTS = {}
 SEG_REF_FRAMES = {}
 
-EXPORT = dict(pre_sec=1.0, post_sec=3.0, max_window_sec=10.0, n_sample_frames=12, crop_pad=0.4, crop_out_long=768,
+EXPORT = dict(pre_sec=1.0, post_sec=3.0, max_window_sec=10.0, n_sample_frames=12, missing_n_images=3, crop_pad=0.4, crop_out_long=768,
               before_ref=True)
 MASK_REGIONS = [[0.855, 0.925, 0.995, 0.990]]
 VLM_IMAGE_SET = 'marked'

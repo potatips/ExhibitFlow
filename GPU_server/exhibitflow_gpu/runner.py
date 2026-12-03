@@ -371,7 +371,7 @@ class PipelineRunner:
                 st.log('LỖI nạp model: ' + tb[-600:])
                 print(tb, flush=True)
 
-    def start(self, video_path):
+    def start(self, video_path, mode=None):
         if self.running():
             raise RuntimeError('Pipeline đang chạy')
         if self.loading():
@@ -380,7 +380,7 @@ class PipelineRunner:
         self.cancel.clear()
         self.state.source = Path(video_path).name
         self.state.status, self.state.phase, self.state.started_at = 'loading', 'Chuẩn bị', time.time()
-        self.thread = threading.Thread(target=self._run, args=(str(video_path),), daemon=True, name='pipeline')
+        self.thread = threading.Thread(target=self._run, args=(str(video_path), mode), daemon=True, name='pipeline')
         self.thread.start()
 
     def stop(self):
@@ -485,7 +485,22 @@ class PipelineRunner:
                 (st.root / 'snapshots' / fn).write_bytes(jpg)
                 files[name] = f'/snapshots/{fn}'
         parsed = rec.get('parsed') or {}
-        st.add_alert(dict(time=time.strftime('%H:%M:%S'), video_time=round(st.frame_idx / max(ctx.fps, 1), 1),
+        seg = task.get('segment')
+        clip_path = (ctx.dir / 'vlm_inputs' / seg / 'clip.mp4') if seg else None
+        sheet_path = (ctx.dir / 'vlm_inputs' / seg / 'sheet.jpg') if seg else None
+        g = next((g for g in ctx.inter.tasks if g.get('task_id') == task.get('task_id')), None)
+        fps_val = max(float(getattr(ctx, 'fps', 25.0) or 25.0), 1.0)
+        if g and g.get('window'):
+            ws, we = g['window']
+            start_s = round(ws / fps_val, 2)
+            end_s = round(we / fps_val, 2)
+        else:
+            start_s = max(0.0, round(st.frame_idx / fps_val - 3.0, 2))
+            end_s = round(st.frame_idx / fps_val, 2)
+        st.add_alert(dict(time=time.strftime('%H:%M:%S'), video_time=round(st.frame_idx / fps_val, 1),
+                          start_s=start_s, end_s=end_s, segment=seg,
+                          clip_path=str(clip_path) if (clip_path is not None and clip_path.is_file()) else None,
+                          sheet_path=str(sheet_path) if (sheet_path is not None and sheet_path.is_file()) else None,
                           camera=ctx.key, track_id=tid, artifact_ids=art_ids, behavior=behavior,
                           confidence=round(float(conf or 0), 2), severity=SEVERITY.get(behavior, 'low'),
                           evidence=parsed.get('evidence') or '', person_img=files.get('person'),
@@ -582,18 +597,24 @@ class PipelineRunner:
         except BaseException as e:
             st.log(f'Không tạo được map 2D: {type(e).__name__}: {e}')
 
-    def _run(self, video):
+    def _run(self, video, mode=None):
         st = self.state
         map_thread = None
         try:
-            s = st.settings
+            s = dict(st.settings)
+            if mode:
+                s['pipeline_mode'] = mode
+            eff_mode = s.get('pipeline_mode', 'full')
             apply_prompts(s)
             if auto_map(s):
                 map_thread = threading.Thread(target=self._make_map, args=(video,), daemon=True, name='map-gen')
                 map_thread.start()
+            from .service import components_for
             eng = self.engine
-            if eng is None or eng.key != model_key(s) or not eng.covers(need_components(s)):
+            if eng is None or eng.key != model_key(s) or not eng.covers(components_for(eff_mode)):
                 st.phase = 'Nạp model'
+                with st.lock:
+                    st.settings['pipeline_mode'] = eff_mode
                 self._load()
                 eng = self.engine
                 if eng is None or not eng.ready:
@@ -608,7 +629,7 @@ class PipelineRunner:
             if map_thread is not None:
                 st.phase = 'Tạo map 2D'
                 map_thread.join()
-            res = eng.run(video, max_frames=int(s.get('max_frames') or 0) or None, mode=s.get('pipeline_mode', 'full'))
+            res = eng.run(video, max_frames=int(s.get('max_frames') or 0) or None, mode=eff_mode)
             try:
                 self._save_run(video, res, s)
             except Exception:

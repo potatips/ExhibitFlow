@@ -81,7 +81,7 @@ def _missing_detect_cfg():
         edge_diff_scale=64.0,
         color_diff_scale=48.0,
         max_person_occlude=0.25,
-        person_range_norm=2.0,
+        person_range_norm=1.5,
         global_luma_diff=25.0,
         global_hist_thr=0.35,
         cooldown_sec=4.0,
@@ -355,13 +355,89 @@ def _render_and_save_snapshot(g, snap):
     return dict(images=images, times=times)
 
 
+def _box_point_dist(px, py, box):
+    ax1, ay1, ax2, ay2 = box
+    dx = max(0.0, float(ax1) - float(px), float(px) - float(ax2))
+    dy = max(0.0, float(ay1) - float(py), float(py) - float(ay2))
+    return math.hypot(dx, dy)
+
+
+def _min_dist_to_artifacts(rec, art_boxes):
+    """Khoảng cách chuẩn hoá nhỏ nhất từ cổ tay/bbox người tới danh sách hiện vật."""
+    x1, y1, x2, y2 = rec['box']
+    bh = max(float(y2 - y1), 1.0)
+    if not art_boxes:
+        return 0.0
+    kp, kc = rec.get('kp'), rec.get('kc')
+    best = None
+    if kp is not None and kc is not None:
+        thr = float(CFG['pose_conf_thr'])
+        for idx in WRIST_IDX.values():
+            if idx < len(kc) and kc[idx] >= thr:
+                wx, wy = kp[idx]
+                d = min(_box_point_dist(wx, wy, b) for b in art_boxes) / bh
+                if best is None or d < best:
+                    best = d
+    if best is not None:
+        return best
+    for ab in art_boxes:
+        ax1, ay1, ax2, ay2 = ab
+        dx = max(0.0, float(ax1) - float(x2), float(x1) - float(ax2))
+        dy = max(0.0, float(ay1) - float(y2), float(y1) - float(ay2))
+        d = math.hypot(dx, dy) / bh
+        if best is None or d < best:
+            best = d
+    return best if best is not None else 0.0
+
+
+def _select_missing_samples(ctx, g, ws, we, n_seq=3):
+    """Chọn 2-3 frame đại diện cho suspect_missing (gần/chạm nhất + ngữ cảnh + AFTER) -> tổng 3-4 ảnh gồm BEFORE."""
+    avail = [fi for fi in range(ws, we + 1) if ctx.store.get(fi) is not None]
+    if not avail:
+        return []
+    n_seq = max(2, int(n_seq))
+    if len(avail) <= n_seq:
+        return avail
+    tid = g['tid']
+    peak = int(g.get('peak') if g.get('peak') is not None else avail[len(avail) // 2])
+    art_boxes = [ctx.artifact_by_id[a]['box'] for a in g.get('artifact_ids', []) if a in ctx.artifact_by_id]
+    tracked = []
+    for fi in avail:
+        rec = next((r for r in ctx.tracks.get(fi, []) if r['id'] == tid), None)
+        if rec is not None:
+            tracked.append((_min_dist_to_artifacts(rec, art_boxes), abs(fi - peak), fi))
+    after_fi = avail[-1]
+    if tracked:
+        closest_fi = min(tracked)[2]
+    else:
+        closest_fi = min(avail, key=lambda f: abs(f - peak))
+    picked = {closest_fi, after_fi}
+    if len(picked) < n_seq:
+        cands = [t[2] for t in sorted(tracked) if t[2] not in picked]
+        # Ưu tiên frame tiếp cận/chạm thứ hai cách closest_fi >= 3 frame nếu có, giúp thấy chuyển động trước khi rời đi
+        far_enough = [f for f in cands if abs(f - closest_fi) >= 3 and abs(f - after_fi) >= 3]
+        if far_enough:
+            picked.add(far_enough[0])
+        elif cands:
+            picked.add(cands[0])
+        else:
+            mid = avail[len(avail) // 2]
+            picked.add(mid if mid not in picked else avail[0])
+    if len(picked) < min(2, len(avail)):
+        picked.add(avail[0])
+    return sorted(picked)[:n_seq]
+
+
 def prepare_task_for_vlm(ctx, g, async_export=False):
     """Lấy tham chiếu frame trong RAM (~<1ms); nếu async_export=True thì đẩy bước vẽ/nén/ghi JPEG sang VLMWorker."""
     t0 = time.perf_counter()
     ws, we = g['window']
     ws = max(ws, ctx.store.oldest())
     g['window'] = [ws, we]
-    samples = sorted(set(np.linspace(ws, we, min(EXPORT['n_sample_frames'], we - ws + 1)).round().astype(int).tolist()))
+    if g.get('missing'):
+        samples = _select_missing_samples(ctx, g, ws, we, n_seq=int(EXPORT.get('missing_n_images', 3)))
+    else:
+        samples = sorted(set(np.linspace(ws, we, min(EXPORT['n_sample_frames'], we - ws + 1)).round().astype(int).tolist()))
     g['samples'] = samples
     g['crop'], g['scale'] = plan_crop(g, ctx)
     gdir = ctx.dir / 'vlm_inputs' / g['name']
@@ -391,7 +467,7 @@ def prepare_task_for_vlm(ctx, g, async_export=False):
     g['before_frame'] = ref_idx if has_before else None
     g['dir'] = gdir
     g['task_id'] = f"{ctx.exp}/{ctx.key}/{g['name']}"
-    dt = (used[1] - used[0]) / ctx.fps if len(used) > 1 else 0.0
+    dt = float(np.mean(np.diff(used))) / ctx.fps if len(used) > 1 else 0.0
     before_note = getattr(settings, 'BEFORE_NOTE', '') if has_before else ''
     n_total = len(used) + (1 if has_before else 0)
     prompt = settings.PROMPT_TEMPLATE.format(n=n_total, dt=dt, tid=g['tid'], before_note=before_note)
@@ -423,9 +499,37 @@ def prepare_task_for_vlm(ctx, g, async_export=False):
     if async_export:
         g['snap_ms'] = round((time.perf_counter() - t0) * 1e3, 2)
         task['_export'] = lambda g=g, snap=snap: _render_and_save_snapshot(g, snap)
-        return task
-    exported = _render_and_save_snapshot(g, snap)
-    task.update(exported)
+    else:
+        exported = _render_and_save_snapshot(g, snap)
+        task.update(exported)
+
+    export_clips = bool(getattr(ctx, 'rt', {}).get('export_alert_clips', True))
+    is_null_vlm = bool(getattr(getattr(ctx, 'vlm', None), 'is_null', False))
+    if export_clips and not is_null_vlm and hasattr(ctx, 'pending_clips') and hasattr(ctx, 'store'):
+        clip_frames = []
+        for fi in range(ws, we + 1):
+            img = ctx.store.get(fi)
+            if img is not None:
+                clip_frames.append((fi, img, list(ctx.tracks.get(fi) or [])))
+        if clip_frames:
+            clip_snap = dict(
+                gdir=gdir,
+                tid=int(g['tid']),
+                artifact_ids=list(g['artifact_ids']),
+                arts=arts_snap,
+                contours=contours_snap,
+                frames=clip_frames,
+                fps=float(ctx.fps or 25.0),
+                sst=float(ctx.Sst or 1.0),
+            )
+            lock = getattr(ctx, 'pending_clips_lock', None)
+            if lock is not None:
+                with lock:
+                    while len(ctx.pending_clips) >= 12:
+                        ctx.pending_clips.pop(next(iter(ctx.pending_clips)), None)
+                    ctx.pending_clips[g['task_id']] = clip_snap
+            else:
+                ctx.pending_clips[g['task_id']] = clip_snap
     return task
 
 
@@ -628,7 +732,7 @@ class MissingArtifactDetector:
         return None
 
     def _update_near_history(self, frame_idx, recs, dist_maps, cfg, fps):
-        max_range = float(cfg.get('person_range_norm', 2.0))
+        max_range = float(cfg.get('person_range_norm', 1.5))
         keep_frames = max(1, int(round((float(cfg.get('sustain_sec', 1.5)) + 1.5) * fps)))
         for aid in self.masks:
             art_box = self.art_boxes.get(aid)
@@ -646,7 +750,7 @@ class MissingArtifactDetector:
                 dq.popleft()
 
     def _find_near_person(self, aid, streak_start, frame_idx, recs, dist_maps, cfg, fps):
-        max_range = float(cfg.get('person_range_norm', 2.0))
+        max_range = float(cfg.get('person_range_norm', 1.5))
         art_box = self.art_boxes.get(aid)
         best = None
         for rec in recs or ():
@@ -667,7 +771,7 @@ class MissingArtifactDetector:
     def _update_carry_positions(self, frame_idx, recs, dist_maps, cfg):
         if not cfg.get('carry_detect', True):
             return
-        max_range = float(cfg.get('person_range_norm', 2.0))
+        max_range = float(cfg.get('person_range_norm', 1.5))
         for rec in recs or ():
             tid = int(rec['id'])
             x1, y1, x2, y2 = rec['box']

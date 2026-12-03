@@ -75,6 +75,7 @@ def normalize_alert_record(job_id: str, raw: dict[str, Any], now: float) -> dict
         "task": raw.get("task"),
         "review": raw.get("review"),
         "img_url": raw.get("img_url"),
+        "clip_url": raw.get("clip_url"),
         "created_at": float(raw.get("created_at") or now),
     }
 

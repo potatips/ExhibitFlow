@@ -427,6 +427,8 @@ def create_worker_app(
             "vlm": h["vlm"],
             "busy": h["busy"],
             "active_job_id": h["active_job_id"],
+            "cli_mode": h.get("cli_mode") or mode or "full",
+            "pipeline_mode": h.get("pipeline_mode") or h.get("cli_mode") or mode or "full",
             "det_conf": h.get("det_conf"),
             "det_conf_default": h.get("det_conf_default", 0.01),
             "det_conf_effective": h.get("det_conf_effective", 0.01 if h.get("det_conf") is None else h.get("det_conf")),
@@ -572,6 +574,84 @@ def create_worker_app(
         if res is None:
             raise HTTPException(404, "Job not found")
         return res
+
+    @app.get("/internal/jobs/{job_id}/alerts/{alert_ref}/clip", dependencies=auth_dep)
+    def alert_clip(job_id: str, alert_ref: str):
+        if runtime.get_job(job_id) is None:
+            raise HTTPException(404, "Job not found")
+        try:
+            target = runtime.resolve_alert_file(job_id, alert_ref, "clip.mp4")
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if target is None:
+            raise HTTPException(404, "Alert clip not found")
+        return FileResponse(target, media_type="video/mp4", headers={"Cache-Control": "no-store"})
+
+    @app.get("/internal/jobs/{job_id}/alerts/{alert_ref}/sheet", dependencies=auth_dep)
+    def alert_sheet(job_id: str, alert_ref: str):
+        if runtime.get_job(job_id) is None:
+            raise HTTPException(404, "Job not found")
+        try:
+            target = runtime.resolve_alert_file(job_id, alert_ref, "sheet.jpg")
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if target is None:
+            raise HTTPException(404, "Alert sheet not found")
+        return FileResponse(target, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+    @app.get("/internal/preview/stream", dependencies=auth_dep)
+    async def preview_stream(source: str = ""):
+        src_str = (source or "").strip()
+        if not src_str and not demo:
+            raise HTTPException(400, "Missing source")
+        if demo:
+            async def _demo_preview():
+                idx = 0
+                while True:
+                    yield _mjpeg_part(runtime.render_preview_jpeg(idx))
+                    idx += 1
+                    await asyncio.sleep(0.12)
+
+            return StreamingResponse(
+                _demo_preview(),
+                media_type="multipart/x-mixed-replace; boundary=frame",
+                headers={"Cache-Control": "no-store"},
+            )
+
+        vpath, _ = _resolve_source(src_str)
+        is_tmp_stream = vpath.suffix.lower() == ".efstream" and uploads_dir in vpath.parents
+        try:
+            cap = await asyncio.to_thread(runtime.open_preview_capture, vpath)
+        except Exception as exc:  # noqa: BLE001
+            if is_tmp_stream:
+                _unlink_quiet(vpath)
+            raise HTTPException(400, str(exc)) from exc
+        if not cap.isOpened():
+            await asyncio.to_thread(cap.release)
+            if is_tmp_stream:
+                _unlink_quiet(vpath)
+            raise HTTPException(400, "Cannot open preview stream")
+
+        async def _real_preview():
+            try:
+                while True:
+                    ok, frame = await asyncio.to_thread(cap.read)
+                    if not ok or frame is None:
+                        return
+                    jpg = await asyncio.to_thread(runtime.encode_preview_jpeg, frame)
+                    if jpg:
+                        yield _mjpeg_part(jpg)
+                    await asyncio.sleep(0.03)
+            finally:
+                await asyncio.to_thread(cap.release)
+                if is_tmp_stream:
+                    _unlink_quiet(vpath)
+
+        return StreamingResponse(
+            _real_preview(),
+            media_type="multipart/x-mixed-replace; boundary=frame",
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.get("/internal/jobs/{job_id}/map", dependencies=auth_dep)
     def job_map(job_id: str):

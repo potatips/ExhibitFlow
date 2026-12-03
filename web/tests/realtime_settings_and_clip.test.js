@@ -1,0 +1,45 @@
+"use strict";
+const test = require("node:test");
+const assert = require("node:assert");
+const fs = require("node:fs");
+const path = require("node:path");
+
+test("settings view includes Realtime Settings card with GPU and VLM toggles", () => {
+  const html = fs.readFileSync(path.join(__dirname, "..", "index.html"), "utf8");
+  const secMatch = html.match(/<section[^>]*id=["']v-set["'][^>]*>([\s\S]*?)<\/section>/);
+  assert.ok(secMatch, "Expected <section id='v-set'> in web/index.html");
+  const sec = secMatch[1];
+
+  assert.match(sec, /id=["']rtSettingsCard["']/);
+  assert.match(sec, /id=["']rtModeTag["']/);
+  assert.match(sec, /id=["']rtGpuBtn["'][^>]*aria-pressed=["']true["']/);
+  assert.match(sec, /id=["']rtVlmBtn["'][^>]*aria-pressed=["']false["']/);
+  assert.doesNotMatch(sec, /class=["'][^"']*\bnote\b[^"']*["']/);
+});
+
+test("index.html includes #clipModal popup dialog outside #v-dash and #v-set", () => {
+  const html = fs.readFileSync(path.join(__dirname, "..", "index.html"), "utf8");
+  assert.match(html, /<div[^>]*id=["']clipModal["'][^>]*hidden/);
+  assert.match(html, /id=["']clipModalVideo["']/);
+  assert.match(html, /id=["']clipModalClose["']/);
+  assert.match(html, /id=["']clipModalMsg["']/);
+  assert.match(html, /id=["']clipModalReason["']/);
+
+  const idxSetEnd = html.lastIndexOf("</section>");
+  const idxModal = html.indexOf('id="clipModal"');
+  assert.ok(idxModal > idxSetEnd, "Expected #clipModal after #v-set");
+});
+
+test("app.js wires realtime GPU preview, CLI-dependent VLM mode, and popup alert clip replay", () => {
+  const js = fs.readFileSync(path.join(__dirname, "..", "js", "app.js"), "utf8");
+  assert.match(js, /function effectiveRealtimeMode\(\)/);
+  assert.match(js, /API\._gpuCliMode==='tracking'\?'tracking':'tracking_seg'/);
+  assert.match(js, /async function runRealtimePreview\(/);
+  assert.match(js, /\/api\/realtime\/preview\/stream\?source=/);
+  assert.match(js, /async function openAlertClipModal\(/);
+  assert.match(js, /function closeAlertClipModal\(/);
+  assert.match(js, /\/api\/jobs\/\$\{[^}]+\}\/alerts\/\$\{[^}]+\}\/clip/);
+  assert.match(js, /API\.finish\(id\)/);
+  assert.match(js, /S\.rtGpu/);
+  assert.match(js, /S\.rtVlm/);
+});

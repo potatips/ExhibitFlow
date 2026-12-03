@@ -20,15 +20,23 @@ if [ -f /venv/main/bin/activate ]; then
 fi
 PY="$(command -v python3)"
 
+if [ -d /workspace ] && [ -w /workspace ]; then
+    DEFAULT_DATA_DIR="/workspace/gpu_data"
+    DEFAULT_HF_HOME="/workspace/.hf_home"
+else
+    DEFAULT_DATA_DIR="$SCRIPT_DIR/gpu_data"
+    DEFAULT_HF_HOME="${XDG_CACHE_HOME:-$HOME/.cache}/huggingface"
+fi
+
 PORT="${PORT:-8001}"
 MODE="${MODE:-full}"
 TUNNEL="${TUNNEL:-quick}"
 LOCAL="${LOCAL:-}"
-DATA_DIR="${DATA_DIR:-/workspace/gpu_data}"
+DATA_DIR="${DATA_DIR:-$DEFAULT_DATA_DIR}"
 LOG_FILE="${LOG_FILE:-$SCRIPT_DIR/.make/worker.log}"
 HEALTH_TIMEOUT="${HEALTH_TIMEOUT:-300}"
 
-export HF_HOME="${HF_HOME:-/workspace/.hf_home}"
+export HF_HOME="${HF_HOME:-$DEFAULT_HF_HOME}"
 export HF_XET_HIGH_PERFORMANCE="${HF_XET_HIGH_PERFORMANCE:-1}"
 export EF_WEIGHTS_DIR="${EF_WEIGHTS_DIR:-$SCRIPT_DIR/weights}"
 export EXHIBITFLOW_WORK="${EXHIBITFLOW_WORK:-$SCRIPT_DIR/.make/work}"
@@ -48,8 +56,22 @@ if pgrep -f "$STALE_PATTERN" >/dev/null 2>&1; then
     sleep 0.5
 fi
 
-echo "[vast] Checking GPU & idempotent setup (deps, externals, weights, llama, mapmodels)..."
-make setup PY="$PY"
+EFFECTIVE_MODE="$MODE"
+prev=""
+for arg in "$@"; do
+    if [ "$prev" = "--mode" ]; then
+        EFFECTIVE_MODE="$arg"
+        prev=""
+        continue
+    fi
+    case "$arg" in
+        --mode) prev="--mode" ;;
+        --mode=*) EFFECTIVE_MODE="${arg#--mode=}" ;;
+    esac
+done
+
+echo "[vast] Checking GPU & idempotent setup (mode=$EFFECTIVE_MODE)..."
+make setup PY="$PY" MODE="$EFFECTIVE_MODE" SKIP_LLAMA="${SKIP_LLAMA:-}"
 
 mkdir -p "$DATA_DIR" "$(dirname "$LOG_FILE")"
 

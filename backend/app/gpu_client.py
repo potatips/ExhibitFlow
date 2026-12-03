@@ -225,6 +225,8 @@ class GPUClient:
                 "vlm": data.get("vlm") or {"state": "unknown"},
                 "busy": bool(data.get("busy")),
                 "active_job_id": data.get("active_job_id"),
+                "cli_mode": data.get("cli_mode") or "full",
+                "pipeline_mode": data.get("pipeline_mode") or data.get("cli_mode") or "full",
                 "det_conf": data.get("det_conf"),
                 "det_conf_default": data.get("det_conf_default", 0.01),
                 "det_conf_effective": data.get(
@@ -418,6 +420,39 @@ class GPUClient:
             )
         except GPUClientError:
             return None
+
+    async def alert_clip(self, job_id: str, alert_ref: str) -> bytes | None:
+        return await self._get_bytes(
+            f"/internal/jobs/{quote(job_id, safe='')}/alerts/{quote(alert_ref, safe='')}/clip",
+            timeout=20.0,
+        )
+
+    async def alert_sheet(self, job_id: str, alert_ref: str) -> bytes | None:
+        return await self._get_bytes(
+            f"/internal/jobs/{quote(job_id, safe='')}/alerts/{quote(alert_ref, safe='')}/sheet",
+            timeout=10.0,
+        )
+
+    async def stream_preview_mjpeg(
+        self,
+        source: str,
+        should_continue: Callable[[], bool] | None = None,
+    ) -> AsyncIterator[bytes]:
+        url = f"{self._url('/internal/preview/stream')}?source={quote(source, safe='')}"
+        timeout = httpx.Timeout(connect=8.0, read=30.0, write=10.0, pool=5.0)
+        try:
+            async with self._client.stream(
+                "GET", url, headers=self._headers(), timeout=timeout
+            ) as resp:
+                if resp.status_code >= 400:
+                    return
+                async for chunk in resp.aiter_bytes():
+                    if should_continue is not None and not should_continue():
+                        return
+                    if chunk:
+                        yield chunk
+        except (GPUClientError, httpx.HTTPError):
+            return
 
     async def live_map(self, job_id: str, is_site: bool = False) -> bytes | None:
         kind = "site-jobs" if is_site else "jobs"

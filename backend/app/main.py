@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import csv
 import io
 import json
 import os
 import re
+import shutil
 import tempfile
 import time
 import uuid
@@ -269,6 +271,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "ready": compute_gpu_ready(cached_gpu),
             "busy": bool(cached_gpu.get("busy")),
             "demo": bool(cached_gpu.get("demo")),
+            "cli_mode": cached_gpu.get("cli_mode") or "full",
+            "pipeline_mode": cached_gpu.get("pipeline_mode") or cached_gpu.get("cli_mode") or "full",
             "models": cached_gpu.get("models") or {"state": "unknown", "msg": ""},
             "vlm": cached_gpu.get("vlm") or {"state": "unknown"},
             "error": cached_gpu.get("error"),
@@ -658,6 +662,179 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if res is not None:
                 return res
         return {"meta": None, "status": None, "events": [], "job": job.get("status")}
+
+    async def _serve_alert_media(
+        job_id: str, alert_ref: str, filename: str, media_type: str
+    ) -> Response:
+        if (
+            not alert_ref
+            or any(c in alert_ref for c in ("/", "\\", "\x00"))
+            or alert_ref in (".", "..")
+        ):
+            raise HTTPException(400, "Mã cảnh báo không hợp lệ")
+        job = _get_job_or_404(job_id)
+        if job.get("artifacts_synced"):
+            key = job.get("key")
+            cands: list[str] = []
+            if key:
+                cands.append(f"jobs/{job_id}/files/{key}/vlm_inputs/{alert_ref}/{filename}")
+            alerts_list, _, _ = store.list_alerts(job_id=job_id, limit=1000, offset=0)
+            matched = next(
+                (
+                    a
+                    for a in alerts_list
+                    if str(a.get("event_id")) == alert_ref
+                    or str(a.get("task")) == alert_ref
+                    or str(a.get("alert_id")) == alert_ref
+                ),
+                None,
+            )
+            if matched is None and alert_ref.isdigit():
+                anoms = [a for a in alerts_list if str(a.get("decision") or "").upper() == "ANOMALY"]
+                idx_1 = int(alert_ref) - 1
+                if 0 <= idx_1 < len(anoms):
+                    matched = anoms[idx_1]
+            if matched:
+                task_name = matched.get("task")
+                if task_name and key:
+                    cands.append(f"jobs/{job_id}/files/{key}/vlm_inputs/{task_name}/{filename}")
+                if filename == "clip.mp4" and matched.get("clip_url"):
+                    prefix = f"/api/jobs/{job_id}/files/"
+                    if str(matched["clip_url"]).startswith(prefix):
+                        rel = str(matched["clip_url"])[len(prefix) :]
+                        cands.append(f"jobs/{job_id}/files/{rel}")
+            for cand in cands:
+                if artifacts.exists(cand):
+                    return _serve_artifact(
+                        cand, media_type=media_type, headers={"Cache-Control": "no-store"}
+                    )
+            suffix = f"/vlm_inputs/{alert_ref}/{filename}"
+            for k in artifacts.list_keys(f"jobs/{job_id}/files/"):
+                if k.endswith(suffix):
+                    return _serve_artifact(
+                        k, media_type=media_type, headers={"Cache-Control": "no-store"}
+                    )
+            raise HTTPException(404, f"Không tìm thấy {filename} cho cảnh báo này")
+
+        if job.get("status") == "running":
+            raw = await (
+                gpu.alert_clip(job_id, alert_ref)
+                if filename == "clip.mp4"
+                else gpu.alert_sheet(job_id, alert_ref)
+            )
+            if raw is not None:
+                return Response(
+                    raw, media_type=media_type, headers={"Cache-Control": "no-store"}
+                )
+        raise HTTPException(404, f"Chưa có {filename} cho cảnh báo này")
+
+    @app.get("/api/jobs/{job_id}/alerts/{alert_ref}/clip", dependencies=media_auth)
+    async def job_alert_clip(job_id: str, alert_ref: str) -> Response:
+        return await _serve_alert_media(job_id, alert_ref, "clip.mp4", "video/mp4")
+
+    @app.get("/api/jobs/{job_id}/alerts/{alert_ref}/sheet", dependencies=media_auth)
+    async def job_alert_sheet(job_id: str, alert_ref: str) -> Response:
+        return await _serve_alert_media(job_id, alert_ref, "sheet.jpg", "image/jpeg")
+
+    @app.get("/api/realtime/preview/stream", dependencies=media_auth)
+    async def realtime_preview_stream(source: str = "") -> StreamingResponse:
+        src = (source or "").strip()
+        if not src:
+            raise HTTPException(400, "Thiếu URL nguồn camera để xem trước")
+        parsed = urlparse(src)
+        scheme = (parsed.scheme or "").lower()
+        allowed_schemes = {"rtsp", "rtsps", "rtmp", "rtmps", "http", "https"}
+        if scheme not in allowed_schemes and not gpu.base_url:
+            raise HTTPException(400, "URL nguồn xem trước phải là rtsp://, rtmp:// hoặc http(s)://")
+
+        ffmpeg_exe = shutil.which("ffmpeg") if scheme in allowed_schemes else None
+        if not ffmpeg_exe and not gpu.base_url:
+            raise HTTPException(503, "Không có ffmpeg trên backend và GPU Worker chưa được cấu hình")
+
+        async def _stream_mjpeg():
+            sent_frames = 0
+            if ffmpeg_exe:
+                cmd = [ffmpeg_exe, "-hide_banner", "-loglevel", "error"]
+                if scheme in ("rtsp", "rtsps"):
+                    cmd += ["-rtsp_transport", "tcp"]
+                cmd += [
+                    "-fflags",
+                    "nobuffer",
+                    "-flags",
+                    "low_delay",
+                    "-i",
+                    src,
+                    "-an",
+                    "-sn",
+                    "-dn",
+                    "-vf",
+                    "scale='min(960,iw)':-2",
+                    "-r",
+                    "15",
+                    "-f",
+                    "image2pipe",
+                    "-vcodec",
+                    "mjpeg",
+                    "-q:v",
+                    "6",
+                    "pipe:1",
+                ]
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                buf = bytearray()
+                try:
+                    assert proc.stdout is not None
+                    while True:
+                        try:
+                            chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=15.0)
+                        except asyncio.TimeoutError:
+                            break
+                        if not chunk:
+                            break
+                        buf.extend(chunk)
+                        while True:
+                            soi = buf.find(b"\xff\xd8")
+                            if soi < 0:
+                                buf.clear()
+                                break
+                            if soi > 0:
+                                del buf[:soi]
+                            eoi = buf.find(b"\xff\xd9", 2)
+                            if eoi < 0:
+                                break
+                            jpg = bytes(buf[: eoi + 2])
+                            del buf[: eoi + 2]
+                            sent_frames += 1
+                            yield (
+                                b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                                + str(len(jpg)).encode("ascii")
+                                + b"\r\n\r\n"
+                                + jpg
+                                + b"\r\n"
+                            )
+                finally:
+                    if proc.returncode is None:
+                        with contextlib.suppress(ProcessLookupError):
+                            proc.terminate()
+                        try:
+                            await asyncio.wait_for(proc.wait(), timeout=2.0)
+                        except asyncio.TimeoutError:
+                            with contextlib.suppress(ProcessLookupError):
+                                proc.kill()
+                            with contextlib.suppress(Exception):
+                                await proc.wait()
+            if sent_frames == 0 and gpu.base_url:
+                async for chunk in gpu.stream_preview_mjpeg(src):
+                    yield chunk
+
+        return StreamingResponse(
+            _stream_mjpeg(),
+            media_type="multipart/x-mixed-replace; boundary=frame",
+            headers={"Cache-Control": "no-store, no-cache", "X-Accel-Buffering": "no"},
+        )
 
     # ---- Synced Single-Cam Replay Artifacts ----
     @app.get("/api/jobs/{job_id}/result", dependencies=hdr_auth)

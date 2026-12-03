@@ -23,6 +23,7 @@ def components_for(mode):
 
 class NullVLM:
     """VLM tắt: nhận task rồi bỏ qua -> event ở trạng thái CANDIDATE, không có cảnh báo."""
+    is_null = True
     records, results = [], {}
 
     def submit(self, task, callback):
