@@ -375,26 +375,41 @@ def wait_dns_propagation(
     return False
 
 
-def _doh_lookup_ipv4(hostname: str, timeout: float = 3.0) -> str | None:
-    """Resolve hostname to an IPv4 address via Cloudflare 1.1.1.1 DoH."""
+def _doh_lookup_ipv4(
+    hostname: str,
+    timeout: float = 3.0,
+    allow_trycloudflare_apex: bool = True,
+) -> str | None:
+    """Resolve hostname to an IPv4 address via 1.1.1.1 / dns.google DoH (with apex fallback for trycloudflare.com)."""
     if not hostname:
         return None
-    doh_url = f"https://1.1.1.1/dns-query?name={urllib.parse.quote(hostname)}&type=A"
-    try:
-        req = urllib.request.Request(
-            doh_url,
-            headers={"Accept": "application/dns-json", "User-Agent": "ExhibitFlow"},
-        )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        if data.get("Status") != 0:
-            return None
-        for ans in data.get("Answer") or []:
-            ip = str(ans.get("data") or "").strip()
-            if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", ip):
-                return ip
-    except Exception:  # noqa: BLE001
-        pass
+    endpoints = (
+        f"https://1.1.1.1/dns-query?name={urllib.parse.quote(hostname)}&type=A",
+        f"https://dns.google/resolve?name={urllib.parse.quote(hostname)}&type=A",
+    )
+    for doh_url in endpoints:
+        try:
+            req = urllib.request.Request(
+                doh_url,
+                headers={"Accept": "application/dns-json", "User-Agent": "ExhibitFlow"},
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            if data.get("Status") == 0:
+                for ans in data.get("Answer") or []:
+                    ip = str(ans.get("data") or "").strip()
+                    if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", ip):
+                        return ip
+        except Exception:  # noqa: BLE001
+            pass
+    if allow_trycloudflare_apex and hostname.endswith(".trycloudflare.com") and hostname != "trycloudflare.com":
+        apex_ip = _doh_lookup_ipv4("trycloudflare.com", timeout=timeout, allow_trycloudflare_apex=False)
+        if apex_ip:
+            return apex_ip
+        try:
+            return socket.gethostbyname("trycloudflare.com")
+        except Exception:  # noqa: BLE001
+            pass
     return None
 
 
@@ -756,7 +771,7 @@ def main(argv: list[str] | None = None) -> int:
                 threading.Thread(target=_drain_stream, args=(tun,), daemon=True).start()
 
             ext_ok, ext_reason = wait_for_readiness(
-                public_url, api_key, timeout_s=45.0, interval_s=1.5, proc=tun
+                public_url, api_key, timeout_s=75.0, interval_s=1.5, proc=tun
             )
             if not ext_ok:
                 print_banner(

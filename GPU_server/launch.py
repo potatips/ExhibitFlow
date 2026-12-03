@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import http.client
 import json
 import os
 import platform
@@ -22,6 +23,7 @@ import secrets
 import shutil
 import signal
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -259,6 +261,87 @@ def wait_models(port: int, token: str, timeout: int = 3600) -> dict[str, Any]:
     return {"state": "timeout", "msg": "Timed out waiting for models"}
 
 
+def _doh_lookup_ipv4(
+    hostname: str,
+    timeout: float = 3.0,
+    allow_trycloudflare_apex: bool = True,
+) -> Optional[str]:
+    """Resolve hostname to IPv4 via 1.1.1.1 / dns.google DoH (with apex fallback for trycloudflare.com)."""
+    if not hostname:
+        return None
+    endpoints = (
+        f"https://1.1.1.1/dns-query?{urllib.parse.urlencode({'name': hostname, 'type': 'A'})}",
+        f"https://dns.google/resolve?{urllib.parse.urlencode({'name': hostname, 'type': 'A'})}",
+    )
+    for doh_url in endpoints:
+        try:
+            req = urllib.request.Request(
+                doh_url,
+                headers={"Accept": "application/dns-json", "User-Agent": "ExhibitFlow-GPU-Worker"},
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            if data.get("Status") == 0:
+                for ans in data.get("Answer") or []:
+                    ip = str(ans.get("data") or "").strip()
+                    if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", ip):
+                        return ip
+        except Exception:  # noqa: BLE001
+            pass
+    if allow_trycloudflare_apex and hostname.endswith(".trycloudflare.com") and hostname != "trycloudflare.com":
+        apex_ip = _doh_lookup_ipv4("trycloudflare.com", timeout=timeout, allow_trycloudflare_apex=False)
+        if apex_ip:
+            return apex_ip
+        try:
+            return socket.gethostbyname("trycloudflare.com")
+        except Exception:  # noqa: BLE001
+            pass
+    return None
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS connection pinned to a DoH-resolved IP while validating TLS SNI for the real hostname."""
+
+    def __init__(self, connect_ip: str, sni_host: str, port: int = 443, timeout: float = 5.0) -> None:
+        super().__init__(sni_host, port=port, timeout=timeout, context=ssl.create_default_context())
+        self._connect_ip = connect_ip
+
+    def connect(self) -> None:
+        sock = socket.create_connection((self._connect_ip, self.port), self.timeout, self.source_address)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+
+
+def _urlopen_or_doh(url: str, headers: dict[str, str], timeout: float = 5.0) -> tuple[int, str]:
+    """Perform GET returning (status_code, body_text), falling back to DoH IP if OS DNS lags."""
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        return exc.code, ""
+    except Exception as exc:  # noqa: BLE001
+        reason = getattr(exc, "reason", None)
+        is_dns_err = isinstance(reason, socket.gaierror) or any(
+            tok in str(exc).lower()
+            for tok in ("name or service not known", "temporary failure in name resolution", "nodename nor servname")
+        )
+        parsed = urllib.parse.urlparse(url)
+        if is_dns_err and parsed.scheme == "https" and parsed.hostname:
+            ip = _doh_lookup_ipv4(parsed.hostname, timeout=min(3.0, timeout))
+            if ip:
+                path = parsed.path or "/"
+                if parsed.query:
+                    path += "?" + parsed.query
+                conn = _PinnedHTTPSConnection(ip, parsed.hostname, port=parsed.port or 443, timeout=timeout)
+                try:
+                    conn.request("GET", path, headers={"Host": parsed.netloc, **headers})
+                    resp = conn.getresponse()
+                    return resp.status, resp.read().decode("utf-8", errors="replace")
+                finally:
+                    conn.close()
+        raise
+
+
 def wait_tunnel_dns(
     public_url: str,
     timeout_s: float = 20.0,
@@ -284,8 +367,7 @@ def wait_tunnel_dns(
             if data.get("Status") == 0 and data.get("Answer"):
                 return True
         except Exception:  # noqa: BLE001
-            time.sleep(3.5)
-            return False
+            pass
         time.sleep(interval_s)
     return False
 
@@ -293,7 +375,7 @@ def wait_tunnel_dns(
 def probe_external_health(
     public_url: str,
     token: str,
-    timeout_s: float = 45.0,
+    timeout_s: float = 75.0,
     interval_s: float = 1.5,
 ) -> tuple[bool, Optional[bool], str]:
     """Probe public_url/internal/health with retries for tunnel/DNS propagation.
@@ -308,18 +390,15 @@ def probe_external_health(
     while time.time() < deadline:
         try:
             headers = {"X-GPU-Token": token} if token else {}
-            req = urllib.request.Request(f"{base}/internal/health", headers=headers)
-            with urllib.request.urlopen(req, timeout=5.0) as resp:
-                if resp.status == 200:
-                    payload = json.loads(resp.read().decode("utf-8"))
-                    if payload.get("ok") is True:
-                        auth_ok = True
-                        break
-                    last_err = f"unexpected payload ok={payload.get('ok')}"
-                else:
-                    last_err = f"HTTP {resp.status}"
-        except urllib.error.HTTPError as exc:
-            last_err = f"HTTP {exc.code}"
+            status, body = _urlopen_or_doh(f"{base}/internal/health", headers, timeout=5.0)
+            if status == 200:
+                payload = json.loads(body)
+                if payload.get("ok") is True:
+                    auth_ok = True
+                    break
+                last_err = f"unexpected payload ok={payload.get('ok')}"
+            else:
+                last_err = f"HTTP {status}"
         except Exception as exc:  # noqa: BLE001
             last_err = f"{type(exc).__name__}: {exc}"
         time.sleep(interval_s)
@@ -332,11 +411,8 @@ def probe_external_health(
 
     unauth_401 = False
     try:
-        req_no_auth = urllib.request.Request(f"{base}/internal/health")
-        with urllib.request.urlopen(req_no_auth, timeout=5.0) as resp:
-            unauth_401 = resp.status == 401
-    except urllib.error.HTTPError as exc:
-        unauth_401 = exc.code == 401
+        st_no_auth, _ = _urlopen_or_doh(f"{base}/internal/health", {}, timeout=5.0)
+        unauth_401 = st_no_auth == 401
     except Exception:  # noqa: BLE001
         unauth_401 = False
 
@@ -623,7 +699,7 @@ def main() -> None:
             print(f"Waiting for tunnel DNS propagation ({public_url}) via 1.1.1.1 DoH...", flush=True)
             wait_tunnel_dns(public_url, timeout_s=20.0)
         print(f"Probing external health at {public_url}/internal/health ...", flush=True)
-        external_ok, external_auth_ok, probe_msg = probe_external_health(public_url, token, timeout_s=45.0)
+        external_ok, external_auth_ok, probe_msg = probe_external_health(public_url, token, timeout_s=75.0)
         print(f"  external probe: {probe_msg}", flush=True)
 
     ready, reasons = evaluate_readiness(
