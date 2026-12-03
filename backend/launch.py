@@ -314,22 +314,37 @@ def get_cloudflared(
 
 
 def wait_quick_tunnel_url(
-    proc: subprocess.Popen[str], timeout: float = 45.0
+    proc: subprocess.Popen[str],
+    timeout: float = 45.0,
+    error_out: list[str] | None = None,
 ) -> str | None:
     found = threading.Event()
+    done = threading.Event()
     box: dict[str, str] = {}
 
     def _pump() -> None:
-        if proc.stdout is None:
-            return
-        for line in proc.stdout:
-            m = URL_RE.search(line)
-            if m and "url" not in box:
-                box["url"] = m.group(0)
-                found.set()
+        try:
+            if proc.stdout is None:
+                return
+            for line in proc.stdout:
+                txt = line.strip()
+                if txt and error_out is not None:
+                    error_out.append(txt)
+                    if len(error_out) > 12:
+                        del error_out[:-12]
+                m = URL_RE.search(line)
+                if m and "url" not in box:
+                    box["url"] = m.group(0)
+                    found.set()
+        finally:
+            done.set()
 
     threading.Thread(target=_pump, daemon=True).start()
-    found.wait(timeout)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if found.is_set() or done.is_set():
+            break
+        time.sleep(0.1)
     return box.get("url")
 
 
@@ -749,8 +764,19 @@ def main(argv: list[str] | None = None) -> int:
             )
 
             if tunnel_mode == "quick":
-                public_url = wait_quick_tunnel_url(tun, timeout=45.0)
+                tun_logs: list[str] = []
+                public_url = wait_quick_tunnel_url(tun, timeout=45.0, error_out=tun_logs)
                 if not public_url:
+                    tail = tun_logs[-1] if tun_logs else ""
+                    if "429" in tail or "Tunnelstore" in tail:
+                        reason = (
+                            f"Cloudflare Quick Tunnel rate-limited ({tail}). "
+                            "Wait a few minutes for IP cooldown, use --tunnel named, or run locally with --tunnel none."
+                        )
+                    elif tail:
+                        reason = f"Cloudflare Quick Tunnel did not return a public HTTPS URL ({tail})"
+                    else:
+                        reason = "Cloudflare Quick Tunnel did not return a public HTTPS URL"
                     print_banner(
                         local_url=local_url,
                         public_url=None,
@@ -760,7 +786,7 @@ def main(argv: list[str] | None = None) -> int:
                         tunnel_mode=tunnel_mode,
                         log_file=log_file,
                         ready=False,
-                        fail_reason="Cloudflare Quick Tunnel did not return a public HTTPS URL",
+                        fail_reason=reason,
                     )
                     return 1
                 host = urllib.parse.urlparse(public_url).hostname or ""
