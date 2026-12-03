@@ -1134,6 +1134,41 @@ function effectiveRealtimeMode(){
   if(S.rtVlm)return 'full';
   return API._gpuCliMode==='tracking'?'tracking':'tracking_seg';
 }
+async function streamMjpegViaFetch(url,img,isAlive,onFrame,signal){
+  const headers={...NGROK_H};
+  if(API.key)headers['Authorization']='Bearer '+API.key;
+  const r=await fetch(url,{headers,signal});
+  if(r.status===404)return{ok:false,msg:'Preview endpoint not found (404) — restart backend server (python backend/launch.py) to load the latest update.'};
+  if(!r.ok)return{ok:false,msg:'Camera preview failed: '+(await errText(r))};
+  const ct=(r.headers.get('content-type')||'').toLowerCase();
+  if(!ct.includes('multipart/x-mixed-replace')||!r.body)return{ok:false,msg:'Backend returned unexpected response ('+(ct||'empty')+'). Restart backend or check camera URL.'};
+  const reader=r.body.getReader();
+  let buf=new Uint8Array(0),got=false;
+  const append=(chunk)=>{const next=new Uint8Array(buf.length+chunk.length);next.set(buf);next.set(chunk,buf.length);buf=next};
+  const findPair=(b0,b1,from=0)=>{for(let i=from;i<buf.length-1;i++)if(buf[i]===b0&&buf[i+1]===b1)return i;return -1};
+  try{
+    while(isAlive()){
+      const{done,value}=await reader.read();
+      if(done)break;
+      if(value&&value.length)append(value);
+      for(;;){
+        const soi=findPair(0xff,0xd8,0);
+        if(soi<0){buf=new Uint8Array(0);break}
+        if(soi>0)buf=buf.slice(soi);
+        const eoi=findPair(0xff,0xd9,2);
+        if(eoi<0)break;
+        const jpg=buf.slice(0,eoi+2);
+        buf=buf.slice(eoi+2);
+        const blobUrl=URL.createObjectURL(new Blob([jpg],{type:'image/jpeg'}));
+        const prev=img.src;
+        img.src=blobUrl;
+        if(prev&&prev.startsWith('blob:'))URL.revokeObjectURL(prev);
+        got=true;onFrame();
+      }
+    }
+  }finally{try{reader.cancel()}catch{}}
+  return{ok:got,msg:got?'Camera preview stream disconnected.':'Camera preview stream closed with no frames.'};
+}
 async function runRealtimePreview(src,cam){
   const name=cam?camChoice().name:src;
   prepareLiveView(name);
@@ -1143,28 +1178,47 @@ async function runRealtimePreview(src,cam){
   setStatus('Preview: connecting');
   logLine('Realtime preview (GPU Off): connecting to stream to check stability…');
   const img=$('#liveimg');
-  let gotFrame=false,streamErr=false;
+  let gotFrame=false,streamErr=false,errDetail='',fallbackActive=false;
+  const ac=new AbortController();
+  const markConnected=()=>{
+    if(LIVE!==mine)return;
+    if(!gotFrame)logLine('Camera stream connected (GPU Off — connection check only).');
+    gotFrame=true;mine.hasFrame=true;
+    setStatus('Preview · LIVE (GPU Off)');
+  };
   const previewUrl=await API.mediaUrl(`/api/realtime/preview/stream?source=${encodeURIComponent(src)}`);
   if(S.cancel||LIVE!==mine){hideLive();return stopped()}
-  img.onload=()=>{
-    if(LIVE!==mine)return;
-    if(img.naturalWidth>0){
-      if(!gotFrame)logLine('Camera stream connected (GPU Off — connection check only).');
-      gotFrame=true;mine.hasFrame=true;
-      setStatus('Preview · LIVE (GPU Off)');
-    }
+  img.onload=()=>{if(LIVE===mine&&img.naturalWidth>0)markConnected()};
+  img.onerror=()=>{
+    if(LIVE!==mine||fallbackActive)return;
+    fallbackActive=true;
+    img.onload=null;img.onerror=null;img.removeAttribute('src');
+    streamMjpegViaFetch(previewUrl,img,()=>!S.cancel&&LIVE===mine,markConnected,ac.signal)
+      .then(res=>{
+        if(S.cancel||LIVE!==mine)return;
+        errDetail=res.msg||'Could not open camera preview stream.';
+        streamErr=true;
+      })
+      .catch(e=>{
+        if(S.cancel||LIVE!==mine||(e&&e.name==='AbortError'))return;
+        errDetail='Cannot reach backend for camera preview: '+((e&&e.message)||'network error');
+        streamErr=true;
+      });
   };
-  img.onerror=()=>{if(LIVE===mine)streamErr=true};
   img.src=previewUrl;
   const startedAt=Date.now();
   try{
     while(!S.cancel&&!streamErr&&LIVE===mine){
-      if(!gotFrame&&Date.now()-startedAt>20000){streamErr=true;break}
+      if(!gotFrame&&!fallbackActive&&Date.now()-startedAt>30000){
+        errDetail='Timed out waiting for camera preview frames. Check RTSP URL and camera reachability.';
+        streamErr=true;break;
+      }
       await sleep(200);
     }
-    if(S.cancel){hideLive();return stopped()}
-    if(streamErr){throw new Error('Could not open camera preview stream. Check the RTSP URL and camera reachability.')}
+    if(S.cancel){ac.abort();hideLive();return stopped()}
+    if(streamErr){throw EFErr.userError(errDetail||(gotFrame?'Camera preview stream disconnected.':'Could not open camera preview stream. Check the RTSP URL and camera reachability.'))}
   }finally{
+    ac.abort();
     if(LIVE===mine)hideLive();
   }
 }

@@ -736,58 +736,177 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def job_alert_sheet(job_id: str, alert_ref: str) -> Response:
         return await _serve_alert_media(job_id, alert_ref, "sheet.jpg", "image/jpeg")
 
+    def _mask_stream_url(url: str) -> str:
+        return re.sub(r"://([^:@/\s]+):([^@/\s]+)@", r"://\1:***@", url or "")
+
+    async def _terminate_subprocess(proc: asyncio.subprocess.Process) -> None:
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except asyncio.TimeoutError:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    await proc.wait()
+
+    async def _read_first_jpeg(
+        proc: asyncio.subprocess.Process,
+        buf: bytearray,
+        timeout_s: float = 8.0,
+    ) -> bytes | None:
+        assert proc.stdout is not None
+        deadline = time.monotonic() + timeout_s
+        while True:
+            soi = buf.find(b"\xff\xd8")
+            if soi >= 0:
+                if soi > 0:
+                    del buf[:soi]
+                eoi = buf.find(b"\xff\xd9", 2)
+                if eoi >= 0:
+                    jpg = bytes(buf[: eoi + 2])
+                    del buf[: eoi + 2]
+                    return jpg
+            else:
+                buf.clear()
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return None
+            try:
+                chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=rem)
+            except asyncio.TimeoutError:
+                return None
+            if not chunk:
+                return None
+            buf.extend(chunk)
+
+    async def _open_preview_ffmpeg(
+        ffmpeg_exe: str,
+        src: str,
+        transport: str | None,
+        timeout_s: float = 8.0,
+    ) -> tuple[asyncio.subprocess.Process | None, bytes | None, bytearray, str]:
+        cmd = [ffmpeg_exe, "-hide_banner", "-loglevel", "error"]
+        if transport:
+            cmd += ["-rtsp_transport", transport]
+        cmd += [
+            "-flags",
+            "low_delay",
+            "-i",
+            src,
+            "-an",
+            "-sn",
+            "-dn",
+            "-vf",
+            "scale='min(960,iw)':-2",
+            "-r",
+            "15",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "-q:v",
+            "6",
+            "pipe:1",
+        ]
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        buf = bytearray()
+        first_jpg = await _read_first_jpeg(proc, buf, timeout_s=timeout_s)
+        if first_jpg:
+            return proc, first_jpg, buf, ""
+        await _terminate_subprocess(proc)
+        stderr_txt = ""
+        if proc.stderr is not None:
+            with contextlib.suppress(Exception):
+                raw_err = await asyncio.wait_for(proc.stderr.read(4096), timeout=1.0)
+                stderr_txt = _mask_stream_url(raw_err.decode("utf-8", "replace").strip())
+        if not stderr_txt:
+            stderr_txt = f"Timed out or no frames received from {_mask_stream_url(src)}"
+        else:
+            stderr_txt = " ".join(stderr_txt.splitlines())[:280]
+        return None, None, bytearray(), stderr_txt
+
+    def _mjpeg_part(jpg: bytes) -> bytes:
+        return (
+            b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+            + str(len(jpg)).encode("ascii")
+            + b"\r\n\r\n"
+            + jpg
+            + b"\r\n"
+        )
+
     @app.get("/api/realtime/preview/stream", dependencies=media_auth)
     async def realtime_preview_stream(source: str = "") -> StreamingResponse:
         src = (source or "").strip()
         if not src:
-            raise HTTPException(400, "Thiếu URL nguồn camera để xem trước")
+            raise HTTPException(400, "Missing camera source URL for preview")
         parsed = urlparse(src)
         scheme = (parsed.scheme or "").lower()
         allowed_schemes = {"rtsp", "rtsps", "rtmp", "rtmps", "http", "https"}
         if scheme not in allowed_schemes and not gpu.base_url:
-            raise HTTPException(400, "URL nguồn xem trước phải là rtsp://, rtmp:// hoặc http(s)://")
+            raise HTTPException(400, "Preview URL must use rtsp://, rtmp://, or http(s)://")
 
         ffmpeg_exe = shutil.which("ffmpeg") if scheme in allowed_schemes else None
         if not ffmpeg_exe and not gpu.base_url:
-            raise HTTPException(503, "Không có ffmpeg trên backend và GPU Worker chưa được cấu hình")
+            raise HTTPException(503, "ffmpeg is not installed on backend and GPU Worker is not configured")
+
+        proc: asyncio.subprocess.Process | None = None
+        first_jpg: bytes | None = None
+        buf = bytearray()
+        last_err = ""
+
+        if ffmpeg_exe:
+            transports: list[str | None] = ["tcp", None] if scheme in ("rtsp", "rtsps") else [None]
+            for tr in transports:
+                proc, first_jpg, buf, err_txt = await _open_preview_ffmpeg(ffmpeg_exe, src, tr, timeout_s=8.0)
+                if proc is not None and first_jpg is not None:
+                    break
+                last_err = err_txt
+                low = err_txt.lower()
+                if any(tok in low for tok in ("401", "unauthorized", "connection refused", "name or service not known", "no route to host")):
+                    break
+
+        gpu_iter = None
+        first_gpu_chunk: bytes | None = None
+        if proc is None and gpu.base_url:
+            try:
+                it = gpu.stream_preview_mjpeg(src).__aiter__()
+                first_gpu_chunk = await asyncio.wait_for(it.__anext__(), timeout=12.0)
+                gpu_iter = it
+            except StopAsyncIteration:
+                last_err = last_err or "GPU Worker returned empty preview stream"
+            except Exception as exc:  # noqa: BLE001
+                last_err = last_err or f"GPU Worker preview failed: {exc}"
+
+        if proc is None and first_gpu_chunk is None:
+            raise HTTPException(
+                502,
+                f"Cannot open camera preview ({_mask_stream_url(src)}): {last_err or 'connection failed'}",
+            )
 
         async def _stream_mjpeg():
-            sent_frames = 0
-            if ffmpeg_exe:
-                cmd = [ffmpeg_exe, "-hide_banner", "-loglevel", "error"]
-                if scheme in ("rtsp", "rtsps"):
-                    cmd += ["-rtsp_transport", "tcp"]
-                cmd += [
-                    "-fflags",
-                    "nobuffer",
-                    "-flags",
-                    "low_delay",
-                    "-i",
-                    src,
-                    "-an",
-                    "-sn",
-                    "-dn",
-                    "-vf",
-                    "scale='min(960,iw)':-2",
-                    "-r",
-                    "15",
-                    "-f",
-                    "image2pipe",
-                    "-vcodec",
-                    "mjpeg",
-                    "-q:v",
-                    "6",
-                    "pipe:1",
-                ]
-                proc = await asyncio.create_subprocess_exec(
-                    *cmd,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                )
-                buf = bytearray()
+            if proc is not None and first_jpg is not None:
+                yield _mjpeg_part(first_jpg)
                 try:
                     assert proc.stdout is not None
                     while True:
+                        soi = buf.find(b"\xff\xd8")
+                        if soi >= 0:
+                            if soi > 0:
+                                del buf[:soi]
+                            eoi = buf.find(b"\xff\xd9", 2)
+                            if eoi >= 0:
+                                jpg = bytes(buf[: eoi + 2])
+                                del buf[: eoi + 2]
+                                yield _mjpeg_part(jpg)
+                                continue
+                        else:
+                            buf.clear()
                         try:
                             chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=15.0)
                         except asyncio.TimeoutError:
@@ -795,39 +914,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         if not chunk:
                             break
                         buf.extend(chunk)
-                        while True:
-                            soi = buf.find(b"\xff\xd8")
-                            if soi < 0:
-                                buf.clear()
-                                break
-                            if soi > 0:
-                                del buf[:soi]
-                            eoi = buf.find(b"\xff\xd9", 2)
-                            if eoi < 0:
-                                break
-                            jpg = bytes(buf[: eoi + 2])
-                            del buf[: eoi + 2]
-                            sent_frames += 1
-                            yield (
-                                b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
-                                + str(len(jpg)).encode("ascii")
-                                + b"\r\n\r\n"
-                                + jpg
-                                + b"\r\n"
-                            )
                 finally:
-                    if proc.returncode is None:
-                        with contextlib.suppress(ProcessLookupError):
-                            proc.terminate()
-                        try:
-                            await asyncio.wait_for(proc.wait(), timeout=2.0)
-                        except asyncio.TimeoutError:
-                            with contextlib.suppress(ProcessLookupError):
-                                proc.kill()
-                            with contextlib.suppress(Exception):
-                                await proc.wait()
-            if sent_frames == 0 and gpu.base_url:
-                async for chunk in gpu.stream_preview_mjpeg(src):
+                    await _terminate_subprocess(proc)
+            elif gpu_iter is not None and first_gpu_chunk is not None:
+                yield first_gpu_chunk
+                async for chunk in gpu_iter:
                     yield chunk
 
         return StreamingResponse(
