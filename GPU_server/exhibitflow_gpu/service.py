@@ -77,17 +77,17 @@ class Engine:
                 self.stage = 'Tải + nạp VLM (nền) và nạp model perception'
                 self._start_vlm()
             else:
-                self.stage = 'Nạp detector' if self.local else 'Nạp detector + tracker'
+                self.stage = 'Chế độ --local (nạp từng bước khi chạy)' if self.local else 'Nạp detector + tracker'
             print('\n[nạp] model perception', flush=True)
             self.M = SimpleNamespace(specs=copy.deepcopy(self.models), load_times={})
-            self.M.detector = build('detector', self.models['detector'])
-            self.M.load_times['detector'] = self._times(self.M.detector)
             if 'seg' in components:
-                self.seg = SegmenterSession(self.models['segmenter'])
+                self.seg = SegmenterSession(self.models['segmenter'], staged=True if self.local else 'auto')
             if self.local:
+                self.M.detector = None
                 self.M.tracker = None
                 self.M.pose = self.M.hand = build('hand', dict(backend='none'))
             else:
+                self._load_detector()
                 self._load_tracking(components)
                 if self.seg is not None:
                     self.set_stage('Nạp segmenter hiện vật (Grounding-DINO + SAM)')
@@ -109,8 +109,16 @@ class Engine:
     def _times(model):
         return dict(load_s=getattr(model, 'load_s', None), warmup_s=getattr(model, 'warmup_s', None))
 
+    def _load_detector(self):
+        M = self.M
+        if M.detector is None:
+            M.detector = build('detector', self.models['detector'])
+            M.load_times['detector'] = self._times(M.detector)
+        return M.detector
+
     def _load_tracking(self, components):
         M = self.M
+        self._load_detector()
         M.tracker = build('tracker', self.models['tracker'])
         if 'pose' in components:
             M.pose = build('pose', self.models['pose'])
@@ -119,11 +127,14 @@ class Engine:
             M.pose = M.hand = build('hand', dict(backend='none'))
         M.load_times.update({k: self._times(getattr(M, k)) for k in ('tracker', 'pose', 'hand')})
 
-    def _unload_tracking(self):
+    def _unload_tracking(self, unload_detector=False):
         M = self.M
         if M is not None:
-            for m in (M.tracker, M.hand):
+            targets = [M.tracker, M.pose, M.hand] + ([M.detector] if unload_detector else [])
+            for m in targets:
                 getattr(m, 'close', lambda: None)()
+            if unload_detector:
+                M.detector = None
             M.tracker = None
             M.pose = M.hand = build('hand', dict(backend='none'))
         if self.vlm is not None:
@@ -200,7 +211,13 @@ class Engine:
             if 'seg' in need:
                 self.set_stage('Tách cảnh + tìm hiện vật (Grounding-DINO + SAM)')
                 t0 = time.perf_counter()
-                art = prepare_artifacts(key, dict(path=vpath, **video_meta(vpath)), self.M, self.seg)
+                art = prepare_artifacts(
+                    key,
+                    dict(path=vpath, **video_meta(vpath)),
+                    self.M,
+                    self.seg,
+                    detector_loader=(self._load_detector if self.local else None),
+                )
                 print(f'  chuẩn bị hiện vật: {time.perf_counter() - t0:.1f}s ({art.timing.get("source") or "lỗi"}, '
                       f'{len(art.scenes)} cảnh)', flush=True)
                 if self.local:
@@ -211,10 +228,10 @@ class Engine:
                 art = ArtifactResult(key)
             if self.local:
                 if 'vlm' in need:
-                    self.set_stage('Tải + nạp VLM (nền) và nạp tracker / pose / hand')
+                    self.set_stage('Tải + nạp VLM (nền) và nạp detector / tracker / pose / hand')
                     self._start_vlm()
                 else:
-                    self.set_stage('Nạp tracker / pose / hand')
+                    self.set_stage('Nạp detector / tracker / pose / hand')
                 print('\n[nạp] model tracking (local)', flush=True)
                 self._load_tracking(need)
                 self._wait_vlm()
@@ -241,7 +258,7 @@ class Engine:
             if self.local:
                 if self.seg is not None:
                     self.seg.close()
-                self._unload_tracking()
+                self._unload_tracking(unload_detector=True)
 
     def close(self):
         self.ready = False
@@ -256,7 +273,7 @@ class Engine:
                 self.seg.close()
             except Exception:
                 pass
-        for m in (getattr(self.M, 'tracker', None), getattr(self.M, 'hand', None)):
+        for m in (getattr(self.M, 'detector', None), getattr(self.M, 'tracker', None), getattr(self.M, 'pose', None), getattr(self.M, 'hand', None)):
             getattr(m, 'close', lambda: None)()
         self.models = self.M = self.vlm = self.seg = None
         free_gpu()

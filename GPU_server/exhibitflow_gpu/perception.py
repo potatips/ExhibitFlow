@@ -47,6 +47,9 @@ class Detector:
         for _ in range(2):
             self.detect(np.zeros((int(CFG['width'] * 9 / 16), CFG['width'], 3), np.uint8))
 
+    def close(self):
+        self.model = None
+
 
 def detector_preprocess(frame, size):
     # BGR 0-255, letterbox pad 114, không chuẩn hoá = ValTransform(legacy=False) của Megvii YOLOX (như lúc train YOLOX-s)
@@ -583,6 +586,9 @@ class ByteTrackDMALTC:
                 if r['id'] in feats:
                     r['reid_feat'] = feats[r['id']]
         return out
+
+    def close(self):
+        self.tracker = None
 
 
 class _RemoteProc:

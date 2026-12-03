@@ -111,42 +111,77 @@ def merge_standalone_pedestals(artifacts, masks):
 @register('segmenter', 'gdino_sam')
 class GroundingDinoSAM:
     def __init__(self, dino='openmmlab-community/mm_grounding_dino_large_all', sam='sam2.1_b.pt', device=GPU_B,
-                 fp16=True, dino_size='auto', **_):
+                 fp16=True, dino_size='auto', staged='auto', **_):
         from transformers import AutoProcessor, AutoModelForZeroShotObjectDetection
         from ultralytics import SAM
         self.device, self.fp16 = device, bool(fp16 and 'cuda' in str(device))
+        self.staged = self._resolve_staged(staged, device)
         self.dino_size = self._resolve_size(dino_size, device)
         model = AutoModelForZeroShotObjectDetection.from_pretrained(dino)
         _fix_mmgdino_decoder_heads(model, dino)
-        self.dino = (model.half() if self.fp16 else model).to(device).eval()
+        model = model.half() if self.fp16 else model
+        self.dino = (model if self.staged else model.to(device)).eval()
         self.processor = AutoProcessor.from_pretrained(dino)
-        self.sam = SAM(str(resolve_weight(sam)))
+        self.sam_path = str(resolve_weight(sam))
+        self.sam = None if self.staged else SAM(self.sam_path)
         self.lock = threading.Lock()
+
+    @staticmethod
+    def _resolve_staged(staged, device):
+        if staged != 'auto':
+            return bool(staged)
+        try:
+            if 'cuda' in str(device) and torch.cuda.get_device_properties(torch.device(device)).total_memory < 8 * 2**30:
+                return True
+        except Exception:
+            pass
+        return False
 
     @staticmethod
     def _resolve_size(size, device):
         """Kích thước ảnh vào Grounding-DINO. None = mặc định của model (800x1333, cần > 5.6 GB VRAM).
-        'auto' = mặc định, trừ khi GPU < 8 GB thì thu nhỏ (cạnh ngắn 640) để không hết VRAM. Hoặc dict(shortest_edge=, longest_edge=)."""
+        'auto' = mặc định, trừ khi GPU < 8 GB thì thu nhỏ (cạnh ngắn 512) để không hết VRAM. Hoặc dict(shortest_edge=, longest_edge=)."""
         if size != 'auto':
             return size or None
         try:
             if 'cuda' in str(device) and torch.cuda.get_device_properties(torch.device(device)).total_memory < 8 * 2**30:
-                print('  [segmenter] GPU < 8 GB: thu nhỏ ảnh vào Grounding-DINO (cạnh ngắn 640) để không hết VRAM '
+                print('  [segmenter] GPU < 8 GB: thu nhỏ ảnh vào Grounding-DINO (cạnh ngắn 512) để không hết VRAM '
                       "(đặt segmenter dino_size=None để dùng kích thước gốc)")
-                return dict(shortest_edge=640, longest_edge=1066)
+                return dict(shortest_edge=512, longest_edge=853)
         except Exception:
             pass
         return None
 
+    def _offload_sam(self):
+        if self.sam is not None:
+            if getattr(self.sam, 'model', None) is not None:
+                try:
+                    self.sam.model.to('cpu')
+                except Exception:
+                    pass
+            if self.staged:
+                self.sam = None
+                free_gpu()
+
+    def _offload_dino(self):
+        if self.dino is not None:
+            try:
+                self.dino.to('cpu')
+            except Exception:
+                pass
+            free_gpu()
+
     def warmup(self):
+        if self.staged:
+            return
         img = np.zeros((540, 960, 3), np.uint8)
         self.detect(img, ['statue'], 0.3, 0.25)
         self.sam_box(img, [100, 100, 300, 300])
 
-    def detect(self, rgb, phrases, thr, text_thr):
+    def _detect_once(self, rgb, phrases, thr, text_thr, size):
         inputs = self.processor(images=rgb, text=' '.join(f'{p}.' for p in phrases), return_tensors='pt',
-                                **(dict(size=self.dino_size) if self.dino_size else {})).to(self.device)
-        with torch.no_grad():
+                                **(dict(size=size) if size else {})).to(self.device)
+        with torch.inference_mode():
             if self.fp16:
                 inputs['pixel_values'] = inputs['pixel_values'].half()
                 with torch.autocast(device_type='cuda', dtype=torch.float16):
@@ -157,9 +192,36 @@ class GroundingDinoSAM:
         box_kw = 'box_threshold' if 'box_threshold' in inspect.signature(post).parameters else 'threshold'
         res = post(outputs, inputs.input_ids, **{box_kw: thr}, text_threshold=text_thr, target_sizes=[rgb.shape[:2]])[0]
         labels = [str(x) for x in res.get('text_labels', res['labels'])]
-        return res['boxes'].cpu().numpy().tolist(), labels, res['scores'].float().cpu().numpy()
+        boxes = res['boxes'].cpu().numpy().tolist()
+        scores = res['scores'].float().cpu().numpy()
+        del outputs, inputs
+        return boxes, labels, scores
+
+    def detect(self, rgb, phrases, thr, text_thr):
+        if self.staged:
+            self._offload_sam()
+            self.dino.to(self.device)
+        try:
+            try:
+                return self._detect_once(rgb, phrases, thr, text_thr, self.dino_size)
+            except torch.OutOfMemoryError:
+                free_gpu()
+                fallback_size = dict(shortest_edge=448, longest_edge=768)
+                if self.dino_size == fallback_size:
+                    raise
+                print('  [segmenter] DINO OOM -> thử lại với kích thước nhỏ hơn (448x768)', flush=True)
+                self.dino_size = fallback_size
+                return self._detect_once(rgb, phrases, thr, text_thr, fallback_size)
+        finally:
+            if self.staged:
+                self._offload_dino()
 
     def _sam(self, rgb, **kw):
+        if self.staged:
+            self._offload_dino()
+            if self.sam is None:
+                from ultralytics import SAM
+                self.sam = SAM(self.sam_path)
         res = self.sam.predict(rgb, verbose=False, device=self.device, **kw)[0]
         if res.masks is None or len(res.masks.data) == 0:
             return None
@@ -285,12 +347,16 @@ class ArtifactResult:
 class SegmenterSession:
     """Nạp segmenter lười (chỉ khi có video chưa có cache), dùng cho mọi video, rồi close() để trả VRAM cho VLM."""
 
-    def __init__(self, spec):
-        self.spec, self.model, self.load_times = spec, None, dict(load_s=None, warmup_s=None)
+    def __init__(self, spec, staged='auto'):
+        self.spec, self.staged, self.model = spec, staged, None
+        self.load_times = dict(load_s=None, warmup_s=None)
 
     def get(self):
         if self.model is None:
-            self.model = build('segmenter', self.spec)
+            spec = dict(self.spec)
+            if self.staged != 'auto':
+                spec['staged'] = self.staged
+            self.model = build('segmenter', spec)
             self.load_times = dict(load_s=self.model.load_s, warmup_s=self.model.warmup_s)
         return self.model
 
@@ -577,7 +643,7 @@ def cached_video_scenes(ckey, key, d):
     return scenes
 
 
-def segment_scene(key, M, seg, frame, ref_idx, sid, cache_key=None, frames=None, sample_idxs=None):
+def segment_scene(key, M, seg, frame, ref_idx, sid, cache_key=None, frames=None, sample_idxs=None, person_boxes_by_frame=None):
     """Segment hiện vật trên 1 hoặc nhiều frame của 1 cảnh (cache theo video + frame + segmenter) -> artifacts, masks (id đã cộng sid*SCENE_ID_STEP)."""
     if sample_idxs is not None:
         s_idxs = [int(i) for i in sample_idxs]
@@ -594,8 +660,12 @@ def segment_scene(key, M, seg, frame, ref_idx, sid, cache_key=None, frames=None,
         per_frame, person_like, n_person_boxes = [], [], 0
         for fidx, img in sample_items:
             # box người trên frame segment (chỉ detector) -> loại các 'hiện vật' thực chất là người
-            person_boxes = ([list(b[:4]) for b in M.detector.detect(img) if b[4] >= RT['artifact_person_min_score']]
-                            if RT['artifact_person_filter'] else [])
+            if person_boxes_by_frame is not None and fidx in person_boxes_by_frame:
+                person_boxes = person_boxes_by_frame[fidx]
+            elif RT['artifact_person_filter'] and getattr(M, 'detector', None) is not None:
+                person_boxes = [list(b[:4]) for b in M.detector.detect(img) if b[4] >= RT['artifact_person_min_score']]
+            else:
+                person_boxes = []
             n_person_boxes = max(n_person_boxes, len(person_boxes))
             arts_f, masks_f, pl_f = seg.get().segment(mask_regions(img), 0, person_boxes, {0: img},
                                                       {0: [dict(box=b) for b in person_boxes]})
@@ -638,7 +708,7 @@ def segment_scene(key, M, seg, frame, ref_idx, sid, cache_key=None, frames=None,
     return arts, masks, source
 
 
-def prepare_artifacts(key, d, M, seg):
+def prepare_artifacts(key, d, M, seg, detector_loader=None):
     """Bước chuẩn bị (ngoài pipeline song song): tách cảnh, segment hiện vật theo 1 hoặc nhiều frame mỗi cảnh.
     Cache hit -> không cần nạp segmenter."""
     res = ArtifactResult(key)
@@ -655,18 +725,33 @@ def prepare_artifacts(key, d, M, seg):
             end = scenes[sid + 1][0] - 1 if sid + 1 < len(scenes) else max(d['n'] - 1, 0)
             scene_samples.append(scene_sample_frames(start, ref, end, d['fps'], is_live=is_live, explicit_ref=explicit_ref))
         need_idxs = {r for _, r in scenes}
+        miss_idxs = set()
         for sid, (start, ref) in enumerate(scenes):
             s_idxs = scene_samples[sid]
             reg = artifact_cache_dir(ckey, seg.spec, ref, sample_idxs=s_idxs) / 'artifacts.json'
             if not (RT['artifact_cache'] and reg.exists()):
                 need_idxs.update(s_idxs)
+                miss_idxs.update(s_idxs)
         frames = read_frames(d, sorted(need_idxs))
+        person_boxes_by_frame = None
+        if miss_idxs and RT['artifact_person_filter'] and getattr(M, 'detector', None) is None and detector_loader is not None:
+            det = detector_loader()
+            try:
+                person_boxes_by_frame = {
+                    fi: [list(b[:4]) for b in det.detect(frames[fi]) if b[4] >= RT['artifact_person_min_score']]
+                    for fi in sorted(miss_idxs) if fi in frames
+                }
+            finally:
+                getattr(det, 'close', lambda: None)()
+                M.detector = None
+                free_gpu()
         sources, reviews = [], []
         for sid, (start, ref) in enumerate(scenes):
             s_idxs = scene_samples[sid]
             sc_frames = {fi: frames[fi] for fi in s_idxs if fi in frames}
             arts, masks, src = segment_scene(key, M, seg, frames[ref], ref, sid, cache_key=ckey,
-                                             frames=sc_frames, sample_idxs=s_idxs)
+                                             frames=sc_frames, sample_idxs=s_idxs,
+                                             person_boxes_by_frame=person_boxes_by_frame)
             sources.append(src)
             res.scenes.append(dict(start=start, ref_idx=ref, artifacts=arts, masks=masks))
             res.artifacts += arts
