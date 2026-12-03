@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import http.client
 import io
 import json
 import os
@@ -19,6 +20,7 @@ import secrets
 import shutil
 import signal
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -373,6 +375,67 @@ def wait_dns_propagation(
     return False
 
 
+def _doh_lookup_ipv4(hostname: str, timeout: float = 3.0) -> str | None:
+    """Resolve hostname to an IPv4 address via Cloudflare 1.1.1.1 DoH."""
+    if not hostname:
+        return None
+    doh_url = f"https://1.1.1.1/dns-query?name={urllib.parse.quote(hostname)}&type=A"
+    try:
+        req = urllib.request.Request(
+            doh_url,
+            headers={"Accept": "application/dns-json", "User-Agent": "ExhibitFlow"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if data.get("Status") != 0:
+            return None
+        for ans in data.get("Answer") or []:
+            ip = str(ans.get("data") or "").strip()
+            if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", ip):
+                return ip
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS connection pinned to a DoH-resolved IP while validating TLS SNI for the real hostname."""
+
+    def __init__(self, connect_ip: str, sni_host: str, port: int = 443, timeout: float = 4.0) -> None:
+        super().__init__(sni_host, port=port, timeout=timeout, context=ssl.create_default_context())
+        self._connect_ip = connect_ip
+
+    def connect(self) -> None:
+        sock = socket.create_connection((self._connect_ip, self.port), self.timeout, self.source_address)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+
+
+def _probe_health_via_doh(
+    url: str,
+    headers: dict[str, str],
+    timeout: float,
+) -> tuple[int, dict[str, Any] | None, str | None] | None:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname:
+        return None
+    ip = _doh_lookup_ipv4(parsed.hostname, timeout=min(3.0, timeout))
+    if not ip:
+        return None
+    path = f"{parsed.path.rstrip('/')}/api/health"
+    conn = _PinnedHTTPSConnection(ip, parsed.hostname, port=parsed.port or 443, timeout=timeout)
+    try:
+        conn.request("GET", path, headers={"Host": parsed.netloc, **headers})
+        resp = conn.getresponse()
+        body = resp.read().decode("utf-8", errors="replace")
+        data = json.loads(body) if resp.status == 200 else None
+        err = None if resp.status == 200 else f"HTTP Error {resp.status}: {resp.reason}"
+        return resp.status, data, err
+    except Exception as exc:  # noqa: BLE001
+        return 0, None, str(exc)
+    finally:
+        conn.close()
+
+
 def probe_health(
     url: str, api_key: str = "", timeout: float = 4.0
 ) -> tuple[int, dict[str, Any] | None, str | None]:
@@ -387,6 +450,15 @@ def probe_health(
     except urllib.error.HTTPError as exc:
         return exc.code, None, str(exc)
     except Exception as exc:  # noqa: BLE001
+        reason = getattr(exc, "reason", None)
+        is_dns_err = isinstance(reason, socket.gaierror) or any(
+            tok in str(exc).lower()
+            for tok in ("name or service not known", "temporary failure in name resolution", "nodename nor servname")
+        )
+        if is_dns_err:
+            doh_res = _probe_health_via_doh(url, headers, timeout)
+            if doh_res is not None:
+                return doh_res
         return 0, None, str(exc)
 
 
