@@ -1113,7 +1113,7 @@ function applyLive(le){
     else if(e.kind==='vlm'){
       const art=(e.artifacts||[])[0],i=DATA.events.findIndex(x=>x.provisional&&x.track===e.track&&x.art===art);
       const clipRef=e.task||e.seq;
-      const clipUrl=(S.jobId&&clipRef!=null&&e.decision==='ANOMALY')?`/api/jobs/${S.jobId}/alerts/${encodeURIComponent(clipRef)}/clip`:null;
+      const clipUrl=(S.jobId&&clipRef!=null&&(e.decision==='ANOMALY'||e.decision==='CANDIDATE'))?`/api/jobs/${S.jobId}/alerts/${encodeURIComponent(clipRef)}/clip`:null;
       const row={id:'v'+e.seq,seq:e.seq,task:e.task||null,track:e.track,art,start:e.start_s!=null?e.start_s:(i>=0?DATA.events[i].start:S.t),end:e.end_s!=null?e.end_s:S.t,
         behavior:e.decision==='ANOMALY'?(e.behavior||'touching'):e.decision==='CANDIDATE'?'uncertain':'normal',decision:e.decision,conf:e.confidence,
         reason:e.evidence||(e.decision==='NORMAL'?'No anomalous behavior detected.':e.decision==='ANOMALY'?'Anomalous behavior detected.':'Uncertain behavior, needs review.'),
@@ -2234,7 +2234,7 @@ if(_jl)_jl.onclick=async e=>{
 function closeAlertClipModal(){
   const modal=$('#clipModal');if(!modal||modal.hidden)return;
   const v=$('#clipModalVideo');
-  if(v){v.pause();v.onerror=null;v.onloadeddata=null;v.removeAttribute('src');v.load()}
+  if(v){v.pause();v.onerror=null;v.onloadeddata=null;const u=v.src;v.removeAttribute('src');if(u&&u.startsWith('blob:'))URL.revokeObjectURL(u);v.load()}
   modal.hidden=true;
 }
 async function openAlertClipModal(ev){
@@ -2249,10 +2249,12 @@ async function openAlertClipModal(ev){
     reason.textContent=r;reason.hidden=!r;
   }
   msg.hidden=false;msg.textContent='Loading alert clip…';
-  v.hidden=true;v.onerror=null;v.onloadeddata=null;v.removeAttribute('src');
+  v.hidden=true;v.onerror=null;v.onloadeddata=null;const oldU=v.src;v.removeAttribute('src');
+  if(oldU&&oldU.startsWith('blob:'))URL.revokeObjectURL(oldU);
   modal.hidden=false;
 
-  const rawPath=ev.clipUrl||((S.jobId&&(ev.task||ev.seq!=null))?`/api/jobs/${S.jobId}/alerts/${encodeURIComponent(ev.task||ev.seq)}/clip`:null);
+  const ref=ev.task||(ev.seq!=null?ev.seq:ev.id);
+  const rawPath=ev.clipUrl||((S.jobId&&ref!=null)?`/api/jobs/${S.jobId}/alerts/${encodeURIComponent(ref)}/clip`:null);
   if(!rawPath){
     msg.textContent='No video clip was exported for this alert.';
     return;
@@ -2261,20 +2263,46 @@ async function openAlertClipModal(ev){
   try{clipSrc=await API.mediaUrl(rawPath)}catch{}
   if(modal.hidden)return;
 
-  let retried=false;
+  let retried=false,blobTried=false;
   v.onloadeddata=()=>{if(!modal.hidden){msg.hidden=true;v.hidden=false;v.play().catch(()=>{})}};
   v.onerror=async()=>{
     if(modal.hidden)return;
-    if(!retried){
-      retried=true;
-      msg.hidden=false;msg.textContent='Preparing alert clip…';v.hidden=true;
-      await sleep(900);
-      if(modal.hidden)return;
-      let retrySrc=rawPath;
-      try{retrySrc=await API.mediaUrl(rawPath)}catch{}
-      const sep=retrySrc.includes('?')?'&':'?';
-      v.src=retrySrc+sep+'_t='+Date.now();
-      return;
+    if(!blobTried){
+      blobTried=true;
+      try{
+        const r=await API.f(rawPath);
+        if(modal.hidden)return;
+        const b=await r.blob();
+        if(modal.hidden)return;
+        const bu=URL.createObjectURL(b);
+        v.src=bu;
+        return;
+      }catch(err){
+        if(modal.hidden)return;
+        const detail=(err&&err.message)||'';
+        if(!retried){
+          retried=true;
+          msg.hidden=false;msg.textContent='Preparing alert clip…';v.hidden=true;
+          await sleep(900);
+          if(modal.hidden)return;
+          try{
+            const r2=await API.f(rawPath);
+            if(modal.hidden)return;
+            const b2=await r2.blob();
+            if(modal.hidden)return;
+            v.src=URL.createObjectURL(b2);
+            return;
+          }catch(err2){
+            if(modal.hidden)return;
+            v.hidden=true;msg.hidden=false;
+            msg.textContent=((err2&&err2.message)||detail||'Alert video clip is unavailable or still encoding.');
+            return;
+          }
+        }
+        v.hidden=true;msg.hidden=false;
+        msg.textContent=detail||'Alert video clip is unavailable or still encoding.';
+        return;
+      }
     }
     v.hidden=true;msg.hidden=false;
     msg.textContent='Alert video clip is unavailable or still encoding.';

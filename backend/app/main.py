@@ -663,6 +663,112 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 return res
         return {"meta": None, "status": None, "events": [], "job": job.get("status")}
 
+    async def _slice_alert_clip_from_video(
+        job_id: str,
+        job: dict[str, Any],
+        alert_ref: str,
+        matched: dict[str, Any] | None,
+    ) -> str | None:
+        """On-demand H.264 clip fallback using ffmpeg when GPU worker didn't pre-export clip.mp4."""
+        ffmpeg_exe = shutil.which("ffmpeg")
+        if not ffmpeg_exe:
+            return None
+
+        key = job.get("key")
+        task_name = matched.get("task") if matched else None
+        start_s = matched.get("start_s") if matched else None
+        end_s = matched.get("end_s") if matched else None
+
+        if (start_s is None or end_s is None) and artifacts.exists(f"jobs/{job_id}/result.json"):
+            try:
+                res = json.loads(artifacts.get_bytes(f"jobs/{job_id}/result.json").decode("utf-8"))
+                for idx, ev in enumerate(res.get("events") or []):
+                    ev_id_str = str(ev.get("event_id") if ev.get("event_id") is not None else "")
+                    norm_ev_id = str(ev.get("event_id") or f"e{idx + 1}")
+                    ev_task = str(ev.get("task") or "")
+                    if alert_ref in (ev_id_str, norm_ev_id, ev_task) or (task_name and ev_task == task_name):
+                        task_name = task_name or ev_task or None
+                        start_s = ev.get("start_time_s", ev.get("start_s"))
+                        end_s = ev.get("end_time_s", ev.get("end_s"))
+                        break
+            except Exception:  # noqa: BLE001
+                pass
+
+        if start_s is None and end_s is None:
+            return None
+        s_val = float(start_s if start_s is not None else end_s)
+        e_val = float(end_s if end_s is not None else start_s)
+        if e_val < s_val:
+            s_val, e_val = e_val, s_val
+        t0 = max(0.0, s_val - 0.5)
+        dur = max(1.5, min(30.0, (e_val - s_val) + 1.0))
+
+        cache_key = (
+            f"jobs/{job_id}/files/{key}/vlm_inputs/{task_name}/clip.mp4"
+            if (key and task_name)
+            else f"jobs/{job_id}/alerts/{alert_ref}/clip.mp4"
+        )
+        if artifacts.exists(cache_key):
+            return cache_key
+
+        src_key = None
+        for cand_vid in (f"jobs/{job_id}/live.mp4", job.get("upload_key")):
+            if cand_vid and artifacts.exists(cand_vid):
+                src_key = cand_vid
+                break
+        if not src_key:
+            return None
+
+        local_src = artifacts.local_path(src_key)
+        with tempfile.TemporaryDirectory(prefix="ef_clip_") as td:
+            td_p = Path(td)
+            if local_src is None or not local_src.is_file():
+                in_path = td_p / "input.mp4"
+                in_path.write_bytes(artifacts.get_bytes(src_key))
+            else:
+                in_path = local_src
+            out_path = td_p / "clip.mp4"
+            cmd = [
+                ffmpeg_exe,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-ss",
+                f"{t0:.3f}",
+                "-i",
+                str(in_path),
+                "-t",
+                f"{dur:.3f}",
+                "-an",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+                "-y",
+                str(out_path),
+            ]
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                await asyncio.wait_for(proc.communicate(), timeout=20.0)
+            except asyncio.TimeoutError:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    await proc.wait()
+                return None
+            if proc.returncode != 0 or not out_path.is_file() or out_path.stat().st_size == 0:
+                return None
+            artifacts.put_bytes(cache_key, out_path.read_bytes(), content_type="video/mp4")
+        return cache_key
+
     async def _serve_alert_media(
         job_id: str, alert_ref: str, filename: str, media_type: str
     ) -> Response:
@@ -703,6 +809,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     if str(matched["clip_url"]).startswith(prefix):
                         rel = str(matched["clip_url"])[len(prefix) :]
                         cands.append(f"jobs/{job_id}/files/{rel}")
+            cands.append(f"jobs/{job_id}/alerts/{alert_ref}/{filename}")
             for cand in cands:
                 if artifacts.exists(cand):
                     return _serve_artifact(
@@ -713,6 +820,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if k.endswith(suffix):
                     return _serve_artifact(
                         k, media_type=media_type, headers={"Cache-Control": "no-store"}
+                    )
+            if filename == "clip.mp4":
+                sliced_key = await _slice_alert_clip_from_video(job_id, job, alert_ref, matched)
+                if sliced_key and artifacts.exists(sliced_key):
+                    return _serve_artifact(
+                        sliced_key, media_type=media_type, headers={"Cache-Control": "no-store"}
                     )
             raise HTTPException(404, f"Không tìm thấy {filename} cho cảnh báo này")
 

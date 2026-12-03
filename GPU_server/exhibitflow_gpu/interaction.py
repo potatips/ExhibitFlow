@@ -488,6 +488,7 @@ def prepare_task_for_vlm(ctx, g, async_export=False):
         video_key=ctx.key,
         segment=g['name'],
         tid=g['tid'],
+        artifact_ids=list(g['artifact_ids']),
         images=[],
         times=[],
         has_before=has_before,
@@ -504,8 +505,7 @@ def prepare_task_for_vlm(ctx, g, async_export=False):
         task.update(exported)
 
     export_clips = bool(getattr(ctx, 'rt', {}).get('export_alert_clips', True))
-    is_null_vlm = bool(getattr(getattr(ctx, 'vlm', None), 'is_null', False))
-    if export_clips and not is_null_vlm and hasattr(ctx, 'pending_clips') and hasattr(ctx, 'store'):
+    if export_clips and hasattr(ctx, 'pending_clips') and hasattr(ctx, 'store'):
         clip_frames = []
         for fi in range(ws, we + 1):
             img = ctx.store.get(fi)
@@ -1417,6 +1417,8 @@ class OnlineInteraction:
         g['t_emit'] = task['t_emit']
         g['emit_frame'] = self.ctx.last_frame
         self.ctx.vlm.submit(task, self.ctx.on_vlm_result)
+        if bool(getattr(getattr(self.ctx, 'vlm', None), 'is_null', False)) and hasattr(self.ctx, 'export_null_vlm_clip'):
+            self.ctx.export_null_vlm_clip(task)
 
     def flush(self, last_idx):
         if last_idx is None or last_idx < 0:

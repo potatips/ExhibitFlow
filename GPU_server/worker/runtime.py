@@ -639,7 +639,7 @@ class RealRuntime:
                     "track": a["track_id"],
                     "artifact": art_ids[0] if art_ids else None,
                     "artifacts": art_ids,
-                    "decision": "ANOMALY",
+                    "decision": a.get("decision") or "ANOMALY",
                     "behavior": a["behavior"],
                     "confidence": a["confidence"],
                     "evidence": a.get("evidence") or "",

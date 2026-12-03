@@ -409,6 +409,7 @@ class VideoRun:
         self.writer = None
         self.pending_clips = {}
         self.pending_clips_lock = threading.Lock()
+        self._clip_exec = None
 
     def pause_overlap(self, a, b):
         """Tổng thời gian dừng chờ VLM nằm trong khoảng [a, b] (perf_counter) - trừ ra khi tính FPS / latency."""
@@ -519,6 +520,39 @@ class VideoRun:
                 tmp_mp4.replace(out_mp4)
                 return out_mp4
             return None
+
+    def export_null_vlm_clip(self, task):
+        """Export alert clip asynchronously when VLM is disabled (tracking / tracking_seg modes)."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        with self.pending_clips_lock:
+            clip_snap = self.pending_clips.pop(task['task_id'], None)
+            if clip_snap is not None and self._clip_exec is None:
+                self._clip_exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix='clip-export')
+            exec_pool = self._clip_exec
+        if clip_snap is None or exec_pool is None:
+            return
+
+        def _work():
+            try:
+                self._export_alert_clip(clip_snap, 'CANDIDATE', 'uncertain')
+            except Exception:
+                pass
+            hook = self.rt.get('alert_hook')
+            if hook is not None:
+                try:
+                    hook(self, task, {'parsed': {}, 'decision': 'CANDIDATE', 't_done': time.perf_counter()},
+                         'uncertain', None)
+                except Exception:
+                    pass
+
+        exec_pool.submit(_work)
+
+    def drain_clips(self):
+        with self.pending_clips_lock:
+            exec_pool, self._clip_exec = self._clip_exec, None
+        if exec_pool is not None:
+            exec_pool.shutdown(wait=True)
 
     # ---- callback từ VLMWorker (thread VLM) ----
     def on_vlm_result(self, task, rec):
@@ -825,6 +859,7 @@ def run_video(exp, key, d, M, vlm, art, mode='parallel', rt=None):
     ctx.wall_with_vlm_s = ctx.t_all_done - t0
     ctx.stage_busy = {st.sname: st.busy_s for st in stages}
     ctx.gpu_peak_gb = {f'cuda:{i}': peak_mem_gb(i) for i in range(settings.N_GPU)}
+    ctx.drain_clips()
     if ctx.writer is not None:
         ctx.writer.release()
         ctx.live_video = encode_browser_mp4(ctx.live_tmp, ctx.dir / 'live.mp4')

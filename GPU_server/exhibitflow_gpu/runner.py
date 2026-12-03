@@ -497,15 +497,18 @@ class PipelineRunner:
         else:
             start_s = max(0.0, round(st.frame_idx / fps_val - 3.0, 2))
             end_s = round(st.frame_idx / fps_val, 2)
+        decision = str(rec.get('decision') or 'ANOMALY').upper()
+        conf_val = None if conf is None else round(float(conf), 2)
         st.add_alert(dict(time=time.strftime('%H:%M:%S'), video_time=round(st.frame_idx / fps_val, 1),
                           start_s=start_s, end_s=end_s, segment=seg,
                           clip_path=str(clip_path) if (clip_path is not None and clip_path.is_file()) else None,
                           sheet_path=str(sheet_path) if (sheet_path is not None and sheet_path.is_file()) else None,
-                          camera=ctx.key, track_id=tid, artifact_ids=art_ids, behavior=behavior,
-                          confidence=round(float(conf or 0), 2), severity=SEVERITY.get(behavior, 'low'),
+                          camera=ctx.key, track_id=tid, artifact_ids=art_ids, decision=decision,
+                          behavior=behavior, confidence=conf_val, severity=SEVERITY.get(behavior, 'low'),
                           evidence=parsed.get('evidence') or '', person_img=files.get('person'),
                           artifact_img=files.get('artifact')))
-        st.log(f'ALERT {behavior.upper()} — người ID {tid}, hiện vật {art_ids} ({conf})')
+        tag = f'CANDIDATE ({behavior})' if decision == 'CANDIDATE' else f'ALERT {behavior.upper()}'
+        st.log(f'{tag} — người ID {tid}, hiện vật {art_ids} ({conf})')
 
     @staticmethod
     def _crop(img, x1, y1, x2, y2, pad=0.12):
