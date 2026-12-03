@@ -274,6 +274,29 @@ PARAMS: list[Param] = [
         min=0.0, max=1.0, step=0.05,
     ),
     _p(
+        'person_filter_artwork_filter', 'RT.person_filter.artwork_filter', 'bool', 'person_filter',
+        'Loại track tĩnh trùng mask artwork',
+        'Bật: loại box người đứng yên trùng khớp mask tranh/tượng tĩnh (khắc phục nhận nhầm chân dung/tượng thành người).',
+    ),
+    _p(
+        'person_filter_artwork_min_box_overlap', 'RT.person_filter.artwork_min_box_overlap', 'float', 'person_filter',
+        'Tỷ lệ bbox nằm trong mask artwork',
+        'Tăng → chỉ loại khi box người khớp sát bên trong mask artwork. Giảm → loại mạnh hơn với box lệch biên mask.',
+        min=0.1, max=1.0, step=0.05,
+    ),
+    _p(
+        'person_filter_artwork_min_mask_coverage', 'RT.person_filter.artwork_min_mask_coverage', 'float', 'person_filter',
+        'Tỷ lệ mask artwork bị bbox che phủ',
+        'Tăng → tránh loại nhầm khách đứng trước bức tranh lớn. Giảm → chấp nhận khớp với mask artwork rộng hơn box.',
+        min=0.1, max=1.0, step=0.05,
+    ),
+    _p(
+        'person_filter_artwork_max_disp', 'RT.person_filter.artwork_max_disp', 'float', 'person_filter',
+        'Độ dịch chuyển tối đa coi là tĩnh (theo chiều cao)',
+        'Giới hạn dịch chuyển chuẩn hóa từ vị trí xuất hiện đầu tiên; vượt ngưỡng này track được coi là người thật đang di chuyển.',
+        min=0.02, max=0.8, step=0.02,
+    ),
+    _p(
         'artifact_person_min_score', 'RT.artifact_person_min_score', 'float', 'person_filter',
         'Ngưỡng loại người khỏi mask hiện vật',
         'Tăng → ít loại nhầm tượng thành người lúc segment, nhưng người đứng chắn dễ bị giữ thành mask. Giảm → lọc người gắt hơn khi segment.',

@@ -589,7 +589,8 @@ def _stage_fns(ctx):
 
     def track(p):
         tracks = M.tracker.update(p.dets, p.work, native=p.native, S=S)
-        p.tracks = ctx.person_filter.filter_pre_pose(tracks, frame_idx=p.idx)
+        tracks = ctx.person_filter.filter_pre_pose(tracks, frame_idx=p.idx)
+        p.tracks = ctx.person_filter.filter_static_artwork(tracks, scene=ctx.scene_at(p.idx), frame_idx=p.idx)
 
     gate = ctx.rt.get('pose_gate_norm_dist')
     hand_gate = ctx.rt.get('hand_gate_norm_dist', 0.85)

@@ -85,6 +85,12 @@ RT = dict(
         min_valid_kpts=5,
         pose_min_valid_frac=0.5,
         pose_window=10,
+        artwork_filter=True,
+        artwork_min_box_overlap=0.55,
+        artwork_min_mask_coverage=0.45,
+        artwork_min_static_frames=3,
+        artwork_max_disp=0.15,
+        artwork_labels=('painting', 'artwork', 'wall art', 'picture frame', 'statue', 'sculpture', 'bust', 'portrait'),
     ),
     seg_ref_default='auto',
     seg_multi_frame=dict(

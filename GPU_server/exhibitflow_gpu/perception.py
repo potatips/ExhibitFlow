@@ -1552,6 +1552,40 @@ def count_valid_keypoints(rec, conf_thr=None):
     return sum(1 for c in kc if float(c) >= thr)
 
 
+_DEFAULT_ARTWORK_LABELS = ('painting', 'artwork', 'wall art', 'picture frame', 'statue', 'sculpture', 'bust', 'portrait')
+
+
+def _is_artwork_label(label, keywords=None):
+    """Kiểm tra nhãn hiện vật có thuộc nhóm tranh/ảnh/tượng tĩnh hay không."""
+    text = str(label or '').strip().lower()
+    if not text:
+        return False
+    kws = _DEFAULT_ARTWORK_LABELS if keywords is None else keywords
+    return any(str(kw).lower() in text for kw in kws)
+
+
+def _box_mask_overlap(box, mask):
+    """Trả (box_in_mask, mask_in_box) giữa bbox [x1,y1,x2,y2] và mask bool (H, W)."""
+    if box is None or len(box) < 4 or mask is None:
+        return 0.0, 0.0
+    H, W = mask.shape[:2]
+    x1, y1, x2, y2 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+    bw, bh = x2 - x1, y2 - y1
+    if bw <= 0.0 or bh <= 0.0 or H <= 0 or W <= 0:
+        return 0.0, 0.0
+    xa, ya = max(0, int(x1)), max(0, int(y1))
+    xb, yb = min(W, int(math.ceil(x2))), min(H, int(math.ceil(y2)))
+    if xb <= xa or yb <= ya:
+        return 0.0, 0.0
+    inter = int(mask[ya:yb, xa:xb].sum())
+    if inter <= 0:
+        return 0.0, 0.0
+    mask_area = int(mask.sum())
+    if mask_area <= 0:
+        return 0.0, 0.0
+    return inter / (bw * bh), inter / float(mask_area)
+
+
 class PersonTrackFilter:
     """Bộ lọc track/box giả sau tracker (không ảnh hưởng đầu vào conf=0.01 của ByteTrack)."""
 
@@ -1562,12 +1596,14 @@ class PersonTrackFilter:
         self._hits = {}
         self._last_seen = {}
         self._pose_hist = {}
+        self._art_state = {}
         self._step = -1
 
     def reset(self):
         self._hits.clear()
         self._last_seen.clear()
         self._pose_hist.clear()
+        self._art_state.clear()
         self._step = -1
 
     def _cfg(self):
@@ -1588,6 +1624,29 @@ class PersonTrackFilter:
             self._last_seen.pop(tid, None)
             self._hits.pop(tid, None)
             self._pose_hist.pop(tid, None)
+            self._art_state.pop(tid, None)
+
+    def _record_motion(self, tid, box, fidx, max_disp):
+        """Ghi nhận độ dịch chuyển chuẩn hóa theo chiều cao box để phân biệt track tĩnh vs người di chuyển."""
+        if box is None or len(box) < 4:
+            return None
+        cx = 0.5 * (float(box[0]) + float(box[2]))
+        cy = 0.5 * (float(box[1]) + float(box[3]))
+        h = max(float(box[3]) - float(box[1]), 1.0)
+        st = self._art_state.get(tid)
+        if st is None:
+            st = {'anchor': (cx, cy, h), 'frames': 1, 'moving': False, 'last_f': fidx}
+            self._art_state[tid] = st
+            return st
+        if st['last_f'] == fidx:
+            return st
+        ax, ay, ah = st['anchor']
+        disp = math.hypot(cx - ax, cy - ay) / max(ah, h, 1.0)
+        if disp > float(max_disp):
+            st['moving'] = True
+        st['frames'] += 1
+        st['last_f'] = fidx
+        return st
 
     def filter_pre_pose(self, tracks, frame_idx=None, work_width=None):
         """Lọc trước khi chạy pose: score, diện tích 960px, tỷ lệ w/h và min_hits."""
@@ -1601,6 +1660,7 @@ class PersonTrackFilter:
             self.work_width if self.work_width is not None else CFG.get('width', 960)
         )
         min_hits = max(1, int(cfg.get('min_hits', 3)))
+        max_disp = float(cfg.get('artwork_max_disp', 0.15))
         kept = []
         pred_min_score = cfg.get('predicted_min_score', 0.05)
         for rec in tracks:
@@ -1616,11 +1676,68 @@ class PersonTrackFilter:
                 continue
             if not check_person_box(rec, cfg=cfg, work_width=w_ref):
                 continue
+            self._record_motion(tid, rec.get('box'), fidx, max_disp)
             hits = self._hits.get(tid, 0) + 1
             self._hits[tid] = hits
             if hits >= min_hits:
                 kept.append(rec)
         self._prune(fidx)
+        return kept
+
+    def filter_static_artwork(self, tracks, scene=None, frame_idx=None):
+        """Loại track tĩnh nằm trùng khớp mask hiện vật nhóm artwork/tranh/tượng."""
+        cfg = self._cfg()
+        if not cfg.get('enabled', True) or not cfg.get('artwork_filter', True):
+            return list(tracks or [])
+        if not tracks or not scene:
+            return list(tracks or [])
+        artifacts = scene.get('artifacts') or []
+        masks = scene.get('masks') or {}
+        if not artifacts or not masks:
+            return list(tracks)
+        keywords = cfg.get('artwork_labels', _DEFAULT_ARTWORK_LABELS)
+        art_items = []
+        for art in artifacts:
+            if not _is_artwork_label(art.get('label'), keywords):
+                continue
+            mask = masks.get(art.get('id'))
+            if mask is None:
+                continue
+            art_items.append((art.get('box'), mask))
+        if not art_items:
+            return list(tracks)
+
+        if frame_idx is not None:
+            fidx = int(frame_idx)
+        elif self._hits:
+            fidx = max(0, self._step)
+        else:
+            fidx = self._next_frame(None)
+
+        min_box_ov = float(cfg.get('artwork_min_box_overlap', 0.55))
+        min_mask_cov = float(cfg.get('artwork_min_mask_coverage', 0.45))
+        min_static = max(1, int(cfg.get('artwork_min_static_frames', 3)))
+        max_disp = float(cfg.get('artwork_max_disp', 0.15))
+
+        kept = []
+        for rec in tracks:
+            tid = int(rec['id'])
+            box = rec.get('box')
+            st = self._record_motion(tid, box, fidx, max_disp)
+            if st is not None and not st['moving'] and st['frames'] >= min_static and box is not None and len(box) >= 4:
+                x1, y1, x2, y2 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+                matched = False
+                for abox, mask in art_items:
+                    if abox is not None and len(abox) >= 4:
+                        if x2 <= float(abox[0]) or x1 >= float(abox[2]) or y2 <= float(abox[1]) or y1 >= float(abox[3]):
+                            continue
+                    box_in_mask, mask_in_box = _box_mask_overlap(box, mask)
+                    if box_in_mask >= min_box_ov and mask_in_box >= min_mask_cov:
+                        matched = True
+                        break
+                if matched:
+                    continue
+            kept.append(rec)
         return kept
 
     def filter_post_pose(self, tracks, posed_ids=None, frame_idx=None):
