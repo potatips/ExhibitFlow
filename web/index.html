@@ -92,7 +92,7 @@
   <!-- Unified overview KPI strip -->
   <div class="kpis" id="kpis" aria-label="Analysis session metrics"></div>
 
-  <!-- Synchronized Monitoring Deck: Video & 2D Floorplan -->
+  <!-- Primary Monitoring Deck: Full-Width Video Analysis -->
   <div class="obs-deck grid">
     <div class="col obs-pane obs-video">
       <div class="pane-head">
@@ -196,44 +196,37 @@
         <span style="--c:var(--norm)">Normal</span>
       </div>
     </div>
-
-    <div class="col obs-pane obs-map">
-      <div class="obs-map-inner">
-        <div class="pane-head">
-          <div class="pane-title-group">
-            <h2>2D Floorplan Map</h2>
-          </div>
-          <span class="count-pill" id="mapCount">0 visitors</span>
-        </div>
-
-        <div class="mapwrap">
-          <canvas id="map"></canvas>
-          <div class="mapnote" id="mapNote" hidden>No 2D floorplan data available for this result.</div>
-        </div>
-
-        <div class="mapfoot">
-          <span class="vstat" id="mapInfo"></span>
-        </div>
-
-        <div class="map-legend-bar">
-          <div class="legend">
-            <span style="--c:var(--ok)">Visitor</span>
-            <span style="--c:var(--touch)">Contact</span>
-            <span style="--c:var(--steal)">Alert</span>
-            <span style="--c:var(--art)">Exhibit</span>
-          </div>
-        </div>
-      </div>
-    </div>
   </div>
 
   <!-- Spatial Analytics -->
   <div class="sec-head">
     <h2>Spatial Analytics</h2>
-    <p>Dominant movement flows and visitor concentration density across the floorplan</p>
+    <p>Live 2D floorplan positions, dominant movement flows, and visitor concentration density</p>
   </div>
 
   <section class="mappanels" id="mapPanels">
+    <div class="card sheet obs-map" id="panel-mapLive">
+      <div class="panel-head">
+        <h3>2D Floorplan Map</h3>
+        <span class="count-pill" id="mapCount">0 visitors</span>
+      </div>
+      <div class="mapwrap">
+        <canvas id="map"></canvas>
+        <div class="mapnote" id="mapNote" hidden>No 2D floorplan data available for this result.</div>
+      </div>
+      <div class="mapfoot">
+        <span class="vstat" id="mapInfo"></span>
+      </div>
+      <div class="map-legend-bar">
+        <div class="legend">
+          <span style="--c:var(--ok)">Visitor</span>
+          <span style="--c:var(--touch)">Contact</span>
+          <span style="--c:var(--steal)">Alert</span>
+          <span style="--c:var(--art)">Exhibit</span>
+        </div>
+      </div>
+    </div>
+
     <div class="card sheet" id="panel-mapFlow">
       <div class="panel-head">
         <h3>Movement Flow</h3>

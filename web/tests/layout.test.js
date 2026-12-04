@@ -40,3 +40,32 @@ test("single-video map draws clean base without artifact squares or captions on 
   assert.match(panelMatch[1], /if\(S\.mapTab==='heat'\)\{drawRealHeat\(c,t\);return true\}/);
   assert.match(panelMatch[1], /if\(S\.mapTab==='bottleneck'\|\|S\.mapTab==='flow'\|\|S\.mapTab==='deadzone'\)\{drawRealOverlay\(c,S\.mapTab,t\);return true\}/);
 });
+
+test("video panel spans full width in .obs-deck and 2D Floorplan Map sits in 3-column Spatial Analytics", () => {
+  const html = fs.readFileSync(path.join(__dirname, "..", "index.html"), "utf8");
+  const css = fs.readFileSync(path.join(__dirname, "..", "css", "style.css"), "utf8");
+
+  const deckMatch = html.match(/<div class=["']obs-deck grid["'][^>]*>([\s\S]*?)<!--\s*Spatial Analytics\s*-->/);
+  assert.ok(deckMatch, "Expected .obs-deck block before Spatial Analytics");
+  assert.match(deckMatch[1], /class=["'][^"']*\bobs-video\b[^"']*["']/);
+  assert.doesNotMatch(deckMatch[1], /id=["']map["']|2D Floorplan Map/);
+
+  const mapPanelsMatch = html.match(/<section class=["']mappanels["'][^>]*id=["']mapPanels["'][^>]*>([\s\S]*?)<\/section>/);
+  assert.ok(mapPanelsMatch, "Expected <section class='mappanels' id='mapPanels'>");
+  const panels = mapPanelsMatch[1];
+
+  const idxLive = panels.indexOf('id="panel-mapLive"');
+  const idxFlow = panels.indexOf('id="panel-mapFlow"');
+  const idxHeat = panels.indexOf('id="panel-mapHeat"');
+  assert.ok(idxLive !== -1 && idxFlow !== -1 && idxHeat !== -1, "Expected all 3 spatial panels inside #mapPanels");
+  assert.ok(idxLive < idxFlow && idxFlow < idxHeat, "Expected order: 2D Floorplan Map, Movement Flow, Heatmap");
+  assert.match(panels, /<canvas id=["']map["']><\/canvas>/);
+  assert.match(panels, /id=["']mapCount["']/);
+  assert.match(panels, /id=["']mapNote["']/);
+  assert.match(panels, /id=["']mapInfo["']/);
+
+  assert.match(css, /\.obs-deck\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/s);
+  assert.match(css, /\.stage-wrap\s*\{[^}]*max-height:\s*min\(70vh,\s*760px\)/s);
+  assert.match(css, /\.mappanels\s*\{[^}]*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)/s);
+});
+
