@@ -34,7 +34,10 @@ test("app.js wires realtime GPU preview, CLI-dependent VLM mode, and popup alert
   const js = fs.readFileSync(path.join(__dirname, "..", "js", "app.js"), "utf8");
   assert.match(js, /function effectiveRealtimeMode\(\)/);
   assert.match(js, /API\._gpuCliMode==='tracking'\?'tracking':'tracking_seg'/);
+  assert.match(js, /async wsUrl\(/);
+  assert.match(js, /async function connectLiveWebSocket\(/);
   assert.match(js, /async function runRealtimePreview\(/);
+  assert.match(js, /\/api\/realtime\/preview\/ws\?source=/);
   assert.match(js, /\/api\/realtime\/preview\/stream\?source=/);
   assert.match(js, /async function openAlertClipModal\(/);
   assert.match(js, /function closeAlertClipModal\(/);

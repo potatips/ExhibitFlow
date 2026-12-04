@@ -194,11 +194,14 @@ def build_tunnel_command(
     public_url: str = "",
 ) -> list[str]:
     """Construct the cloudflared CLI command for quick or named tunnels."""
+    proto = (os.environ.get("CLOUDFLARED_PROTOCOL") or "").strip()
+    proto_args = ["--protocol", proto] if proto else []
     if mode == "quick":
         return [
             exe,
             "tunnel",
             "--no-autoupdate",
+            *proto_args,
             "--url",
             f"http://127.0.0.1:{port}",
         ]
@@ -217,6 +220,7 @@ def build_tunnel_command(
             exe,
             "tunnel",
             "--no-autoupdate",
+            *proto_args,
             "run",
             "--token",
             tok,

@@ -19,7 +19,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 import psutil
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -654,6 +654,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def live_stream(job_id: str) -> StreamingResponse:
         return await _live_stream_response(job_id, is_site=False)
 
+    @app.websocket("/api/jobs/{job_id}/live/ws")
+    async def live_ws(ws: WebSocket, job_id: str, st: str | None = None) -> None:
+        await _serve_job_live_ws(ws, job_id, is_site=False, st=st)
+
     @app.get("/api/jobs/{job_id}/live/events", dependencies=hdr_auth)
     async def live_events(job_id: str, after: int = 0) -> dict[str, Any]:
         job = _get_job_or_404(job_id)
@@ -957,11 +961,152 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             + b"\r\n"
         )
 
-    @app.get("/api/realtime/preview/stream", dependencies=media_auth)
-    async def realtime_preview_stream(source: str = "") -> StreamingResponse:
-        src = (source or "").strip()
-        if not src:
-            raise HTTPException(400, "Missing camera source URL for preview")
+    class _LatestFrameSlot:
+        """Single-slot latest-frame handoff so slow transports drop stale frames."""
+
+        def __init__(self) -> None:
+            self.latest: bytes | None = None
+            self.seq: int = 0
+            self.done: bool = False
+            self.error: str = ""
+            self.ev: asyncio.Event = asyncio.Event()
+
+        def put(self, jpg: bytes) -> None:
+            self.latest = jpg
+            self.seq += 1
+            self.ev.set()
+
+        def finish(self, error: str = "") -> None:
+            self.done = True
+            if error:
+                self.error = error
+            self.ev.set()
+
+        async def wait_next(
+            self, last_seq: int, timeout: float = 15.0
+        ) -> tuple[bytes | None, int, bool]:
+            deadline = time.monotonic() + timeout
+            while self.seq == last_seq and not self.done:
+                self.ev.clear()
+                if self.seq != last_seq or self.done:
+                    break
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return None, last_seq, self.done
+                try:
+                    await asyncio.wait_for(self.ev.wait(), timeout=rem)
+                except asyncio.TimeoutError:
+                    return None, last_seq, self.done
+            return self.latest, self.seq, self.done
+
+    def _verify_ws_auth(ws: WebSocket, st: str | None) -> bool:
+        if not auth.enabled:
+            return True
+        if st and auth.verify_stream_ticket(st):
+            return True
+        auth_hdr = ws.headers.get("authorization") or ""
+        if auth_hdr.lower().startswith("bearer "):
+            tok = auth_hdr[7:].strip()
+            if tok and auth.verify_header_token(tok):
+                return True
+        x_key = (ws.headers.get("x-backend-key") or "").strip()
+        if x_key and auth.verify_header_token(x_key):
+            return True
+        return False
+
+    def _drain_stderr_bg(proc: asyncio.subprocess.Process) -> asyncio.Task[None]:
+        async def _drain() -> None:
+            if proc.stderr is None:
+                return
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                while True:
+                    chunk = await proc.stderr.read(4096)
+                    if not chunk:
+                        break
+
+        return asyncio.create_task(_drain())
+
+    def _extract_latest_jpeg(buf: bytearray) -> bytes | None:
+        """Consume all complete JPEGs currently in buf and return only the newest one."""
+        latest: bytes | None = None
+        while True:
+            soi = buf.find(b"\xff\xd8")
+            if soi < 0:
+                buf.clear()
+                break
+            if soi > 0:
+                del buf[:soi]
+            eoi = buf.find(b"\xff\xd9", 2)
+            if eoi < 0:
+                break
+            latest = bytes(buf[: eoi + 2])
+            del buf[: eoi + 2]
+        return latest
+
+    async def _serve_ws_latest_frames(
+        ws: WebSocket,
+        slot: _LatestFrameSlot,
+        stop_ev: asyncio.Event,
+    ) -> None:
+        credits = 2
+        credit_ev = asyncio.Event()
+
+        async def _recv_loop() -> None:
+            nonlocal credits
+            try:
+                while not stop_ev.is_set():
+                    msg = await ws.receive()
+                    if msg.get("type") == "websocket.disconnect":
+                        stop_ev.set()
+                        return
+                    txt = msg.get("text")
+                    if txt == "a":
+                        credits = min(2, credits + 1)
+                        credit_ev.set()
+            except (WebSocketDisconnect, RuntimeError):
+                stop_ev.set()
+            except Exception:  # noqa: BLE001
+                stop_ev.set()
+
+        recv_task = asyncio.create_task(_recv_loop())
+        last_seq = 0
+        try:
+            while not stop_ev.is_set():
+                if credits <= 0:
+                    credit_ev.clear()
+                    if credits <= 0 and not stop_ev.is_set():
+                        with contextlib.suppress(asyncio.TimeoutError):
+                            await asyncio.wait_for(credit_ev.wait(), timeout=0.6)
+                        if credits <= 0 and not stop_ev.is_set():
+                            credits = 1
+                if stop_ev.is_set():
+                    break
+                jpg, seq, done = await slot.wait_next(last_seq, timeout=15.0)
+                if stop_ev.is_set():
+                    break
+                if jpg is not None and seq != last_seq:
+                    await asyncio.wait_for(ws.send_bytes(jpg), timeout=8.0)
+                    last_seq = seq
+                    credits = max(0, credits - 1)
+                if done:
+                    break
+        except (WebSocketDisconnect, asyncio.TimeoutError, RuntimeError):
+            pass
+        finally:
+            stop_ev.set()
+            slot.finish()
+            recv_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await recv_task
+
+    async def _open_preview_source(src: str) -> tuple[
+        asyncio.subprocess.Process | None,
+        bytes | None,
+        bytearray,
+        Any,
+        bytes | None,
+        str,
+    ]:
         parsed = urlparse(src)
         scheme = (parsed.scheme or "").lower()
         allowed_schemes = {"rtsp", "rtsps", "rtmp", "rtmps", "http", "https"}
@@ -1000,6 +1145,77 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             except Exception as exc:  # noqa: BLE001
                 last_err = last_err or f"GPU Worker preview failed: {exc}"
 
+        return proc, first_jpg, buf, gpu_iter, first_gpu_chunk, last_err
+
+    async def _serve_job_live_ws(
+        ws: WebSocket, job_id: str, *, is_site: bool = False, st: str | None = None
+    ) -> None:
+        if not _verify_ws_auth(ws, st):
+            await ws.close(code=4401)
+            return
+        await ws.accept()
+        job = store.get_job(job_id)
+        if job is None or (is_site and job.get("job_type") != "site"):
+            with contextlib.suppress(Exception):
+                await ws.send_text(json.dumps({"error": "Job not found"}))
+                await ws.close(code=4404)
+            return
+
+        stop_ev = asyncio.Event()
+        slot = _LatestFrameSlot()
+
+        def _is_active() -> bool:
+            if stop_ev.is_set():
+                return False
+            cur = store.get_job(job_id)
+            return cur is not None and cur.get("status") in ("queued", "running")
+
+        async def _producer() -> None:
+            buf = bytearray()
+            try:
+                deadline = time.monotonic() + 120.0
+                while time.monotonic() < deadline and not stop_ev.is_set():
+                    cur = store.get_job(job_id)
+                    if cur is None or cur.get("status") in ("done", "error", "cancelled"):
+                        return
+                    if cur.get("status") == "running":
+                        break
+                    await asyncio.sleep(0.1)
+                async for chunk in gpu.stream_mjpeg(
+                    job_id, is_site=is_site, should_continue=_is_active
+                ):
+                    if stop_ev.is_set():
+                        return
+                    buf.extend(chunk)
+                    jpg = _extract_latest_jpeg(buf)
+                    if jpg is not None:
+                        slot.put(jpg)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                slot.finish(str(exc))
+                return
+            finally:
+                slot.finish()
+
+        prod_task = asyncio.create_task(_producer())
+        try:
+            await _serve_ws_latest_frames(ws, slot, stop_ev)
+        finally:
+            stop_ev.set()
+            prod_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await prod_task
+            with contextlib.suppress(Exception):
+                await ws.close()
+
+    @app.get("/api/realtime/preview/stream", dependencies=media_auth)
+    async def realtime_preview_stream(source: str = "") -> StreamingResponse:
+        src = (source or "").strip()
+        if not src:
+            raise HTTPException(400, "Missing camera source URL for preview")
+        proc, first_jpg, buf, gpu_iter, first_gpu_chunk, last_err = await _open_preview_source(src)
+
         if proc is None and first_gpu_chunk is None:
             raise HTTPException(
                 502,
@@ -1008,22 +1224,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         async def _stream_mjpeg():
             if proc is not None and first_jpg is not None:
+                stderr_task = _drain_stderr_bg(proc)
                 yield _mjpeg_part(first_jpg)
                 try:
                     assert proc.stdout is not None
                     while True:
-                        soi = buf.find(b"\xff\xd8")
-                        if soi >= 0:
-                            if soi > 0:
-                                del buf[:soi]
-                            eoi = buf.find(b"\xff\xd9", 2)
-                            if eoi >= 0:
-                                jpg = bytes(buf[: eoi + 2])
-                                del buf[: eoi + 2]
-                                yield _mjpeg_part(jpg)
-                                continue
-                        else:
-                            buf.clear()
+                        jpg = _extract_latest_jpeg(buf)
+                        if jpg is not None:
+                            yield _mjpeg_part(jpg)
                         try:
                             chunk = await asyncio.wait_for(proc.stdout.read(8192), timeout=15.0)
                         except asyncio.TimeoutError:
@@ -1032,6 +1240,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             break
                         buf.extend(chunk)
                 finally:
+                    stderr_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await stderr_task
                     await _terminate_subprocess(proc)
             elif gpu_iter is not None and first_gpu_chunk is not None:
                 yield first_gpu_chunk
@@ -1041,8 +1252,96 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return StreamingResponse(
             _stream_mjpeg(),
             media_type="multipart/x-mixed-replace; boundary=frame",
-            headers={"Cache-Control": "no-store, no-cache", "X-Accel-Buffering": "no"},
+            headers={
+                "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+                "Pragma": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
         )
+
+    @app.websocket("/api/realtime/preview/ws")
+    async def realtime_preview_ws(ws: WebSocket, source: str = "", st: str | None = None) -> None:
+        if not _verify_ws_auth(ws, st):
+            await ws.close(code=4401)
+            return
+        await ws.accept()
+        src = (source or "").strip()
+        if not src:
+            with contextlib.suppress(Exception):
+                await ws.send_text(json.dumps({"error": "Missing camera source URL for preview"}))
+                await ws.close(code=4400)
+            return
+
+        try:
+            proc, first_jpg, buf, gpu_iter, first_gpu_chunk, last_err = await _open_preview_source(src)
+        except HTTPException as exc:
+            with contextlib.suppress(Exception):
+                await ws.send_text(json.dumps({"error": str(exc.detail)}))
+                await ws.close(code=4400 if exc.status_code < 500 else 4503)
+            return
+
+        if proc is None and first_gpu_chunk is None:
+            msg = f"Cannot open camera preview ({_mask_stream_url(src)}): {last_err or 'connection failed'}"
+            with contextlib.suppress(Exception):
+                await ws.send_text(json.dumps({"error": msg}))
+                await ws.close(code=4502)
+            return
+
+        slot = _LatestFrameSlot()
+        stop_ev = asyncio.Event()
+        stderr_task: asyncio.Task[None] | None = None
+
+        async def _producer() -> None:
+            try:
+                if proc is not None and first_jpg is not None:
+                    slot.put(first_jpg)
+                    assert proc.stdout is not None
+                    while not stop_ev.is_set():
+                        jpg = _extract_latest_jpeg(buf)
+                        if jpg is not None:
+                            slot.put(jpg)
+                        try:
+                            chunk = await asyncio.wait_for(proc.stdout.read(8192), timeout=15.0)
+                        except asyncio.TimeoutError:
+                            break
+                        if not chunk:
+                            break
+                        buf.extend(chunk)
+                elif gpu_iter is not None and first_gpu_chunk is not None:
+                    gbuf = bytearray(first_gpu_chunk)
+                    jpg0 = _extract_latest_jpeg(gbuf)
+                    if jpg0 is not None:
+                        slot.put(jpg0)
+                    async for chunk in gpu_iter:
+                        if stop_ev.is_set():
+                            break
+                        gbuf.extend(chunk)
+                        jpg = _extract_latest_jpeg(gbuf)
+                        if jpg is not None:
+                            slot.put(jpg)
+            except asyncio.CancelledError:
+                raise
+            finally:
+                slot.finish()
+
+        if proc is not None:
+            stderr_task = _drain_stderr_bg(proc)
+        prod_task = asyncio.create_task(_producer())
+        try:
+            await _serve_ws_latest_frames(ws, slot, stop_ev)
+        finally:
+            stop_ev.set()
+            prod_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await prod_task
+            if stderr_task is not None:
+                stderr_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await stderr_task
+            if proc is not None:
+                await _terminate_subprocess(proc)
+            with contextlib.suppress(Exception):
+                await ws.close()
 
     # ---- Synced Single-Cam Replay Artifacts ----
     @app.get("/api/jobs/{job_id}/result", dependencies=hdr_auth)
@@ -1407,6 +1706,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if job.get("job_type") != "site":
             raise HTTPException(404, "Không tìm thấy site-job này")
         return await _live_stream_response(job_id, is_site=True)
+
+    @app.websocket("/api/site-jobs/{job_id}/live/ws")
+    async def site_live_ws(ws: WebSocket, job_id: str, st: str | None = None) -> None:
+        await _serve_job_live_ws(ws, job_id, is_site=True, st=st)
 
     @app.get("/api/site-jobs/{job_id}/map", dependencies=media_auth)
     async def site_job_map(job_id: str) -> Response:

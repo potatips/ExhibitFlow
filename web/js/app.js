@@ -343,6 +343,16 @@ const API={
     return url+sep+'st='+encodeURIComponent(ticket);
   },
 
+  async wsUrl(path){
+    const httpUrl=await this.mediaUrl(path);
+    if(!httpUrl)return '';
+    if(httpUrl.startsWith('https://'))return 'wss://'+httpUrl.slice(8);
+    if(httpUrl.startsWith('http://'))return 'ws://'+httpUrl.slice(7);
+    const proto=(typeof location!=='undefined'&&location.protocol==='https:')?'wss://':'ws://';
+    const host=(typeof location!=='undefined'&&location.host)||'127.0.0.1';
+    return proto+host+(httpUrl.startsWith('/')?'':'/')+httpUrl;
+  },
+
   async ping(forceRefresh=false){
     const pingSeq=++this._pingSeq;
     const startGpuSeq=this._gpuSeq;
@@ -757,7 +767,7 @@ function renderTimeline(){const tl=$('#tl');tl.querySelectorAll('.seg').forEach(
   $('#occ').setAttribute('viewBox','0 0 100 100');$('#occ').innerHTML=`<polyline points="0,100 ${pts} 100,100" fill="rgba(25,35,43,.07)" stroke="rgba(25,35,43,.4)" stroke-width=".8" vector-effect="non-scaling-stroke"/>`}
 function renderAll(){renderKpis();renderAlerts();renderTimeline();renderExStats();if(typeof renderAnalytics==='function')renderAnalytics()}
 
-function hideLive(){LIVE=null;const img=$('#liveimg');img.onload=null;img.onerror=null;img.hidden=true;$('#rthud').hidden=true;const u=img.src;if(u&&u.startsWith('blob:'))URL.revokeObjectURL(u);img.removeAttribute('src')}
+function hideLive(){if(LIVE&&LIVE._wsClose){try{LIVE._wsClose()}catch{}}LIVE=null;const img=$('#liveimg');img.onload=null;img.onerror=null;img.hidden=true;$('#rthud').hidden=true;const u=img.src;if(u&&u.startsWith('blob:'))URL.revokeObjectURL(u);img.removeAttribute('src')}
 function loadData(data,videoURL,opts={}){
   hideLive();S.liveSim=false;
   DATA=data;D=data.meta.duration;derive();S.t=0;S.loaded=true;S.filter='all';
@@ -947,6 +957,70 @@ async function runDemo(){
     for(let k=0;k<subs.length;k++){if(S.cancel)return stopped();logLine('  '+subs[k]);S.progress=(i+(k+1)/subs.length)/DEMO_STEPS.length*95;renderKpis();await sleep(450)}}
   if(S.cancel)return stopped();
   S.progress=100;loadData(makeMock(dur),S.videoURL,{name:S.file?S.file.name:'Sample data'});setStatus('Completed (sample data)');logLine('Completed.')}
+async function connectLiveWebSocket(wsPath,img,opts={}){
+  const{isAlive,onFrame,onServerError,onFallback,onDisconnect}=opts;
+  if(typeof WebSocket==='undefined'){if(onFallback)onFallback();return null}
+  const url=await API.wsUrl(wsPath);
+  if(!url||(isAlive&&!isAlive())){if(onFallback&&(!isAlive||isAlive()))onFallback();return null}
+  let gotAny=false,closed=false,serverErr='',busy=false,pendingBlob=null,curBlobUrl='';
+  const ws=new WebSocket(url);
+  ws.binaryType='blob';
+  const cleanupImgs=()=>{
+    img.onload=null;img.onerror=null;
+    if(curBlobUrl){try{URL.revokeObjectURL(curBlobUrl)}catch{};curBlobUrl=''}
+  };
+  const closeFn=()=>{
+    if(closed)return;
+    closed=true;pendingBlob=null;cleanupImgs();
+    try{if(ws.readyState===0||ws.readyState===1)ws.close()}catch{}
+  };
+  const pumpNext=()=>{
+    if(closed||(isAlive&&!isAlive())){closeFn();return}
+    if(pendingBlob){const next=pendingBlob;pendingBlob=null;renderBlob(next)}
+  };
+  const renderBlob=(blob)=>{
+    if(closed||(isAlive&&!isAlive()))return;
+    if(busy){pendingBlob=blob;return}
+    busy=true;
+    const u=URL.createObjectURL(blob);
+    img.onload=()=>{
+      const prev=curBlobUrl;curBlobUrl=u;
+      if(prev&&prev!==u){try{URL.revokeObjectURL(prev)}catch{}}
+      busy=false;
+      if(closed||(isAlive&&!isAlive()))return;
+      if(!gotAny)gotAny=true;
+      if(onFrame)onFrame();
+      try{if(ws.readyState===1)ws.send('a')}catch{}
+      pumpNext();
+    };
+    img.onerror=()=>{
+      try{URL.revokeObjectURL(u)}catch{}
+      busy=false;
+      pumpNext();
+    };
+    img.src=u;
+  };
+  ws.onmessage=(ev)=>{
+    if(closed||(isAlive&&!isAlive())){closeFn();return}
+    if(typeof ev.data==='string'){
+      try{
+        const j=JSON.parse(ev.data);
+        if(j&&j.error){serverErr=j.error;if(onServerError)onServerError(serverErr)}
+      }catch{}
+      return;
+    }
+    if(ev.data instanceof Blob)renderBlob(ev.data);
+  };
+  ws.onclose=()=>{
+    if(closed||(isAlive&&!isAlive())){closeFn();return}
+    closed=true;pendingBlob=null;img.onload=null;img.onerror=null;
+    if(serverErr)return;
+    if(!gotAny){if(onFallback)onFallback()}
+    else if(onDisconnect){onDisconnect()}
+  };
+  ws.onerror=()=>{};
+  return closeFn;
+}
 async function attachLiveStream(streamPath,snapPath,isAlive){
   const img=$('#liveimg');let mjpegFailed=false,gotFrame=false,polling=false,retries=0;
   const framesPoll=async()=>{
@@ -969,24 +1043,38 @@ async function attachLiveStream(streamPath,snapPath,isAlive){
       framesPoll();
     }
   };
-  let streamUrl=await API.mediaUrl(streamPath);
-  if(!isAlive())return;
-  img.onload=()=>{if(img.naturalWidth>0){gotFrame=true;if(isAlive()&&LIVE)LIVE.hasFrame=true}};
-  img.onerror=()=>{
-    if(!isAlive()||mjpegFailed)return;
-    if(!gotFrame&&retries<2){
-      retries++;
-      setTimeout(async()=>{
-        if(!isAlive()||mjpegFailed||gotFrame)return;
-        streamUrl=await API.mediaUrl(streamPath);
-        if(isAlive()&&!mjpegFailed&&!gotFrame)img.src=streamUrl;
-      },1000);
-      return;
-    }
-    fallback();
+  const startMjpegAndPoll=async()=>{
+    let streamUrl=await API.mediaUrl(streamPath);
+    if(!isAlive())return;
+    img.onload=()=>{if(img.naturalWidth>0){gotFrame=true;if(isAlive()&&LIVE)LIVE.hasFrame=true}};
+    img.onerror=()=>{
+      if(!isAlive()||mjpegFailed)return;
+      if(!gotFrame&&retries<2){
+        retries++;
+        setTimeout(async()=>{
+          if(!isAlive()||mjpegFailed||gotFrame)return;
+          streamUrl=await API.mediaUrl(streamPath);
+          if(isAlive()&&!mjpegFailed&&!gotFrame)img.src=streamUrl;
+        },1000);
+        return;
+      }
+      fallback();
+    };
+    img.src=streamUrl;
+    setTimeout(()=>{if(!gotFrame&&isAlive())fallback()},30000);
   };
-  img.src=streamUrl;
-  setTimeout(()=>{if(!gotFrame&&isAlive())fallback()},30000);
+  const wsPath=streamPath.replace(/\/stream(\?|$)/,'/ws$1');
+  if(wsPath!==streamPath&&typeof WebSocket!=='undefined'){
+    const closer=await connectLiveWebSocket(wsPath,img,{
+      isAlive,
+      onFrame:()=>{gotFrame=true;if(isAlive()&&LIVE)LIVE.hasFrame=true},
+      onFallback:()=>{if(isAlive()&&!gotFrame)startMjpegAndPoll()},
+      onDisconnect:()=>{if(isAlive())startMjpegAndPoll()}
+    });
+    if(closer&&isAlive()&&LIVE)LIVE._wsClose=closer;
+    return;
+  }
+  await startMjpegAndPoll();
 }
 async function resolveJobVideoURL(id){
   return API.mediaUrl(`/api/jobs/${id}/video`);
@@ -1188,24 +1276,36 @@ async function runRealtimePreview(src,cam){
   };
   const previewUrl=await API.mediaUrl(`/api/realtime/preview/stream?source=${encodeURIComponent(src)}`);
   if(S.cancel||LIVE!==mine){hideLive();return stopped()}
-  img.onload=()=>{if(LIVE===mine&&img.naturalWidth>0)markConnected()};
-  img.onerror=()=>{
-    if(LIVE!==mine||fallbackActive)return;
+  const startMjpegFallback=()=>{
+    if(S.cancel||LIVE!==mine||fallbackActive)return;
     fallbackActive=true;
-    img.onload=null;img.onerror=null;img.removeAttribute('src');
-    streamMjpegViaFetch(previewUrl,img,()=>!S.cancel&&LIVE===mine,markConnected,ac.signal)
-      .then(res=>{
-        if(S.cancel||LIVE!==mine)return;
-        errDetail=res.msg||'Could not open camera preview stream.';
-        streamErr=true;
-      })
-      .catch(e=>{
-        if(S.cancel||LIVE!==mine||(e&&e.name==='AbortError'))return;
-        errDetail='Cannot reach backend for camera preview: '+((e&&e.message)||'network error');
-        streamErr=true;
-      });
+    img.onload=()=>{if(LIVE===mine&&img.naturalWidth>0)markConnected()};
+    img.onerror=()=>{
+      if(LIVE!==mine)return;
+      img.onload=null;img.onerror=null;img.removeAttribute('src');
+      streamMjpegViaFetch(previewUrl,img,()=>!S.cancel&&LIVE===mine,markConnected,ac.signal)
+        .then(res=>{
+          if(S.cancel||LIVE!==mine)return;
+          errDetail=res.msg||'Could not open camera preview stream.';
+          streamErr=true;
+        })
+        .catch(e=>{
+          if(S.cancel||LIVE!==mine||(e&&e.name==='AbortError'))return;
+          errDetail='Cannot reach backend for camera preview: '+((e&&e.message)||'network error');
+          streamErr=true;
+        });
+    };
+    img.src=previewUrl;
   };
-  img.src=previewUrl;
+  const wsCloser=await connectLiveWebSocket(`/api/realtime/preview/ws?source=${encodeURIComponent(src)}`,img,{
+    isAlive:()=>!S.cancel&&LIVE===mine,
+    onFrame:markConnected,
+    onServerError:(msg)=>{if(!S.cancel&&LIVE===mine){errDetail='Camera preview failed: '+msg;streamErr=true}},
+    onFallback:startMjpegFallback,
+    onDisconnect:()=>{if(!S.cancel&&LIVE===mine){errDetail='Camera preview stream disconnected.';streamErr=true}}
+  });
+  if(wsCloser)mine._wsClose=wsCloser;
+  if(S.cancel||LIVE!==mine){if(wsCloser)wsCloser();hideLive();return stopped()}
   const startedAt=Date.now();
   try{
     while(!S.cancel&&!streamErr&&LIVE===mine){
@@ -1215,9 +1315,10 @@ async function runRealtimePreview(src,cam){
       }
       await sleep(200);
     }
-    if(S.cancel){ac.abort();hideLive();return stopped()}
+    if(S.cancel){ac.abort();if(mine._wsClose)mine._wsClose();hideLive();return stopped()}
     if(streamErr){throw EFErr.userError(errDetail||(gotFrame?'Camera preview stream disconnected.':'Could not open camera preview stream. Check the RTSP URL and camera reachability.'))}
   }finally{
+    if(mine._wsClose)mine._wsClose();
     ac.abort();
     if(LIVE===mine)hideLive();
   }
