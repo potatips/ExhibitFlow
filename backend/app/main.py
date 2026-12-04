@@ -887,7 +887,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if rem <= 0:
                 return None
             try:
-                chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=rem)
+                chunk = await asyncio.wait_for(proc.stdout.read(8192), timeout=rem)
             except asyncio.TimeoutError:
                 return None
             if not chunk:
@@ -904,23 +904,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if transport:
             cmd += ["-rtsp_transport", transport]
         cmd += [
+            "-probesize",
+            "131072",
+            "-analyzeduration",
+            "300000",
             "-flags",
             "low_delay",
+            "-flush_packets",
+            "1",
             "-i",
             src,
             "-an",
             "-sn",
             "-dn",
             "-vf",
-            "scale='min(960,iw)':-2",
-            "-r",
-            "15",
+            "scale='min(720,iw)':-2",
             "-f",
             "image2pipe",
             "-vcodec",
             "mjpeg",
             "-q:v",
-            "6",
+            "8",
             "pipe:1",
         ]
         proc = await asyncio.create_subprocess_exec(
@@ -974,9 +978,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         last_err = ""
 
         if ffmpeg_exe:
-            transports: list[str | None] = ["tcp", None] if scheme in ("rtsp", "rtsps") else [None]
+            transports: list[str | None] = ["udp", "tcp"] if scheme in ("rtsp", "rtsps") else [None]
             for tr in transports:
-                proc, first_jpg, buf, err_txt = await _open_preview_ffmpeg(ffmpeg_exe, src, tr, timeout_s=8.0)
+                proc, first_jpg, buf, err_txt = await _open_preview_ffmpeg(ffmpeg_exe, src, tr, timeout_s=6.0)
                 if proc is not None and first_jpg is not None:
                     break
                 last_err = err_txt
@@ -1021,7 +1025,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         else:
                             buf.clear()
                         try:
-                            chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=15.0)
+                            chunk = await asyncio.wait_for(proc.stdout.read(8192), timeout=15.0)
                         except asyncio.TimeoutError:
                             break
                         if not chunk:

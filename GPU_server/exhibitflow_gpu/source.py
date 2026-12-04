@@ -10,7 +10,8 @@ import cv2
 import numpy as np
 
 STREAM_EXT = '.efstream'
-RTSP_OPTS = 'rtsp_transport;tcp|fflags;nobuffer|flags;low_delay|stimeout;8000000'
+RTSP_TRANSPORT = (os.environ.get('EF_RTSP_TRANSPORT') or 'tcp').strip().lower()
+RTSP_OPTS = f'rtsp_transport;{RTSP_TRANSPORT}|fflags;nobuffer|flags;low_delay|max_delay;500000|stimeout;8000000'
 
 PUSH = {}
 INFO = {}
