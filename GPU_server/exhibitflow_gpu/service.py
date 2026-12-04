@@ -79,7 +79,7 @@ class Engine:
             else:
                 self.stage = 'Chế độ --local (nạp từng bước khi chạy)' if self.local else 'Nạp detector + tracker'
             print('\n[nạp] model perception', flush=True)
-            self.M = SimpleNamespace(specs=copy.deepcopy(self.models), load_times={})
+            self.M = SimpleNamespace(specs=copy.deepcopy(self.models), load_times={}, detector=None)
             if 'seg' in components:
                 self.seg = SegmenterSession(self.models['segmenter'], staged=True if self.local else 'auto')
             if self.local:
@@ -111,7 +111,7 @@ class Engine:
 
     def _load_detector(self):
         M = self.M
-        if M.detector is None:
+        if getattr(M, 'detector', None) is None:
             M.detector = build('detector', self.models['detector'])
             M.load_times['detector'] = self._times(M.detector)
         return M.detector
