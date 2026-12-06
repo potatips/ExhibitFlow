@@ -1553,6 +1553,7 @@ def count_valid_keypoints(rec, conf_thr=None):
 
 
 _DEFAULT_ARTWORK_LABELS = ('painting', 'artwork', 'wall art', 'picture frame', 'statue', 'sculpture', 'bust', 'portrait')
+_DEFAULT_ARTWORK_DET_LABELS = ('painting', 'artwork', 'wall art', 'picture frame', 'portrait')
 
 
 def _is_artwork_label(label, keywords=None):
@@ -1584,6 +1585,35 @@ def _box_mask_overlap(box, mask):
     if mask_area <= 0:
         return 0.0, 0.0
     return inter / (bw * bh), inter / float(mask_area)
+
+
+def _det_inside_box(outer, inner, tol_frac=0.06):
+    """Kiểm tra bbox detector có nằm gọn trong bbox tranh/hiện vật với sai số nhỏ."""
+    ox1, oy1, ox2, oy2 = float(outer[0]), float(outer[1]), float(outer[2]), float(outer[3])
+    ix1, iy1, ix2, iy2 = float(inner[0]), float(inner[1]), float(inner[2]), float(inner[3])
+    pad_x = max(3.0, tol_frac * max(ox2 - ox1, 1.0))
+    pad_y = max(3.0, tol_frac * max(oy2 - oy1, 1.0))
+    return ix1 >= ox1 - pad_x and iy1 >= oy1 - pad_y and ix2 <= ox2 + pad_x and iy2 <= oy2 + pad_y
+
+
+def _patch_changed(frame, ref_frame, box, pixel_thr=25.0, max_diff_frac=0.25):
+    """So sánh vùng ảnh trong box giữa frame hiện tại và ref_frame (khử trôi sáng toàn cục)."""
+    H, W = frame.shape[:2]
+    xa = max(0, int(box[0]))
+    ya = max(0, int(box[1]))
+    xb = min(W, int(math.ceil(box[2])))
+    yb = min(H, int(math.ceil(box[3])))
+    if xb <= xa or yb <= ya:
+        return False
+    p_cur = frame[ya:yb, xa:xb]
+    p_ref = ref_frame[ya:yb, xa:xb]
+    if p_cur.size == 0 or p_ref.size == 0:
+        return False
+    cur = cv2.cvtColor(p_cur, cv2.COLOR_BGR2GRAY).astype(np.float32) if p_cur.ndim == 3 else p_cur.astype(np.float32)
+    ref = cv2.cvtColor(p_ref, cv2.COLOR_BGR2GRAY).astype(np.float32) if p_ref.ndim == 3 else p_ref.astype(np.float32)
+    cur -= float(cur.mean())
+    ref -= float(ref.mean())
+    return float((np.abs(cur - ref) > float(pixel_thr)).mean()) > float(max_diff_frac)
 
 
 class PersonTrackFilter:
@@ -1647,6 +1677,69 @@ class PersonTrackFilter:
         st['frames'] += 1
         st['last_f'] = fidx
         return st
+
+    def filter_dets_in_artwork(self, dets, scene=None, frame=None):
+        """Loại detection nằm gọn trong tranh/ảnh tĩnh trước khi đưa vào tracker."""
+        cfg = self._cfg()
+        if (not dets or not scene or not cfg.get('enabled', True)
+                or not cfg.get('artwork_filter', True) or not cfg.get('artwork_det_filter', True)):
+            return list(dets or [])
+        artifacts = scene.get('artifacts') or []
+        masks = scene.get('masks') or {}
+        if not artifacts or not masks:
+            return list(dets)
+        keywords = cfg.get('artwork_det_labels', _DEFAULT_ARTWORK_DET_LABELS)
+        art_items = []
+        for art in artifacts:
+            if not _is_artwork_label(art.get('label'), keywords):
+                continue
+            mask = masks.get(art.get('id'))
+            if mask is None:
+                continue
+            mask_area = int(mask.sum())
+            if mask_area <= 0:
+                continue
+            abox = art.get('box')
+            if abox is None or len(abox) < 4:
+                ys, xs = np.nonzero(mask)
+                if len(xs) == 0:
+                    continue
+                abox = [float(xs.min()), float(ys.min()), float(xs.max() + 1), float(ys.max() + 1)]
+            art_items.append((abox, mask, mask_area))
+        if not art_items:
+            return list(dets)
+
+        ref_frame = scene.get('ref_frame')
+        if frame is not None and ref_frame is not None and ref_frame.shape[:2] != frame.shape[:2]:
+            ref_frame = cv2.resize(ref_frame, (frame.shape[1], frame.shape[0]), interpolation=cv2.INTER_AREA)
+
+        min_box_ov = float(cfg.get('artwork_det_min_box_overlap', 0.75))
+        max_ref_diff = float(cfg.get('artwork_det_max_ref_diff', 0.25))
+
+        kept = []
+        for det in dets:
+            if det is None or len(det) < 4:
+                kept.append(det)
+                continue
+            drop = False
+            for abox, mask, mask_area in art_items:
+                if not _det_inside_box(abox, det):
+                    continue
+                box_in_mask, _ = _box_mask_overlap(det, mask)
+                if box_in_mask < min_box_ov:
+                    continue
+                if frame is not None and ref_frame is not None:
+                    if _patch_changed(frame, ref_frame, det, max_diff_frac=max_ref_diff):
+                        continue
+                else:
+                    H, W = mask.shape[:2]
+                    if (float(abox[3]) - float(abox[1])) > 0.45 * H or mask_area > 0.15 * H * W:
+                        continue
+                drop = True
+                break
+            if not drop:
+                kept.append(det)
+        return kept
 
     def filter_pre_pose(self, tracks, frame_idx=None, work_width=None):
         """Lọc trước khi chạy pose: score, diện tích 960px, tỷ lệ w/h và min_hits."""

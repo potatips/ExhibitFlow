@@ -31,12 +31,14 @@ def _fix_mmgdino_decoder_heads(model, model_id):
         raise RuntimeError(f'Unexpected MM-Grounding-DINO head keys: {result.unexpected_keys[:5]}')
 
 
-def duplicate_mask_of(mask, kept, thr):
+def _overlapping_masks(mask, kept, thr):
     area = mask.sum()
-    for kid, km in kept:
-        if (mask & km).sum() / max(min(area, km.sum()), 1) >= thr:
-            return kid
-    return None
+    return [kid for kid, km in kept if (mask & km).sum() / max(min(area, km.sum()), 1) >= thr]
+
+
+def duplicate_mask_of(mask, kept, thr):
+    hits = _overlapping_masks(mask, kept, thr)
+    return hits[0] if hits else None
 
 
 def artifact_is_person(mask, box, person_boxes, sample_frames, tracks, ref_idx):
@@ -74,6 +76,38 @@ def _pedestal_words():
 
 def _is_pedestal(label):
     return any(w in str(label) for w in _pedestal_words())
+
+
+def _is_sculpture(label):
+    return any(w in str(label) for w in SEGMENTATION_CFG['sculpture_phrases'])
+
+
+def _is_painting(label):
+    return any(w in str(label) for w in SEGMENTATION_CFG['painting_phrases'])
+
+
+def _box_contains(outer, inner, tol_frac=0.05):
+    ox1, oy1, ox2, oy2 = outer
+    ix1, iy1, ix2, iy2 = inner
+    pad_x = max(2.0, tol_frac * (ox2 - ox1))
+    pad_y = max(2.0, tol_frac * (oy2 - oy1))
+    return ix1 >= ox1 - pad_x and iy1 >= oy1 - pad_y and ix2 <= ox2 + pad_x and iy2 <= oy2 + pad_y
+
+
+def _should_replace_nested_3d(mask, box, label, overlaps, art_by_id, mask_by_id, thr):
+    """Chỉ thay thế khi mask tranh lớn hơn bao trùm hoàn toàn các mask 3D giả (statue/sculpture/bust) nằm lọt bên trong nó."""
+    if not overlaps or not _is_painting(label):
+        return False
+    m_area = int(mask.sum())
+    for kid in overlaps:
+        ka = art_by_id.get(kid)
+        km = mask_by_id.get(kid)
+        if ka is None or km is None or not _is_sculpture(ka['label']):
+            return False
+        k_area = int(km.sum())
+        if m_area <= k_area or (mask & km).sum() / max(k_area, 1) < thr or not _box_contains(box, ka['box']):
+            return False
+    return True
 
 
 def _is_3d(label):
@@ -279,8 +313,17 @@ class GroundingDinoSAM:
                 if why is not None:
                     person_like.append(dict(id=aid, label=label, box=box, reason=why))
                     continue
-                if duplicate_mask_of(mask, kept, C['mask_overlap']) is not None:
-                    continue
+                overlaps = _overlapping_masks(mask, kept, C['mask_overlap'])
+                if overlaps:
+                    art_by_id = {a['id']: a for a in artifacts}
+                    if not _should_replace_nested_3d(mask, box, label, overlaps, art_by_id, masks, C['mask_overlap']):
+                        continue
+                    drop_ids = set(overlaps)
+                    kept[:] = [(kid, km) for kid, km in kept if kid not in drop_ids]
+                    artifacts[:] = [a for a in artifacts if a['id'] not in drop_ids]
+                    for kid in drop_ids:
+                        masks.pop(kid, None)
+                    added = max(0, added - len(drop_ids))
                 ped = None
                 if not fallback and C['pedestal_merge'] and label in set(C['sculpture_phrases']):
                     ped = self.segment_pedestal(rgb, box, mask, person_mask)
@@ -296,7 +339,10 @@ class GroundingDinoSAM:
 
         if boxes:
             add_candidates(boxes, labels, scores, 0)
-        if C.get('fallback_when_no_3d') and not any(_is_3d(a['label']) for a in artifacts):
+        run_fallback = (C.get('fallback_when_empty', True) and not artifacts) or (
+            C.get('fallback_when_no_3d', False) and not any(_is_3d(a['label']) for a in artifacts)
+        )
+        if run_fallback:
             fb_thr = (C.get('fallback_empty_thr', 0.15)
                       if (C.get('fallback_lower_when_empty', True) and not artifacts)
                       else C['fallback_thr'])
@@ -388,7 +434,7 @@ SCENE_ID_STEP = 10000    # id hiện vật của cảnh k = id gốc + k * 10000
 def artifact_cache_dir(key, seg_spec, ref_idx, sample_idxs=None):
     refs = [int(i) for i in (sample_idxs if sample_idxs is not None else [ref_idx])]
     tag = spec_tag(dict(
-        v=3,
+        v=4,
         seg=seg_spec,
         cfg=SEGMENTATION_CFG,
         ref=int(ref_idx),
@@ -753,7 +799,7 @@ def prepare_artifacts(key, d, M, seg, detector_loader=None):
                                              frames=sc_frames, sample_idxs=s_idxs,
                                              person_boxes_by_frame=person_boxes_by_frame)
             sources.append(src)
-            res.scenes.append(dict(start=start, ref_idx=ref, artifacts=arts, masks=masks))
+            res.scenes.append(dict(start=start, ref_idx=ref, artifacts=arts, masks=masks, ref_frame=frames[ref]))
             res.artifacts += arts
             res.masks.update(masks)
             rv = draw_artifacts(frames[ref], arts, masks)

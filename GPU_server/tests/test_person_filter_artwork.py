@@ -95,3 +95,53 @@ def test_tuning_schema_contains_artwork_filter_params():
     assert 'person_filter_artwork_min_mask_coverage' in keys
     assert 'person_filter_artwork_max_disp' in keys
     assert settings.RT['person_filter']['artwork_filter'] is True
+
+
+def test_det_inside_painting_dropped_before_tracking():
+    """Nhân vật vẽ trong tranh nhiều người (mask_in_box thấp) bị loại ngay trước khi vào tracker."""
+    flt = perception.PersonTrackFilter()
+    ref = np.full((540, 960, 3), 120, dtype=np.uint8)
+    ref[90:145, 425:445] = 40
+    cur_shifted = np.clip(ref.astype(np.int16) + 15, 0, 255).astype(np.uint8)
+    scene = _make_scene(aid=3, label='picture frame mounted painting', box=(403.8, 77.0, 480.4, 149.5))
+    det = [425.4, 93.7, 441.9, 141.9, 0.56]
+
+    assert flt.filter_dets_in_artwork([det], scene=scene, frame=ref) == []
+    scene_with_ref = dict(scene, ref_frame=ref)
+    assert flt.filter_dets_in_artwork([det], scene=scene_with_ref, frame=cur_shifted) == []
+
+
+def test_visitor_in_front_of_wall_painting_not_dropped_by_det_filter():
+    """Khách thật đứng trước tranh treo tường (box vượt xuống dưới tranh) không bị lọc."""
+    flt = perception.PersonTrackFilter()
+    scene = _make_scene(aid=3, label='picture frame mounted painting', box=(403.8, 77.0, 480.4, 149.5))
+    visitor_det = [400.0, 80.0, 480.0, 420.0, 0.85]
+    assert flt.filter_dets_in_artwork([visitor_det], scene=scene) == [visitor_det]
+
+
+def test_visitor_in_front_of_large_mural_kept_by_det_filter():
+    """Khách đứng trước tranh khổ lớn không bị loại khi frame khác ref_frame hoặc khi thiếu ref_frame."""
+    flt = perception.PersonTrackFilter()
+    ref = np.full((540, 960, 3), 180, dtype=np.uint8)
+    cur = ref.copy()
+    cur[160:220, 415:455] = 220
+    cur[220:360, 405:465] = 30
+    scene = _make_scene(aid=1, label='painting', box=(200.0, 50.0, 700.0, 450.0))
+    visitor_det = [400.0, 150.0, 470.0, 380.0, 0.85]
+
+    assert flt.filter_dets_in_artwork([visitor_det], scene=dict(scene, ref_frame=ref), frame=cur) == [visitor_det]
+    assert flt.filter_dets_in_artwork([visitor_det], scene=scene) == [visitor_det]
+
+
+def test_pedestal_does_not_drop_dets_in_artwork_filter():
+    flt = perception.PersonTrackFilter()
+    scene = _make_scene(aid=0, label='pedestal', box=(496.0, 268.0, 562.0, 404.0))
+    det = [500.0, 275.0, 555.0, 395.0, 0.8]
+    assert flt.filter_dets_in_artwork([det], scene=scene) == [det]
+
+
+def test_artwork_det_filter_can_be_disabled():
+    scene = _make_scene(aid=3, label='picture frame mounted painting', box=(403.8, 77.0, 480.4, 149.5))
+    det = [425.4, 93.7, 441.9, 141.9, 0.56]
+    assert perception.PersonTrackFilter(cfg={'artwork_filter': False}).filter_dets_in_artwork([det], scene=scene) == [det]
+    assert perception.PersonTrackFilter(cfg={'artwork_det_filter': False}).filter_dets_in_artwork([det], scene=scene) == [det]
