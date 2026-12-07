@@ -120,14 +120,19 @@ class SharedVLMServer:
                 return self._url
 
             # Spawn one managed llama-server process
-            from .vlm import ensure_llama_server, fetch_gguf
+            from .vlm import _llama_supports_flag, ensure_llama_server, fetch_gguf
 
             self._external = False
             self._state = 'starting'
             self._error = None
             port = int(spec.get('port') or os.environ.get('EF_VLM_PORT') or DEFAULT_VLM_PORT)
             n_parallel = max(1, int(spec.get('n_parallel') or os.environ.get('EF_VLM_NP') or DEFAULT_VLM_NP))
-            ctx = int(spec.get('ctx', 16384))
+            raw_ctx = spec.get('ctx', 'auto')
+            if raw_ctx in (None, 'auto'):
+                slot_ctx = max(2048, int(spec.get('slot_ctx', 3072)))
+                ctx = slot_ctx * n_parallel
+            else:
+                ctx = max(int(raw_ctx), 2048 * n_parallel)
             n_gpu_layers = int(spec.get('n_gpu_layers', 99))
             device = spec.get('device', settings.GPU_B)
             flash_attn = spec.get('flash_attn', 'on')
@@ -167,8 +172,16 @@ class SharedVLMServer:
                     cmd += ['--mmproj', proj]
                 cmd += ['-ngl', str(n_gpu_layers), '-c', str(ctx), '-np', str(n_parallel),
                         '--host', '127.0.0.1', '--port', str(port), *map(str, extra_args)]
-                if flash_attn and not {'-fa', '--flash-attn'} & set(map(str, extra_args)):
+                extra_set = set(map(str, extra_args))
+                if flash_attn and not {'-fa', '--flash-attn'} & extra_set:
                     cmd += ['-fa', str(flash_attn)]
+                if not {'-ub', '--ubatch-size'} & extra_set:
+                    cmd += ['-ub', '1024']
+                if not {'-t', '--threads'} & extra_set:
+                    cmd += ['-t', str(min(8, os.cpu_count() or 4))]
+                if spec.get('assistant_prefill', 'missing_only') and '--prefill-assistant' not in extra_set:
+                    if _llama_supports_flag(exe, '--prefill-assistant'):
+                        cmd.append('--prefill-assistant')
 
                 self._port = port
                 self._n_parallel = n_parallel

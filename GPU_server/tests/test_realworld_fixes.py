@@ -337,30 +337,67 @@ def test_single_artifact_per_task_never_merges_distinct_exhibits(tmp_path: Path)
         es.RT['periodic_vlm'].update(old_p)
 
 
-def test_hand_at_own_head_and_occluded_wrist_gates():
+def test_two_person_same_artifact_both_reach_vlm_and_head_gate(tmp_path: Path):
+    import exhibitflow_gpu.engine as ee
     import exhibitflow_gpu.interaction as ei
+    import exhibitflow_gpu.settings as es
 
-    # Box height = 200 (y=100..300), x=100..180
-    rec_head = {
-        'box': [100.0, 100.0, 180.0, 300.0],
-        'kp': [[140.0, 120.0]] * 5 + [[115.0, 150.0], [165.0, 150.0]] + [[0.0, 0.0]] * 10,
-        'kc': [0.9] * 5 + [0.9, 0.9] + [0.0] * 10,
-    }
-    # Hand raised to back/top of own head -> rejected
-    assert ei.hand_at_own_head(rec_head, (140.0, 110.0)) is True
-    # Hand reaching far out to the side -> NOT rejected
-    assert ei.hand_at_own_head(rec_head, (60.0, 120.0)) is False
-    # Hand reaching well above head (pulling painting down, > 0.18 * box_h above head) -> NOT rejected
-    assert ei.hand_at_own_head(rec_head, (140.0, 75.0)) is False
+    assert es.CFG['state_contact_thr'] == 0.35
+    assert es.CFG['self_touch_head_frac'] == 0.10
 
-    # Back-turned person with occluded low-conf wrist inside torso
+    # Back-turned visitor with hands raised to painting/head height must NOT be rejected by hand_at_own_head
     rec_back = {
         'box': [100.0, 100.0, 180.0, 300.0],
-        'kp': [[0.0, 0.0]] * 5 + [[115.0, 150.0], [165.0, 150.0], [0.0, 0.0], [0.0, 0.0], [140.0, 180.0], [165.0, 180.0], [120.0, 220.0], [160.0, 220.0]],
-        'kc': [0.05] * 5 + [0.9, 0.9, 0.0, 0.0, 0.20, 0.85, 0.8, 0.8],
+        'kp': [[0.0, 0.0]] * 5 + [[115.0, 150.0], [165.0, 150.0]] + [[0.0, 0.0]] * 10,
+        'kc': [0.05] * 5 + [0.9, 0.9] + [0.0] * 10,
     }
-    assert ei.occluded_offhand_in_torso(rec_back, 'left', (140.0, 180.0)) is True
-    assert ei.occluded_offhand_in_torso(rec_back, 'right', (165.0, 180.0)) is False
+    assert ei.hand_at_own_head(rec_back, (140.0, 110.0)) is False
+    assert ei.contact_gate(rec_back, 'left', (140.0, 110.0), 0, {}) is None
+
+    # When Person #1 steals aid=0, Person #2's short open event AND Person #3 nearby in near_hist both get flushed to VLM!
+    submitted = []
+    mk0 = np.zeros((180, 320), dtype=bool)
+    mk0[40:100, 100:160] = True
+    ctx = types.SimpleNamespace(
+        dir=tmp_path / 'run',
+        exp='exp',
+        key='cam1',
+        Sst=1.0,
+        fps=10.0,
+        n=200,
+        cur_scene=0,
+        last_frame=40,
+        store=types.SimpleNamespace(size=(320, 180), oldest=lambda: 0, get=lambda _f: _painting_frame()),
+        tracks={},
+        artifact_by_id={0: {'id': 0, 'box': [100.0, 40.0, 160.0, 100.0]}},
+        art=types.SimpleNamespace(contours={0: []}),
+        get_ref_frame=lambda _idx: (0, _painting_frame()),
+        board=ee.AlarmBoard(),
+        vlm=types.SimpleNamespace(results={}, async_export=False, submit=lambda t, _cb: submitted.append(t)),
+        on_vlm_result=lambda *a, **k: None,
+        d={'H': 180, 'W': 320},
+        scenes=[{'start': 0, 'ref_idx': 0, 'artifacts': [{'id': 0}], 'masks': {0: mk0}, 'union': mk0, 'dist': None}],
+        _scene_mask_lock=__import__('threading').Lock(),
+    )
+    ctx.update_scene_masks = types.MethodType(ee.VideoRun.update_scene_masks, ctx)
+    inter = ei.OnlineInteraction(ctx)
+    inter.set_artifacts([{'id': 0, 'box': [100.0, 40.0, 160.0, 100.0]}], {0: mk0}, ref_idx=0, ref_frame=_painting_frame())
+
+    # Person #1 task
+    g1 = {'tid': 1, 'events': [], 'artifact_ids': [0], 'start': 10, 'end': 30, 'peak': 20, 'window': [5, 35], 'missing': False}
+    inter._submit(g1)
+    # Person #2 has short 3-frame open event (< event_min_frames) on aid=0
+    inter.open_ev[(2, 0)] = {
+        'track_id': 2, 'artifact_id': 0, 'start_frame': 37, 'end_frame': 40,
+        'contact_frames': [38, 39, 40], '_hands': {'left'}, 'min_norm_dist': 0.15, 'peak': 39, 'group': None,
+    }
+    # Person #3 was near aid=0 in missing_detector.near_hist without an open event
+    inter.missing_detector.near_hist[0].append((35, 0.25, 3))
+
+    inter.on_vlm_decision(submitted[0], {'parsed': {'confidence': 0.99}}, 'ANOMALY', 'stealing')
+    submitted_tids = {int(t['tid']) for t in submitted}
+    assert submitted_tids == {1, 2, 3}
+    assert 0 not in inter.dist_maps
 
 
 def test_vlm_no_exhibit_text_reason_first_and_peak_6_frames(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -509,3 +546,99 @@ def test_bytetrack_occlusion_freeze_and_reid_recovery():
     online_ids = [t.track_id for t in online]
     assert 7 in online_ids and 99 not in online_ids
     assert lt7 not in obj.tracker.lost_stracks
+
+
+def test_group1_and_group2_vlm_latency_optimizations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import base64
+    from PIL import Image
+    import exhibitflow_gpu.common as ec
+    import exhibitflow_gpu.settings as es
+    import exhibitflow_gpu.vlm as ev
+
+    # 1. crop_intersects_mask_regions skips inpaint when crop doesn't touch bottom-right watermark
+    assert ec.crop_intersects_mask_regions([0, 0, 500, 400], 1280, 720) is False
+    assert ec.crop_intersects_mask_regions([900, 600, 1280, 720], 1280, 720) is True
+
+    # 2. Raw JPEG passthrough encodes identical bytes without PIL re-encode
+    jpg_path = tmp_path / 'sample.jpg'
+    Image.new('RGB', (120, 80), (40, 80, 120)).save(jpg_path, format='JPEG', quality=90)
+    raw = jpg_path.read_bytes()
+    assert ev._jpeg_size(raw) == (120, 80)
+    b64 = ev._encode_image_b64(jpg_path, max_pixels=589824, raw_passthrough=True)
+    assert base64.b64decode(b64) == raw
+
+    # 3. parse_response handles early-stopped JSON (missing closing quote/brace)
+    p1 = ev.parse_response('{"reason": "pointing in air", "label": "normal')
+    assert p1['label'] == 'normal' and p1['evidence'] == 'pointing in air'
+    p2 = ev.parse_response('{"reason": "hand on frame", "label": "touching"')
+    assert p2['label'] == 'touching' and p2['evidence'] == 'hand on frame'
+
+    # 4. hoist_static_prompt moves static rules into system while keeping required phrases in prompt
+    task_contact = {
+        'tid': 2,
+        'images': [str(jpg_path)],
+        'times': [0.5],
+        'has_before': False,
+        'missing': False,
+        'prompt': es.PROMPT_TEMPLATE.format(n=1, dt=0.3, tid=2),
+        'system': es.SYSTEM_PROMPT,
+    }
+    ad_c = ev.adapt_task(task_contact, {'n_images': 5, 'max_side': 512, 'short_json': True, 'hoist_static_prompt': True})
+    assert 'Important rules:' in ad_c['system']
+    assert 'Important rules:' not in ad_c['prompt']
+    assert 'The 1 images' in ad_c['prompt']
+
+    task_miss = {
+        'tid': 2,
+        'images': [str(jpg_path), str(jpg_path)],
+        'times': [None, 0.5],
+        'has_before': True,
+        'missing': True,
+        'prompt': es.MISSING_PROMPT_TEMPLATE.format(n=2, dt=0.3, tid=2, before_note=es.BEFORE_NOTE),
+        'system': es.SYSTEM_PROMPT,
+    }
+    ad_m = ev.adapt_task(task_miss, {'n_images': 5, 'max_side': 512, 'short_json': True, 'hoist_static_prompt': True})
+    assert 'Classify ONLY' in ad_m['system']
+    assert 'MISSING/removed' in ad_m['prompt']
+
+    # 5. assistant_prefill='missing_only' + early_stop_label + measure_gpu_mem='once'
+    seen_reqs = []
+    vlm = object.__new__(ev.LlamaCppVLM)
+    vlm.server_url = 'http://127.0.0.1:8089'
+    vlm.cache_prompt = True
+    vlm.raw_jpeg_passthrough = True
+    vlm.measure_gpu_mem = 'once'
+    vlm.early_stop_label = True
+    vlm.stop_brace = True
+    vlm.assistant_prefill = 'missing_only'
+    vlm.hoist_static_prompt = True
+    vlm._prefill_supported = True
+    vlm._cached_gpu_mem_gb = None
+    vlm._gpu_mem_measured = False
+    vlm._http_conn = None
+    vlm._http_lock = __import__('threading').Lock()
+    vlm.max_new_tokens = 96
+    vlm.max_pixels = 589824
+    vlm.gpus = ['0']
+
+    smi_calls = {'n': 0}
+    monkeypatch.setattr(ev.subprocess, 'run', lambda *a, **k: smi_calls.__setitem__('n', smi_calls['n'] + 1) or SimpleNamespace(stdout='4096\n'))
+
+    def fake_post(path, body, timeout=900):
+        req = __import__('json').loads(body.decode())
+        seen_reqs.append(req)
+        if req['messages'][-1]['role'] == 'assistant':
+            return {'choices': [{'message': {'content': 'stealing'}}], 'usage': {'prompt_tokens': 50, 'completion_tokens': 2}, 'timings': {}}
+        return {'choices': [{'message': {'content': '{"reason": "clear contact", "label": "touching'}}], 'usage': {'prompt_tokens': 80, 'completion_tokens': 12}, 'timings': {}}
+
+    monkeypatch.setattr(vlm, '_post_json', fake_post)
+    txt_c, _, _ = vlm.infer(ad_c)
+    assert seen_reqs[0]['messages'][-1]['role'] == 'user'
+    assert '", "confidence"' in seen_reqs[0]['stop']
+    assert ev.parse_response(txt_c)['label'] == 'touching'
+
+    txt_m, _, _ = vlm.infer(ad_m)
+    assert seen_reqs[1]['messages'][-1] == {'role': 'assistant', 'content': '{"label": "'}
+    assert seen_reqs[1]['max_tokens'] == 6
+    assert ev.parse_response(txt_m)['label'] == 'stealing'
+    assert smi_calls['n'] == 1

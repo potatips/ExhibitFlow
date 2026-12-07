@@ -62,8 +62,10 @@ MODELS = dict(
     segmenter=dict(backend='gdino_sam', device=GPU_A, fp16=True,
                    dino='openmmlab-community/mm_grounding_dino_large_all', sam='sam2.1_b.pt'),
     vlm=dict(backend='llama_cpp', repo_id='unsloth/Qwen3-VL-8B-Instruct-GGUF', quant_file='Q4_K_M', mmproj='F16',
-             device=GPU_B, n_gpu_layers=99, ctx=16384, max_new_tokens=96, max_pixels=768 * 768, flash_attn='on',
-             n_images=5, max_side=512, short_json=True),
+             device=GPU_B, n_gpu_layers=99, ctx='auto', slot_ctx=3072, max_new_tokens=96, max_pixels=768 * 768,
+             flash_attn='on', n_images=5, max_side=512, short_json=True, cache_prompt=True,
+             raw_jpeg_passthrough=True, measure_gpu_mem='once', early_stop_label=True, stop_brace=True,
+             hoist_static_prompt=True, assistant_prefill='missing_only'),
 )
 
 # ---------------- Engine realtime ----------------
@@ -181,13 +183,13 @@ CFG = dict(
     pose_wide_retry=True, pose_wide_edge_frac=0.08, pose_wide_pad_x=0.7, pose_wide_pad_down=0.6,
     artifact_max_person_overlap=0.6, artifact_min_person_iou=0.4, artifact_max_motion=0.35, artifact_motion_samples=8,
     pairing_max_norm_dist=3.0,
-    state_near_thr=0.9, state_contact_thr=0.25, state_hold_seconds=0.25, state_history_seconds=2.0,
+    state_near_thr=0.9, state_contact_thr=0.35, state_hold_seconds=0.25, state_history_seconds=2.0,
     state_lost_grace_frames=12,
     state_hysteresis=True, state_hysteresis_mult=1.3,
     pose_smooth=True, pose_smooth_min_cutoff=1.5, pose_smooth_beta=0.02, pose_smooth_d_cutoff=1.0,
     pose_wrist_interp_max_gap=8,
     state_min_person_h_px=80, state_reject_rest_arm=True, rest_arm_max_dx=0.10, rest_arm_min_dy=-0.12,
-    self_touch_head_frac=0.18, occluded_wrist_conf_thr=0.45, state_ground_max_gap=0.30,
+    self_touch_head_frac=0.10, state_ground_max_gap=0.30,
     foot_from_pose=True, foot_extend_min_frac=0.15, foot_extend_max_frac=0.8,
     event_merge_gap_seconds=0.5, event_min_frames=12, max_tasks_per_video=0,
     ambiguous_policy='nearest',

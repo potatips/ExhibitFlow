@@ -92,14 +92,38 @@ def video_meta(path, max_frames=None):
     return dict(fps=fps, n=n, NW=nw, NH=nh, W=w, H=int(round(nh * w / nw)), S=nw / w)
 
 
+def crop_intersects_mask_regions(crop, w, h):
+    """True nếu crop [x1, y1, x2, y2] giao với bất kỳ vùng nào trong MASK_REGIONS."""
+    if not MASK_REGIONS or not crop or w <= 0 or h <= 0:
+        return False
+    cx1, cy1, cx2, cy2 = float(crop[0]), float(crop[1]), float(crop[2]), float(crop[3])
+    for rx1, ry1, rx2, ry2 in MASK_REGIONS:
+        if cx1 < rx2 * w and cx2 > rx1 * w and cy1 < ry2 * h and cy2 > ry1 * h:
+            return True
+    return False
+
+
 def mask_regions(img):
     if not MASK_REGIONS:
         return img
     h, w = img.shape[:2]
     m = np.zeros((h, w), np.uint8)
+    ys, xs = [], []
     for x1, y1, x2, y2 in MASK_REGIONS:
-        m[int(y1 * h):int(y2 * h), int(x1 * w):int(x2 * w)] = 255
-    return cv2.inpaint(img, m, 5, cv2.INPAINT_TELEA)
+        xa, ya = max(0, int(x1 * w)), max(0, int(y1 * h))
+        xb, yb = min(w, int(x2 * w)), min(h, int(y2 * h))
+        if xb > xa and yb > ya:
+            m[ya:yb, xa:xb] = 255
+            xs.extend((xa, xb))
+            ys.extend((ya, yb))
+    if not xs:
+        return img
+    pad = 16
+    rx1, ry1 = max(0, min(xs) - pad), max(0, min(ys) - pad)
+    rx2, ry2 = min(w, max(xs) + pad), min(h, max(ys) + pad)
+    out = img.copy()
+    out[ry1:ry2, rx1:rx2] = cv2.inpaint(img[ry1:ry2, rx1:rx2], m[ry1:ry2, rx1:rx2], 5, cv2.INPAINT_TELEA)
+    return out
 
 
 def put_label(img, text, org, color, scale=0.6, thick=1, fg=(255, 255, 255)):

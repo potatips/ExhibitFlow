@@ -1,7 +1,71 @@
 """VLM: llama.cpp llama-server (GGUF, đa phương thức) + worker bất đồng bộ + xử lý đầu vào / đọc kết quả."""
+import http.client
+import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
+
 from .common import *  # noqa: F401,F403
 
 LABELS = ('normal', 'touching', 'holding', 'stealing', 'uncertain')
+_FLAG_CACHE = {}
+
+
+def _llama_supports_flag(exe, flag):
+    key = (str(exe), str(flag))
+    if key not in _FLAG_CACHE:
+        try:
+            out = subprocess.run([str(exe), '--help'], capture_output=True, text=True, timeout=15)
+            _FLAG_CACHE[key] = (flag in ((out.stdout or '') + (out.stderr or '')))
+        except Exception:
+            _FLAG_CACHE[key] = False
+    return _FLAG_CACHE[key]
+
+
+def _jpeg_size(data):
+    """Đọc (width, height) từ header JPEG mà không giải mã pixel."""
+    if not data or len(data) < 4 or data[:2] != b'\xff\xd8':
+        return None
+    i, n = 2, len(data)
+    while i + 3 < n:
+        if data[i] != 0xFF:
+            i += 1
+            continue
+        while i < n and data[i] == 0xFF:
+            i += 1
+        if i >= n:
+            break
+        marker = data[i]
+        i += 1
+        if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+            continue
+        if i + 2 > n:
+            break
+        seg_len = int.from_bytes(data[i:i + 2], 'big')
+        if seg_len < 2 or i + seg_len > n:
+            break
+        if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+            if i + 7 <= n:
+                h = int.from_bytes(data[i + 3:i + 5], 'big')
+                w = int.from_bytes(data[i + 5:i + 7], 'big')
+                return (w, h)
+            break
+        i += seg_len
+    return None
+
+
+def _encode_image_b64(path, max_pixels, raw_passthrough=True):
+    """Đọc thẳng JPEG raw bytes nếu đã đạt kích thước; ngược lại mới resize bằng PIL."""
+    if raw_passthrough:
+        try:
+            raw = Path(path).read_bytes()
+            sz = _jpeg_size(raw)
+            if sz is not None and sz[0] * sz[1] <= max_pixels:
+                return base64.b64encode(raw).decode()
+        except OSError:
+            pass
+    import io as _io
+    buf = _io.BytesIO()
+    load_image(path, max_pixels).save(buf, 'JPEG', quality=92)
+    return base64.b64encode(buf.getvalue()).decode()
 
 
 def load_image(path, max_pixels):
@@ -15,14 +79,33 @@ def load_image(path, max_pixels):
 
 
 def parse_response(text):
-    cleaned = re.sub(r'```(?:json)?', '', text)
+    cleaned = re.sub(r'```(?:json)?', '', str(text or ''))
+    obj = None
     m = re.search(r'\{.*\}', cleaned, re.S)
-    if not m:
-        return None
-    try:
-        obj = json.loads(m.group(0))
-    except json.JSONDecodeError:
-        return None
+    if m:
+        try:
+            obj = json.loads(m.group(0))
+        except json.JSONDecodeError:
+            obj = None
+    if obj is None and '{' in cleaned:
+        frag = cleaned[cleaned.find('{'):].rstrip().rstrip(',')
+        for suffix in ('}', '"}'):
+            try:
+                obj = json.loads(frag + suffix)
+                break
+            except json.JSONDecodeError:
+                pass
+    if obj is None:
+        lm = re.search(r'"label"\s*:\s*"([a-zA-Z_]+)', cleaned)
+        if not lm:
+            return None
+        rm = re.search(r'"(?:evidence|reason)"\s*:\s*"([^"]*)', cleaned)
+        cm = re.search(r'"confidence"\s*:\s*([0-9.]+)', cleaned)
+        obj = {
+            'label': lm.group(1),
+            'evidence': rm.group(1) if rm else None,
+            'confidence': float(cm.group(1)) if cm else None,
+        }
     label = str(obj.get('label', '')).strip().lower()
     try:
         conf = float(obj.get('confidence'))
@@ -177,7 +260,7 @@ def _llama_build():
            '-DLLAMA_CURL=OFF', '-DLLAMA_BUILD_TESTS=OFF', '-DLLAMA_BUILD_EXAMPLES=OFF']
     if settings.N_GPU:
         arch = ';'.join(sorted({''.join(map(str, torch.cuda.get_device_capability(i))) for i in range(settings.N_GPU)}))
-        cfg += ['-DGGML_CUDA=ON', '-DGGML_NATIVE=OFF', f'-DCMAKE_CUDA_ARCHITECTURES={arch}', f'-DCMAKE_CUDA_COMPILER={nvcc}']
+        cfg += ['-DGGML_CUDA=ON', '-DGGML_NATIVE=ON', f'-DCMAKE_CUDA_ARCHITECTURES={arch}', f'-DCMAKE_CUDA_COMPILER={nvcc}']
     build = ['cmake', '--build', str((settings.WORK / 'llama.cpp') / 'build'), '--config', 'Release', '--target', 'llama-server',
              '-j', str(os.cpu_count() or 4)]
     log = settings.WORK / 'llama_build.log'
@@ -246,9 +329,22 @@ class LlamaCppVLM:
     """
 
     def __init__(self, repo_id=None, quant_file='Q4_K_M', mmproj='F16', model_path=None, mmproj_path=None, device=GPU_B,
-                 n_gpu_layers=99, ctx=16384, max_new_tokens=256, max_pixels=768 * 768, port=8089, startup_timeout=900,
-                 extra_args=(), cache_prompt=False, flash_attn='on', server_url=None, **_):
+                 n_gpu_layers=99, ctx='auto', slot_ctx=3072, max_new_tokens=96, max_pixels=768 * 768, port=8089,
+                 startup_timeout=900, extra_args=(), cache_prompt=True, flash_attn='on', server_url=None,
+                 raw_jpeg_passthrough=True, measure_gpu_mem='once', early_stop_label=True, stop_brace=True,
+                 assistant_prefill='missing_only', hoist_static_prompt=True, **_):
         self.cache_prompt = bool(cache_prompt)
+        self.raw_jpeg_passthrough = bool(raw_jpeg_passthrough)
+        self.measure_gpu_mem = str(measure_gpu_mem or 'once')
+        self.early_stop_label = bool(early_stop_label)
+        self.stop_brace = bool(stop_brace)
+        self.assistant_prefill = assistant_prefill
+        self.hoist_static_prompt = bool(hoist_static_prompt)
+        self._prefill_supported = True
+        self._cached_gpu_mem_gb = None
+        self._gpu_mem_measured = False
+        self._http_conn = None
+        self._http_lock = threading.Lock()
         self.max_new_tokens, self.max_pixels, self.port = max_new_tokens, max_pixels, port
         self.devices = []
         self.proc = None
@@ -301,10 +397,21 @@ class LlamaCppVLM:
         env['CUDA_VISIBLE_DEVICES'] = ','.join(self.gpus)
         settings.WORK.mkdir(parents=True, exist_ok=True)
         self.log_path = settings.WORK / f'llama_server_{port}.log'
-        cmd = [exe, '-m', model, '--mmproj', proj, '-ngl', str(n_gpu_layers), '-c', str(ctx), '-np', '1',
+        eff_ctx = max(2048, int(slot_ctx)) if ctx in (None, 'auto') else int(ctx)
+        cmd = [exe, '-m', model, '--mmproj', proj, '-ngl', str(n_gpu_layers), '-c', str(eff_ctx), '-np', '1',
                '--host', '127.0.0.1', '--port', str(port), *map(str, extra_args)]
-        if flash_attn and not {'-fa', '--flash-attn'} & set(map(str, extra_args)):
+        extra_set = set(map(str, extra_args))
+        if flash_attn and not {'-fa', '--flash-attn'} & extra_set:
             cmd += ['-fa', str(flash_attn)]
+        if not {'-ub', '--ubatch-size'} & extra_set:
+            cmd += ['-ub', '1024']
+        if not {'-t', '--threads'} & extra_set:
+            cmd += ['-t', str(min(8, os.cpu_count() or 4))]
+        if self.assistant_prefill and '--prefill-assistant' not in extra_set:
+            if _llama_supports_flag(exe, '--prefill-assistant'):
+                cmd.append('--prefill-assistant')
+            else:
+                self._prefill_supported = False
         self.log = open(self.log_path, 'w')
         self.proc = subprocess.Popen(cmd, env=env, stdout=self.log, stderr=subprocess.STDOUT)
         t0 = time.perf_counter()
@@ -358,44 +465,111 @@ class LlamaCppVLM:
         return ''
 
     def _gpu_mem_gb(self):
-        if not self.gpus:
+        if not self.gpus or self.measure_gpu_mem == 'never':
             return None
+        if self.measure_gpu_mem == 'once' and self._gpu_mem_measured:
+            return self._cached_gpu_mem_gb
         try:
             out = subprocess.run(['nvidia-smi', '--query-gpu=memory.used', '--format=csv,noheader,nounits',
                                   '-i', ','.join(self.gpus)], capture_output=True, text=True, timeout=10).stdout
-            return round(sum(float(x) for x in out.split()) / 1024, 2)
+            val = round(sum(float(x) for x in out.split()) / 1024, 2)
         except Exception:
-            return None
+            val = None
+        self._cached_gpu_mem_gb = val
+        self._gpu_mem_measured = True
+        return val
+
+    def _close_http(self):
+        conn = getattr(self, '_http_conn', None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            self._http_conn = None
+
+    def _post_json(self, path, body_bytes, timeout=900):
+        parsed = urllib.parse.urlparse(self.server_url)
+        host = parsed.hostname or '127.0.0.1'
+        port = parsed.port or (443 if parsed.scheme == 'https' else 80)
+        cls = http.client.HTTPSConnection if parsed.scheme == 'https' else http.client.HTTPConnection
+        full_path = (parsed.path.rstrip('/') + path) if parsed.path else path
+        headers = {'Content-Type': 'application/json', 'Connection': 'keep-alive'}
+        with self._http_lock:
+            for attempt in range(2):
+                if self._http_conn is None:
+                    self._http_conn = cls(host, port, timeout=timeout)
+                try:
+                    self._http_conn.request('POST', full_path, body=body_bytes, headers=headers)
+                    resp = self._http_conn.getresponse()
+                    raw = resp.read()
+                    if resp.will_close:
+                        self._close_http()
+                    if resp.status >= 400:
+                        raise RuntimeError(f'llama-server HTTP {resp.status}: {raw[:500]!r}')
+                    return json.loads(raw)
+                except (http.client.RemoteDisconnected, http.client.BadStatusLine, ConnectionResetError, BrokenPipeError):
+                    self._close_http()
+                    if attempt == 1:
+                        raise
 
     def infer(self, task):
-        import io as _io
         t_prep = time.perf_counter()
         content = []
         for i, (path, t) in enumerate(zip(task['images'], task['times'])):
-            buf = _io.BytesIO()
-            load_image(path, self.max_pixels).save(buf, 'JPEG', quality=92)
+            b64 = _encode_image_b64(path, self.max_pixels, raw_passthrough=self.raw_jpeg_passthrough)
             if (task.get('has_before') and i == 0) or t is None:
                 ref_f = task.get('before_frame')
                 hdr = f'Image 1 (BEFORE, ref frame {ref_f}):' if ref_f is not None else 'Image 1 (BEFORE):'
             else:
                 hdr = f'Frame {i + 1} (t={float(t):.2f}s):'
             content.append({'type': 'text', 'text': hdr})
-            content.append({'type': 'image_url', 'image_url': {'url': 'data:image/jpeg;base64,' + base64.b64encode(buf.getvalue()).decode()}})
+            content.append({'type': 'image_url', 'image_url': {'url': 'data:image/jpeg;base64,' + b64}})
         content.append({'type': 'text', 'text': task['prompt']})
-        msgs = ([{'role': 'system', 'content': task['system']}] if task.get('system') else []) + [{'role': 'user', 'content': content}]
-        body = json.dumps(dict(messages=msgs, max_tokens=self.max_new_tokens, temperature=0.0, seed=0,
-                               cache_prompt=self.cache_prompt)).encode()
-        req = urllib.request.Request(f'{self.server_url}/v1/chat/completions', data=body,
-                                     headers={'Content-Type': 'application/json'})
+        base_msgs = ([{'role': 'system', 'content': task['system']}] if task.get('system') else []) + [{'role': 'user', 'content': content}]
+
+        use_prefill = self._prefill_supported and (
+            self.assistant_prefill is True
+            or (self.assistant_prefill == 'missing_only' and bool(task.get('missing')))
+        )
+
+        def _call(prefill_on):
+            msgs = list(base_msgs)
+            req_kw = dict(
+                messages=msgs,
+                max_tokens=self.max_new_tokens,
+                temperature=0.0,
+                seed=0,
+                cache_prompt=self.cache_prompt,
+            )
+            if prefill_on:
+                msgs.append({'role': 'assistant', 'content': '{"label": "'})
+                req_kw['max_tokens'] = 6
+                req_kw['stop'] = ['"', '\n', '}']
+            elif self.early_stop_label and not task.get('missing'):
+                req_kw['stop'] = ['", "confidence"', ',"confidence"', '}']
+            elif self.stop_brace:
+                req_kw['stop'] = ['}']
+            body = json.dumps(req_kw).encode()
+            return self._post_json('/v1/chat/completions', body, timeout=900)
+
         t0 = time.perf_counter()
         try:
-            with urllib.request.urlopen(req, timeout=900) as r:
-                resp = json.loads(r.read())
-        except urllib.error.HTTPError as e:
-            raise RuntimeError(f'llama-server HTTP {e.code}: {e.read()[:500]!r}') from e
+            resp = _call(use_prefill)
+        except RuntimeError:
+            if not use_prefill:
+                raise
+            self._prefill_supported = False
+            use_prefill = False
+            resp = _call(False)
         gen_s = time.perf_counter() - t0
         usage, tm = resp.get('usage') or {}, resp.get('timings') or {}
         text = resp['choices'][0]['message'].get('content') or ''
+        if use_prefill and text and not text.lstrip().startswith('{'):
+            text = '{"label": "' + text.strip().strip('"') + '"}'
+        elif (self.early_stop_label or self.stop_brace) and '{' in text and '}' not in text:
+            tail = text.rstrip().rstrip(',')
+            text = tail + ('}' if tail.endswith('"') else '"}')
         return text, int(usage.get('prompt_tokens') or 0), dict(
             n_output_tokens=int(usage.get('completion_tokens') or 0), prep_s=round(t0 - t_prep, 3), generate_s=round(gen_s, 3),
             prefill_s=round(tm['prompt_ms'] / 1000, 3) if 'prompt_ms' in tm else None,
@@ -403,6 +577,7 @@ class LlamaCppVLM:
             max_pixels_used=self.max_pixels, oom_retries=0, peak_mem_gb=self._gpu_mem_gb())
 
     def close(self):
+        self._close_http()
         if getattr(self, 'shared_server', False):
             return
         p = getattr(self, 'proc', None)
@@ -449,6 +624,9 @@ class VLMWorker(threading.Thread):
         self.load_s = None
         self.records = []
         self.results = {}
+        self._io_exec = ThreadPoolExecutor(max_workers=2, thread_name_prefix='vlm-io')
+        self._io_futures = []
+        self._io_lock = threading.Lock()
 
     async_export = True
 
@@ -492,7 +670,15 @@ class VLMWorker(threading.Thread):
                     raise RuntimeError('VLM không nạp được')
                 exp_fn = task.pop('_export', None)
                 if callable(exp_fn):
-                    exported = exp_fn()
+                    try:
+                        exported = exp_fn(io_exec=self._io_exec)
+                    except TypeError:
+                        exported = exp_fn()
+                    io_fut = exported.pop('io_future', None) if isinstance(exported, dict) else None
+                    if io_fut is not None:
+                        with self._io_lock:
+                            self._io_futures = [f for f in self._io_futures if not f.done()]
+                            self._io_futures.append(io_fut)
                     task = {**task, **exported}
                 adapted = adapt_task(task, self.spec)
                 rec['n_images'] = len(adapted['images'])
@@ -542,10 +728,16 @@ class VLMWorker(threading.Thread):
 
     def drain(self):
         self.q.join()
+        with self._io_lock:
+            futs = list(self._io_futures)
+            self._io_futures.clear()
+        for f in futs:
+            f.result()
 
     def stop(self):
         self.q.put(None)
         self.join(timeout=60)
+        self._io_exec.shutdown(wait=True)
         if hasattr(self.model, 'close'):
             self.model.close()
         self.model = None
@@ -553,11 +745,31 @@ class VLMWorker(threading.Thread):
 
 
 # ---------------- Xử lý đầu vào theo cấu hình VLM: n_images / max_side / short_json ----------------
-def _short_template(missing=False):
+def _short_template(missing=False, early_stop_label=True):
     tmpl = getattr(settings, 'MISSING_PROMPT_TEMPLATE', settings.PROMPT_TEMPLATE) if missing else settings.PROMPT_TEMPLATE
-    return (tmpl.split('Answer JSON only:')[0]
+    prefix = tmpl.split('Answer JSON only:')[0]
+    if early_stop_label and not missing:
+        return (prefix
+                + 'Answer JSON only (reason <= 15 words checking hand gesture & real wall contact):\n'
+                + '{{"reason": "...", "label": "..."}}')
+    return (prefix
             + 'Answer JSON only (reason <= 15 words checking hand gesture & real wall contact):\n'
             + '{{"reason": "...", "label": "...", "confidence": 0.0}}')
+
+
+def _split_hoisted_prompt(prompt, system, missing=False):
+    """Đưa phần định nghĩa nhãn & luật tĩnh lên SYSTEM_PROMPT trước ảnh để KV cache tái sử dụng."""
+    marker = 'Classify ONLY' if missing else ('Important rules:' if 'Important rules:' in prompt else 'Classify ONLY')
+    idx = prompt.find(marker)
+    ans_idx = prompt.find('Answer JSON only')
+    if idx == -1 or ans_idx == -1 or ans_idx <= idx:
+        return prompt, system
+    head = prompt[:idx].rstrip()
+    static_block = prompt[idx:ans_idx].strip()
+    tail = prompt[ans_idx:]
+    new_prompt = f'{head}\n{tail}'
+    new_system = f'{system}\n\n{static_block}'.strip() if system else static_block
+    return new_prompt, new_system
 
 
 def _resized(path, side):
@@ -575,9 +787,10 @@ def _resized(path, side):
 
 
 def adapt_task(task, spec):
-    """n_images: lấy đều N ảnh | max_side: thu nhỏ cạnh dài | short_json: prompt chỉ hỏi label + confidence."""
+    """n_images: lấy đều N ảnh | max_side: thu nhỏ cạnh dài | short_json: prompt ngắn | hoist_static_prompt: đưa luật tĩnh lên system."""
     n, side, short = spec.get('n_images'), spec.get('max_side'), spec.get('short_json')
-    if not (n or side or short):
+    hoist = bool(spec.get('hoist_static_prompt', True))
+    if not (n or side or short or hoist):
         return task
     has_before = bool(task.get('has_before')) and len(task.get('images', [])) >= 1
     if has_before:
@@ -595,15 +808,18 @@ def adapt_task(task, spec):
     if side:
         imgs = [_resized(p, side) for p in imgs]
     prompt = task['prompt']
+    system = task.get('system') or ''
+    is_missing = bool(task.get('missing'))
     if n or short:
         m = re.search(r'about ([\d.]+)s apart', prompt)
         step = float(np.mean(np.diff(idx))) if len(idx) > 1 else 1.0
         dt = float(m.group(1)) * step if m else (float(np.mean(np.diff(seq_times))) if len(seq_times) > 1 else 0.0)
-        is_missing = bool(task.get('missing'))
         if short:
-            tmpl = _short_template(missing=is_missing)
+            tmpl = _short_template(missing=is_missing, early_stop_label=bool(spec.get('early_stop_label', True)))
         else:
             tmpl = getattr(settings, 'MISSING_PROMPT_TEMPLATE', settings.PROMPT_TEMPLATE) if is_missing else settings.PROMPT_TEMPLATE
         before_note = getattr(settings, 'BEFORE_NOTE', '') if has_before else ''
         prompt = tmpl.format(n=len(imgs), dt=dt, tid=task['tid'], before_note=before_note)
-    return {**task, 'images': imgs, 'times': times, 'prompt': prompt}
+    if hoist:
+        prompt, system = _split_hoisted_prompt(prompt, system, missing=is_missing)
+    return {**task, 'images': imgs, 'times': times, 'prompt': prompt, 'system': system}

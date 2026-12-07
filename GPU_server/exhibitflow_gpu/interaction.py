@@ -101,49 +101,9 @@ def _missing_detect_cfg():
 
 
 def hand_at_own_head(rec, anchor):
-    x1, y1, x2, y2 = rec['box']
-    box_h = max(y2 - y1, 1e-3)
-    thr = CFG['pose_conf_thr']
-    if any(math.dist(anchor, rec['kp'][k]) <= CFG['self_touch_head_frac'] * box_h
-           for k in HEAD_IDX if rec['kc'][k] >= thr):
-        return True
-    sh_vis = [k for k in (5, 6) if rec['kc'][k] >= thr]
-    hx = 0.5 * (rec['kp'][5][0] + rec['kp'][6][0]) if len(sh_vis) == 2 else 0.5 * (x1 + x2)
-    hy2 = min(rec['kp'][k][1] for k in sh_vis) if sh_vis else (y1 + 0.20 * box_h)
-    hy2 = max(y1 + 0.12 * box_h, min(y1 + 0.24 * box_h, hy2))
-    hw = 0.32 * abs(rec['kp'][5][0] - rec['kp'][6][0]) if len(sh_vis) == 2 else 0.12 * box_h
-    hw = max(0.08 * box_h, min(0.16 * box_h, hw))
-    if (hx - hw <= anchor[0] <= hx + hw) and (y1 <= anchor[1] <= hy2):
-        if anchor[1] >= y1 + 0.04 * box_h:
-            return True
-        if len(sh_vis) == 2 and abs(anchor[0] - hx) <= 0.5 * abs(rec['kp'][5][0] - rec['kp'][6][0]):
-            return True
-    return False
-
-
-def occluded_offhand_in_torso(rec, hand, anchor):
-    """True nếu người quay lưng và cổ tay tin cậy thấp nằm kẹt bên trong vùng thân."""
-    kp, kc = rec.get('kp'), rec.get('kc')
-    if kp is None or kc is None:
-        return False
-    thr = float(CFG['pose_conf_thr'])
-    if any(kc[k] >= thr for k in HEAD_IDX):
-        return False
-    if kc[5] < thr or kc[6] < thr:
-        return False
     box_h = max(rec['box'][3] - rec['box'][1], 1e-3)
-    sh_min_x = min(kp[5][0], kp[6][0])
-    sh_max_x = max(kp[5][0], kp[6][0])
-    sh_y = 0.5 * (kp[5][1] + kp[6][1])
-    hip_ys = [kp[k][1] for k in (11, 12) if kc[k] >= thr]
-    hip_y = max(hip_ys) if hip_ys else (rec['box'][1] + 0.58 * box_h)
-    w_idx = WRIST_IDX[hand]
-    w_conf = float(kc[w_idx]) if w_idx < len(kc) else 0.0
-    return (
-        (sh_min_x + 0.05 * box_h <= anchor[0] <= sh_max_x - 0.05 * box_h)
-        and (sh_y <= anchor[1] <= hip_y)
-        and w_conf < float(CFG.get('occluded_wrist_conf_thr', 0.45))
-    )
+    return any(math.dist(anchor, rec['kp'][k]) <= CFG['self_touch_head_frac'] * box_h
+               for k in HEAD_IDX if rec['kc'][k] >= CFG['pose_conf_thr'])
 
 
 def arm_at_rest(rec, hand, anchor):
@@ -222,8 +182,6 @@ def contact_gate(rec, hand, anchor, aid, pedestal_foot, work_width=None):
             return 'depth_mismatch'
     if hand_at_own_head(rec, anchor):
         return 'self_touch'
-    if occluded_offhand_in_torso(rec, hand, anchor):
-        return 'occluded_wrist'
     if CFG['state_reject_rest_arm'] and arm_at_rest(rec, hand, anchor):
         return 'arm_at_rest'
     return None
@@ -358,7 +316,7 @@ def _scene_ref_frame(ctx, frame_idx):
     return None, None
 
 
-def _render_and_save_snapshot(g, snap):
+def _render_and_save_snapshot(g, snap, io_exec=None):
     """Render JPEG crops, contact sheet, and prompt on disk from an immutable RAM snapshot."""
     t0 = time.perf_counter()
     gdir, snap_ctx, used = snap['gdir'], snap['ctx'], snap['used']
@@ -368,34 +326,77 @@ def _render_and_save_snapshot(g, snap):
     prompt = snap['prompt']
     (gdir / 'marked').mkdir(parents=True, exist_ok=True)
     (gdir / 'clean').mkdir(exist_ok=True)
+
+    sample_img = ref_img if ref_img is not None else (next(iter(frame_imgs.values()), None) if frame_imgs else None)
+    need_mask = False
+    if sample_img is not None:
+        sh, sw = sample_img.shape[:2]
+        need_mask = crop_intersects_mask_regions(g.get('crop'), sw, sh)
+
     tiles, images, times = [], [], []
+    secondary_writes = []
+    want_marked = (image_set == 'marked')
+
     if ref_img is not None:
-        r_img = mask_regions(ref_img)
+        if need_mask:
+            ref_cache = snap.get('ref_cache')
+            if isinstance(ref_cache, dict) and ref_idx in ref_cache:
+                r_img = ref_cache[ref_idx]
+            else:
+                r_img = mask_regions(ref_img)
+                if isinstance(ref_cache, dict):
+                    ref_cache[ref_idx] = r_img
+        else:
+            r_img = ref_img
         b_marked = render_crop(r_img, ref_idx, g, snap_ctx, marked=True, before=True)
         b_clean = render_crop(r_img, ref_idx, g, snap_ctx, marked=False, before=True)
         pb_m = gdir / 'marked' / f'00_before_f{ref_idx:05d}.jpg'
         pb_c = gdir / 'clean' / f'00_before_f{ref_idx:05d}.jpg'
-        cv2.imwrite(str(pb_m), b_marked, [cv2.IMWRITE_JPEG_QUALITY, 92])
-        cv2.imwrite(str(pb_c), b_clean, [cv2.IMWRITE_JPEG_QUALITY, 92])
+        if want_marked:
+            cv2.imwrite(str(pb_m), b_marked, [cv2.IMWRITE_JPEG_QUALITY, 92])
+            secondary_writes.append((pb_c, b_clean))
+        else:
+            cv2.imwrite(str(pb_c), b_clean, [cv2.IMWRITE_JPEG_QUALITY, 92])
+            secondary_writes.append((pb_m, b_marked))
         tiles.append(b_marked)
-        images.append(str(pb_m if image_set == 'marked' else pb_c))
+        images.append(str(pb_m if want_marked else pb_c))
         times.append(None)
+
     off = 1 if ref_img is not None else 0
     for k, fi in enumerate(used):
-        f_img = mask_regions(frame_imgs[fi])
+        raw_img = frame_imgs[fi]
+        f_img = mask_regions(raw_img) if need_mask else raw_img
         marked = render_crop(f_img, fi, g, snap_ctx)
+        clean = render_crop(f_img, fi, g, snap_ctx, False)
         p_m, p_c = gdir / 'marked' / f'{k + off:02d}_f{fi:05d}.jpg', gdir / 'clean' / f'{k + off:02d}_f{fi:05d}.jpg'
-        cv2.imwrite(str(p_m), marked, [cv2.IMWRITE_JPEG_QUALITY, 92])
-        cv2.imwrite(str(p_c), render_crop(f_img, fi, g, snap_ctx, False), [cv2.IMWRITE_JPEG_QUALITY, 92])
+        if want_marked:
+            cv2.imwrite(str(p_m), marked, [cv2.IMWRITE_JPEG_QUALITY, 92])
+            secondary_writes.append((p_c, clean))
+        else:
+            cv2.imwrite(str(p_c), clean, [cv2.IMWRITE_JPEG_QUALITY, 92])
+            secondary_writes.append((p_m, marked))
         tiles.append(marked)
-        images.append(str(p_m if image_set == 'marked' else p_c))
+        images.append(str(p_m if want_marked else p_c))
         times.append(round((fi - ws) / fps, 3))
-    sheet = contact_sheet(tiles)
-    if sheet is not None:
-        cv2.imwrite(str(gdir / 'sheet.jpg'), sheet)
-    (gdir / 'prompt.txt').write_text(prompt, encoding='utf-8')
+
+    def _flush_secondary():
+        for path, img_arr in secondary_writes:
+            cv2.imwrite(str(path), img_arr, [cv2.IMWRITE_JPEG_QUALITY, 92])
+        sheet = contact_sheet(tiles)
+        if sheet is not None:
+            cv2.imwrite(str(gdir / 'sheet.jpg'), sheet)
+        (gdir / 'prompt.txt').write_text(prompt, encoding='utf-8')
+
+    io_future = None
+    if io_exec is not None:
+        io_future = io_exec.submit(_flush_secondary)
+    else:
+        _flush_secondary()
     g['export_ms'] = round((time.perf_counter() - t0) * 1e3, 2)
-    return dict(images=images, times=times)
+    out = dict(images=images, times=times)
+    if io_future is not None:
+        out['io_future'] = io_future
+    return out
 
 
 def _box_point_dist(px, py, box):
@@ -576,6 +577,7 @@ def prepare_task_for_vlm(ctx, g, async_export=False):
         fps=ctx.fps,
         ref_idx=ref_idx,
         ref_img=ref_img,
+        ref_cache=ctx.__dict__.setdefault('_masked_ref_cache', {}),
         frame_imgs=frame_imgs,
         image_set=settings.VLM_IMAGE_SET,
         prompt=prompt,
@@ -597,7 +599,7 @@ def prepare_task_for_vlm(ctx, g, async_export=False):
     )
     if async_export:
         g['snap_ms'] = round((time.perf_counter() - t0) * 1e3, 2)
-        task['_export'] = lambda g=g, snap=snap: _render_and_save_snapshot(g, snap)
+        task['_export'] = lambda g=g, snap=snap, io_exec=None: _render_and_save_snapshot(g, snap, io_exec=io_exec)
     else:
         exported = _render_and_save_snapshot(g, snap)
         task.update(exported)
@@ -1214,8 +1216,68 @@ class OnlineInteraction:
         self.pedestal_foot = {a['id']: a['box'][3] for a in artifacts if a.get('pedestal') and a.get('box') is not None}
         self.missing_detector.reset_scene(artifacts, masks, ref_idx=ref_idx, scene_start=scene_start, ref_frame=ref_frame)
 
-    def deactivate_artifact(self, aid):
+    def deactivate_artifact(self, aid, force_flush_others=False, exclude_tid=None):
         aid = int(aid)
+        if force_flush_others:
+            cur_frame = max(0, int(getattr(self.ctx, 'last_frame', 0) or 0))
+            fps = max(float(self.fps or 25.0), 1e-3)
+            lookback = max(1, int(round(10.0 * fps)))
+            excl = int(exclude_tid) if exclude_tid is not None else None
+            with self._state_lock:
+                open_pairs = [p for p in self.open_ev if p[1] == aid and (excl is None or p[0] != excl)]
+                to_force_close = [self.open_ev.pop(p) for p in open_pairs]
+                known_tids = {
+                    int(t['tid']) for t in self.tasks
+                    if aid in (t.get('artifact_ids') or ()) and (cur_frame - int(t.get('end', 0))) <= lookback
+                } | {
+                    int(g['tid']) for g in self.pending
+                    if aid in (g.get('artifact_ids') or ())
+                }
+                all_dm = dict(self._all_dist_maps)
+            for e in to_force_close:
+                self._close(e, force=True)
+            forced_tids = {int(e['track_id']) for e in to_force_close}
+            near_hits = self.missing_detector._find_near_persons(
+                aid, max(0, cur_frame - 15), cur_frame, [], all_dm, _missing_detect_cfg(), fps,
+            )
+            max_win_frames = max(1, int(EXPORT['max_window_sec'] * fps))
+            pre_frames = int(EXPORT['pre_sec'] * fps)
+            art_by_id = getattr(self.ctx, 'artifact_by_id', None) or {}
+            for other_tid, min_nd in near_hits:
+                other_tid = int(other_tid)
+                if (excl is not None and other_tid == excl) or other_tid in known_tids or other_tid in forced_tids:
+                    continue
+                s_f = max(0, cur_frame - 15)
+                e = dict(
+                    eid=len(self.events),
+                    track_id=other_tid,
+                    artifact_id=aid,
+                    hand='suspect_missing',
+                    event_type='suspect_missing',
+                    missing=True,
+                    carry=False,
+                    start_frame=s_f,
+                    end_frame=cur_frame,
+                    contact_frames=[cur_frame],
+                    min_norm_dist=round(float(min_nd), 4) if min_nd is not None else None,
+                    peak=cur_frame,
+                    missing_score=None,
+                    group=None,
+                )
+                self.events.append(e)
+                g = self._new_group(e)
+                g['artifact_ids'] = [aid] if (aid >= 0 and (not art_by_id or aid in art_by_id)) else []
+                g['missing'] = True
+                g['event_type'] = 'suspect_missing'
+                ws = max(0, s_f - pre_frames, cur_frame - max_win_frames + 1)
+                g['window'] = [ws, cur_frame]
+                self.pending.append(g)
+            to_submit = [g for g in self.pending if aid in (g.get('artifact_ids') or ()) and (excl is None or int(g['tid']) != excl)]
+            for g in to_submit:
+                self.pending.remove(g)
+                g['window'][1] = min(g['window'][1], cur_frame) if cur_frame > 0 else g['window'][1]
+                self._submit(g)
+
         with self._state_lock:
             if aid not in self.active_aids and aid in self.removed_aids:
                 return False
@@ -1223,10 +1285,11 @@ class OnlineInteraction:
             self.removed_aids.add(aid)
             self.dist_maps.pop(aid, None)
             active_copy = set(self.active_aids)
-        for pair in [p for p in self.open_ev if p[1] == aid]:
-            self._close(self.open_ev.pop(pair))
-        for pair in [p for p in self.pair_states if p[1] == aid]:
-            self.pair_states.pop(pair, None)
+            rem_open = [self.open_ev.pop(p) for p in [p for p in self.open_ev if p[1] == aid]]
+            for pair in [p for p in self.pair_states if p[1] == aid]:
+                self.pair_states.pop(pair, None)
+        for e in rem_open:
+            self._close(e)
         if hasattr(self.ctx, 'update_scene_masks'):
             self.ctx.update_scene_masks(getattr(self.ctx, 'cur_scene', 0), active_copy)
         return True
@@ -1300,7 +1363,7 @@ class OnlineInteraction:
                 self._track_suppressed_aid[tid] = aids[0]
         if deact_aid is not None:
             self.missing_detector.mark_removed(deact_aid)
-            self.deactivate_artifact(deact_aid)
+            self.deactivate_artifact(deact_aid, force_flush_others=True, exclude_tid=tid)
         return decision, behavior
 
     def frame_states(self, i, recs):
@@ -1627,9 +1690,9 @@ class OnlineInteraction:
             if i - self.open_ev[pair]['end_frame'] > self.merge_gap:
                 self._close(self.open_ev.pop(pair))
 
-    def _close(self, e):
+    def _close(self, e, force=False):
         e['hand'] = '+'.join(sorted(e.pop('_hands')))
-        if e['group'] is None and e['end_frame'] - e['start_frame'] + 1 < effective_event_min_frames():
+        if not force and e['group'] is None and e['end_frame'] - e['start_frame'] + 1 < effective_event_min_frames():
             self._reject(e['start_frame'], e['track_id'], 'event_too_short')
             return
         e['eid'] = len(self.events)
