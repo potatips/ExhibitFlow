@@ -252,3 +252,29 @@ def test_colab_vlm_benchmark_notebook_valid_ast_and_refs() -> None:
     for idx, cell in enumerate(code_cells, start=1):
         src = ''.join(cell['source'])
         ast.parse(src, filename=f'colab_cell_{idx}.py')
+
+
+def test_kaggle_vlm_benchmark_notebook_valid_ast_and_refs() -> None:
+    kaggle_nb = GPU_SERVER_DIR / 'notebooks' / 'exhibitflow_vlm_benchmark_kaggle.ipynb'
+    assert kaggle_nb.is_file()
+    raw = kaggle_nb.read_text(encoding='utf-8')
+    nb = json.loads(raw)
+    assert nb['nbformat'] == 4
+    assert isinstance(nb['cells'], list) and len(nb['cells']) >= 7
+    assert nb['metadata'].get('kaggle', {}).get('isGpuEnabled') is True
+    assert nb['metadata'].get('kaggle', {}).get('isInternetEnabled') is True
+
+    assert '1XOhFYC0jUGxzze3NtwqRoEsX4SVYO-Oe' in raw
+    assert 'prepare_vlm_bench_dataset.py' in raw
+    assert 'bench_vlm_ab.py' in raw
+    assert '/kaggle/working' in raw
+
+    assert not re.search(r'hf_[A-Za-z0-9]{10,}', raw)
+    assert not re.search(r'GPU_TOKEN\s*=\s*["\'][^"\']+["\']', raw)
+
+    code_cells = [c for c in nb['cells'] if c['cell_type'] == 'code']
+    assert len(code_cells) == 7
+    for idx, cell in enumerate(code_cells, start=1):
+        src = ''.join(cell['source'])
+        ast.parse(src, filename=f'kaggle_cell_{idx}.py')
+
