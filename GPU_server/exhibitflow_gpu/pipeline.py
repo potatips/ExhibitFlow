@@ -93,6 +93,8 @@ def _performance(ctx, vlm_records):
     fps = (len(fl) - 1) / span if span > 0 else 0.0
     pause_s = sum(e - s for s, e in ctx.pauses)
     inf = [r['infer_s'] for r in vlm_records if r.get('status') == 'ok']
+    prep = [r['prep_s'] for r in vlm_records if r.get('status') == 'ok' and r.get('prep_s') is not None]
+    gen = [r['generate_s'] for r in vlm_records if r.get('status') == 'ok' and r.get('generate_s') is not None]
     from . import prof
     for m in (ctx.M.tracker, ctx.M.pose, ctx.M.hand):    # kéo bộ đếm thời gian của tiến trình con về
         if hasattr(m, 'collect_prof'):
@@ -107,6 +109,8 @@ def _performance(ctx, vlm_records):
         stages=stages, breakdown=breakdown,
         vlm=dict(n_tasks=len(vlm_records), n_ok=len(inf), infer_mean_s=round(float(np.mean(inf)), 3) if inf else None,
                  infer_p95_s=_pct(inf, 95),
+                 prep_mean_s=round(float(np.mean(prep)), 3) if prep else None,
+                 generate_mean_s=round(float(np.mean(gen)), 3) if gen else None,
                  queue_wait_mean_s=round(float(np.mean([r['queue_wait_s'] for r in vlm_records])), 3) if vlm_records else None),
         gpu_peak_gb=ctx.gpu_peak_gb)
 
@@ -174,7 +178,13 @@ def video_result(ctx, vpath, d, models, vlm_records, load_times):
             window_frames=[int(x) for x in g['window']], status=g.get('vlm_status'),
             decision=g.get('decision'), label=r.get('label'), confidence=g.get('vlm_conf'), evidence=g.get('vlm_evidence'),
             raw=r.get('raw'), n_images=r.get('n_images'), n_input_tokens=r.get('n_input_tokens'),
+            n_output_tokens=r.get('n_output_tokens'),
             latency_s=r.get('latency_s'), infer_s=r.get('infer_s'), prefill_s=r.get('prefill_s'),
+            prep_s=r.get('prep_s'), generate_s=r.get('generate_s'),
+            prompt_ms=r.get('prompt_ms'), predicted_ms=r.get('predicted_ms'),
+            cache_n=r.get('cache_n'), prompt_n=r.get('prompt_n'), predicted_n=r.get('predicted_n'),
+            prompt_tok_per_s=r.get('prompt_tok_per_s'), output_tok_per_s=r.get('output_tok_per_s'),
+            export_ms=r.get('export_ms') if r.get('export_ms') is not None else g.get('export_ms'),
             queue_wait_s=r.get('queue_wait_s'), error=r.get('error')))
     labels = Counter(a['behavior'] for a in alerts)
     diagnostics = ctx.inter.diagnostics() if hasattr(ctx.inter, 'diagnostics') else {}
@@ -269,8 +279,12 @@ def run_pipeline(videos, out_dir=None, work_dir=None, config_files=(), overrides
             print(f"\n▶ {key} | {d['n']} frames @ {d['fps']:.1f}fps | {d['NW']}x{d['NH']}")
             try:
                 ctx = run_video(EXP, key, d, M, vlm, arts[key], RT['mode'], RT)
-                vlm.drain()
-                finalize_video(ctx)
+                if not getattr(ctx, '_vlm_drained', False) or vlm.pending() > 0:
+                    vlm.drain()
+                    ctx.drain_clips()
+                    finalize_video(ctx)
+                elif not getattr(ctx, '_finalized', False):
+                    finalize_video(ctx)
                 recs = [r for r in vlm.records if r['task_id'].startswith(f'{EXP}/{key}/')]
                 res = video_result(ctx, vpath, d, models, recs, M.load_times)
                 vdir = ctx.dir

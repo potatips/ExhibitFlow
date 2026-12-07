@@ -32,11 +32,12 @@ command -v git >/dev/null 2>&1 || { echo "[llama] missing git"; exit 2; }
 
 arch="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | tr -d '.' | sort -u | paste -sd';' || true)"
 [ -z "$arch" ] && arch="75;80;86;89;90"
-echo "[llama] Building llama.cpp (CUDA arch: $arch)..."
+GGML_NATIVE="${GGML_NATIVE:-ON}"
+echo "[llama] Building llama.cpp (CUDA arch: $arch, GGML_NATIVE=$GGML_NATIVE)..."
 
 src="$(mktemp -d)/llama.cpp"
 git clone --depth 1 https://github.com/ggml-org/llama.cpp "$src"
-cmake -S "$src" -B "$src/build" -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DGGML_NATIVE=OFF \
+cmake -S "$src" -B "$src/build" -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DGGML_NATIVE="$GGML_NATIVE" \
       -DCMAKE_CUDA_ARCHITECTURES="$arch" -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF
 cmake --build "$src/build" --config Release --target llama-server -j"$(nproc)"
 

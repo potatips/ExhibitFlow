@@ -8,6 +8,17 @@ models:
     max_side: 512            # cạnh dài tối đa của ảnh (px)
     short_json: true         # chỉ trả {"label", "confidence"}
     max_new_tokens: 64
+    # Tối ưu Cat A (không đổi độ chính xác; có thể ghi đè qua biến môi trường EF_VLM_*):
+    cache_prompt: true             # EF_VLM_CACHE_PROMPT: giữ KV prefix cache giữa các lượt gọi
+    decode_mode: stop_brace        # EF_VLM_DECODE_MODE: default | stop_brace | early_stop_label | assistant_prefill
+    hoist_static_prompt: false     # EF_VLM_HOIST_STATIC_PROMPT (Cat B opt-in: đưa rubric lên system prompt)
+    raw_jpeg_passthrough: true     # EF_VLM_RAW_JPEG_PASSTHROUGH: tránh giải mã + nén lại JPEG qua PIL
+    measure_gpu_mem: once          # EF_VLM_MEASURE_GPU_MEM: once | always | never (tránh gọi nvidia-smi mỗi task)
+    ctx_size: null                 # EF_VLM_CTX_SIZE: null = tự chọn (4096*np cho <=512px, 8192*np cho >512px)
+    batch_size: 2048               # EF_VLM_BATCH_SIZE
+    ubatch_size: 1024              # EF_VLM_UBATCH_SIZE
+    threads: null                  # EF_VLM_THREADS: null = min(8, cpu_count)
+    extra_args: ""                 # EF_VLM_EXTRA_ARGS
     # Muốn chính xác hơn (chậm hơn ~3x trên T4, F1 0.74-0.79 thay vì 0.69):
     #   n_images: 12
     #   max_side: 768
