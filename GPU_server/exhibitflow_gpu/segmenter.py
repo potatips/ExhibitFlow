@@ -91,6 +91,29 @@ def _is_background_label(label):
     return all(tok in bg for tok in tokens)
 
 
+def _is_border_sliver(box, W, H, cfg=None):
+    """True nếu box chạm sát mép ảnh và quá mảnh hoặc tỷ lệ cạnh quá dài (ví dụ mép rèm/khung cửa ở biên)."""
+    if box is None or W <= 0 or H <= 0:
+        return False
+    c = cfg or SEGMENTATION_CFG
+    x1, y1, x2, y2 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+    bw = max(x2 - x1, 1e-3)
+    bh = max(y2 - y1, 1e-3)
+    margin = float(c.get('border_margin_px', 2.0))
+    touches_lr = (x1 <= margin) or (x2 >= W - margin)
+    touches_tb = (y1 <= margin) or (y2 >= H - margin)
+    if not (touches_lr or touches_tb):
+        return False
+    min_side_frac = float(c.get('border_min_side_frac', 0.025))
+    max_aspect = float(c.get('border_max_aspect', 4.5))
+    aspect = max(bw / bh, bh / bw)
+    return (
+        (touches_lr and bw < min_side_frac * W)
+        or (touches_tb and bh < min_side_frac * H)
+        or (aspect > max_aspect)
+    )
+
+
 def _is_painting(label):
     phrases = list(SEGMENTATION_CFG['painting_phrases']) + ['wall art', 'artwork on wall']
     return any(w in str(label) for w in phrases)
@@ -313,7 +336,7 @@ class GroundingDinoSAM:
                 if max_keep is not None and added >= max_keep:
                     break
                 box, label = boxes[i], labels[i] or 'object'
-                if _is_background_label(label):
+                if _is_background_label(label) or _is_border_sliver(box, W, H, C):
                     continue
                 if max_area is not None and (box[2] - box[0]) * (box[3] - box[1]) > max_area * W * H:
                     continue
@@ -321,6 +344,9 @@ class GroundingDinoSAM:
                 if mask is None or mask.sum() / max(1.0, (box[2] - box[0]) * (box[3] - box[1])) < C['min_mask_fill']:
                     continue
                 if max_area is not None and int(mask.sum()) > max_area * W * H:
+                    continue
+                mys, mxs = np.nonzero(mask)
+                if len(mys) == 0 or _is_border_sliver([mxs.min(), mys.min(), mxs.max() + 1, mys.max() + 1], W, H, C):
                     continue
                 aid = id_offset + i
                 why = artifact_is_person(mask, box, person_boxes, sample_frames, tracks, ref_idx)
@@ -448,7 +474,7 @@ SCENE_ID_STEP = 10000    # id hiện vật của cảnh k = id gốc + k * 10000
 def artifact_cache_dir(key, seg_spec, ref_idx, sample_idxs=None):
     refs = [int(i) for i in (sample_idxs if sample_idxs is not None else [ref_idx])]
     tag = spec_tag(dict(
-        v=5,
+        v=6,
         seg=seg_spec,
         cfg=SEGMENTATION_CFG,
         ref=int(ref_idx),

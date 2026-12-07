@@ -50,8 +50,9 @@ MODELS = dict(
                   exp=None, depth=0.33, width=0.5, num_classes=1, test_size=(608, 1088), ckpt='best_ckpt.pth',
                   low_light_boost=dict(enabled=True, luma_thr=75.0, clip_limit=2.0, tile_grid=8)),
     tracker=dict(backend='bytetrack_dma_ltc', device=GPU_A, with_reid=True,
-                 track_thresh=0.5, track_buffer=30, match_thresh=0.9,
+                 track_thresh=0.5, track_buffer=150, match_thresh=0.9,
                  reid_model='osnet_x0_25', reid_ckpt='osnet_x0_25.pth', reid_weight=0.5, reid_thresh=0.6,
+                 reid_occ_iou_thr=0.30, reid_recover_thresh=0.35, reid_recover_margin=0.06,
                  ltc_ckpt='ltc_motion_mot17.pth', ltc_min_history=10,
                  dma_ckpt='dma_gbm_mot17.gbm', min_box_area=100, max_aspect=1.6,
                  keep_predicted_frames=8, attach_min_iou=0.30, attach_stable_min_iou=0.15,
@@ -61,8 +62,8 @@ MODELS = dict(
     segmenter=dict(backend='gdino_sam', device=GPU_A, fp16=True,
                    dino='openmmlab-community/mm_grounding_dino_large_all', sam='sam2.1_b.pt'),
     vlm=dict(backend='llama_cpp', repo_id='unsloth/Qwen3-VL-8B-Instruct-GGUF', quant_file='Q4_K_M', mmproj='F16',
-             device=GPU_B, n_gpu_layers=99, ctx=16384, max_new_tokens=64, max_pixels=768 * 768, flash_attn='on',
-             n_images=8, max_side=512, short_json=True),
+             device=GPU_B, n_gpu_layers=99, ctx=16384, max_new_tokens=96, max_pixels=768 * 768, flash_attn='on',
+             n_images=5, max_side=512, short_json=True),
 )
 
 # ---------------- Engine realtime ----------------
@@ -180,13 +181,13 @@ CFG = dict(
     pose_wide_retry=True, pose_wide_edge_frac=0.08, pose_wide_pad_x=0.7, pose_wide_pad_down=0.6,
     artifact_max_person_overlap=0.6, artifact_min_person_iou=0.4, artifact_max_motion=0.35, artifact_motion_samples=8,
     pairing_max_norm_dist=3.0,
-    state_near_thr=0.9, state_contact_thr=0.35, state_hold_seconds=0.25, state_history_seconds=2.0,
+    state_near_thr=0.9, state_contact_thr=0.25, state_hold_seconds=0.25, state_history_seconds=2.0,
     state_lost_grace_frames=12,
     state_hysteresis=True, state_hysteresis_mult=1.3,
     pose_smooth=True, pose_smooth_min_cutoff=1.5, pose_smooth_beta=0.02, pose_smooth_d_cutoff=1.0,
     pose_wrist_interp_max_gap=8,
     state_min_person_h_px=80, state_reject_rest_arm=True, rest_arm_max_dx=0.10, rest_arm_min_dy=-0.12,
-    self_touch_head_frac=0.10, state_ground_max_gap=0.30,
+    self_touch_head_frac=0.18, occluded_wrist_conf_thr=0.45, state_ground_max_gap=0.30,
     foot_from_pose=True, foot_extend_min_frac=0.15, foot_extend_max_frac=0.8,
     event_merge_gap_seconds=0.5, event_min_frames=12, max_tasks_per_video=0,
     ambiguous_policy='nearest',
@@ -201,6 +202,7 @@ SEGMENTATION_CFG = dict(
     background_labels=['wall', 'floor', 'ceiling', 'room', 'hallway', 'corridor', 'window', 'door', 'curtain', 'blind', 'background'],
     pedestal_phrases=['pedestal'],
     full_thr=0.30, text_thr=0.25, max_area_frac=0.25, mask_overlap=0.80, pedestal_merge=True,
+    border_margin_px=2.0, border_min_side_frac=0.025, border_max_aspect=4.5,
     pedestal_point_frac=0.25, pedestal_max_area_ratio=4.0, pedestal_max_person_frac=0.30, min_mask_fill=0.15,
     merge_standalone_pedestal=True, pedestal_cover_merge=0.5,
     fallback_when_no_3d=False,
@@ -214,7 +216,7 @@ EXCLUDE_ARTIFACTS = {}
 MANUAL_ARTIFACTS = {}
 SEG_REF_FRAMES = {}
 
-EXPORT = dict(pre_sec=1.0, post_sec=1.5, max_window_sec=10.0, n_sample_frames=12, missing_n_images=3, crop_pad=0.4, crop_out_long=768,
+EXPORT = dict(pre_sec=1.0, post_sec=1.5, max_window_sec=10.0, n_sample_frames=5, missing_n_images=3, crop_pad=0.4, crop_out_long=768,
               before_ref=True)
 MASK_REGIONS = [[0.855, 0.925, 0.995, 0.990]]
 VLM_IMAGE_SET = 'marked'
@@ -233,33 +235,38 @@ class _PromptTemplate(str):
 
 PROMPT_TEMPLATE = _PromptTemplate('''You are a museum security analyst. The {n} images are consecutive frames \
 (about {dt:.2f}s apart, in order) cropped around ONE visitor marked with a RED box labeled "ID {tid}". \
-BLUE outline(s) mark exhibit(s).
-{before_note}Classify ONLY the red-box person's behavior toward the exhibit:
-- "normal": looking, walking, pointing, standing close without contact
-- "touching": hand makes contact with the exhibit, exhibit stays in place
-- "holding": person lifts / holds / moves the exhibit
-- "stealing": person takes the exhibit away, hides it (bag/clothes), or the exhibit is missing afterwards
+A thin BLUE outline marks the ONE target exhibit to evaluate.
+{before_note}Important rules:
+1. Judge ONLY the single exhibit outlined in BLUE. If ID {tid} touches a DIFFERENT painting without a blue outline, answer "normal".
+2. Beware 2D perspective overlap: if ID {tid} stands back from the wall and points, gestures, or holds an open palm in mid-air to present/explain the exhibit without reaching the wall, answer "normal".
+3. Answer "touching" ONLY when ID {tid} is close enough to reach the wall and their hand/fingers clearly make physical contact with the blue-outlined exhibit (including leaning/reaching in to press on it). If unsure whether the hand touches the wall or is only gesturing in mid-air, prefer "normal" or "uncertain".
+Classify ONLY the red-box person's behavior toward the blue-outlined exhibit:
+- "normal": looking, walking, pointing, open-palm gesturing in mid-air, standing close without contact, or touching a different un-outlined painting
+- "touching": hand clearly makes physical contact with the blue-outlined exhibit, exhibit stays in place
+- "holding": person lifts / holds / moves the blue-outlined exhibit
+- "stealing": person takes the blue-outlined exhibit away, hides it (bag/clothes), or the exhibit is missing afterwards
 - "uncertain": view is occluded or too small to decide
 Answer JSON only:
 {{"label": "...", "confidence": 0.0, "contact_frames": [], "evidence": "<one sentence>"}}
-"contact_frames" = the Frame numbers (1..{n}) in which the red-box person's hand is VISIBLY touching/holding the exhibit (empty list if never). Do not include frames where the hand is only approaching or near.''')
+"contact_frames" = the Frame numbers (1..{n}) in which the red-box person's hand is VISIBLY touching/holding the exhibit (empty list if never). Do not include frames where the hand is only approaching or gesturing.''')
 MISSING_PROMPT_TEMPLATE = _PromptTemplate('''You are a museum security analyst. The {n} images are consecutive frames \
 (about {dt:.2f}s apart, in order) cropped around ONE visitor marked with a RED box labeled "ID {tid}". \
-BLUE outline(s) mark exhibit(s).
+A thin BLUE outline marks the ONE target exhibit to evaluate.
 {before_note}IMPORTANT: Image 1 is BEFORE (the exhibit inside the BLUE outline is intact on the wall/pedestal). \
-Compare Image 1 against the later frames: if the exhibit inside the BLUE outline is now MISSING/removed from its spot or being taken/carried away by ID {tid}, answer "stealing" (even if ID {tid} is touching a nearby area, if the outlined exhibit disappeared after ID {tid} interacted with it, answer "stealing").
-Classify ONLY the red-box person's behavior toward the exhibit:
-- "normal": exhibit is still intact in place and person does not touch or take it
-- "touching": hand makes contact with the exhibit, exhibit stays in place
-- "holding": person lifts / holds / moves the exhibit while still visible
+Compare Image 1 against the later frames for ONLY the single exhibit inside the BLUE outline: if that exhibit is now MISSING/removed from its spot or being taken/carried away by ID {tid}, answer "stealing" (even if ID {tid} is touching a nearby area, if the outlined exhibit disappeared after ID {tid} interacted with it, answer "stealing").
+Classify ONLY the red-box person's behavior toward the blue-outlined exhibit:
+- "normal": blue-outlined exhibit is still intact in place and person does not touch or take it
+- "touching": hand clearly makes physical contact with the blue-outlined exhibit, exhibit stays in place
+- "holding": person lifts / holds / moves the blue-outlined exhibit while still visible
 - "stealing": exhibit inside the BLUE outline is missing/removed in later frames, or ID {tid} takes/hides/carries it away
 - "uncertain": view is occluded or too small to decide
 Answer JSON only:
 {{"label": "...", "confidence": 0.0, "contact_frames": [], "evidence": "<one sentence>"}}
 "contact_frames" = the Frame numbers (1..{n}) in which the red-box person's hand is VISIBLY touching/holding/taking the exhibit (empty list if never).''')
-SYSTEM_PROMPT = ('You are a careful CCTV analyst for a museum. Judge only what is visible in the frames. '
-                 'Touching means the hand visibly reaches the exhibit or its pedestal; being near is not touching. '
-                 'Always answer with a single JSON object and nothing else.')
+SYSTEM_PROMPT = ('You are a careful CCTV analyst for a museum. Judge only what is visible in the frames for the ONE '
+                 'blue-outlined exhibit. Watch out for 2D perspective: pointing or open-palm gesturing in mid-air while '
+                 'standing away from the wall is normal, not touching. Touching means the hand clearly reaches the wall '
+                 'and touches the exhibit or its pedestal. Always answer with a single JSON object and nothing else.')
 
 DEFAULT_PROMPT_TEMPLATE, DEFAULT_SYSTEM_PROMPT = PROMPT_TEMPLATE, SYSTEM_PROMPT
 PROMPT_FIELDS = ('n', 'dt', 'tid', 'before_note')

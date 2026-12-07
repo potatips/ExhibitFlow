@@ -29,7 +29,7 @@ def parse_response(text):
     except (TypeError, ValueError):
         conf = None
     return dict(label=label if label in LABELS else f'invalid:{label}', confidence=conf,
-                contact_frames=obj.get('contact_frames'), evidence=obj.get('evidence'))
+                contact_frames=obj.get('contact_frames'), evidence=obj.get('evidence') or obj.get('reason'))
 
 
 LLAMA_RELEASE = None
@@ -555,7 +555,9 @@ class VLMWorker(threading.Thread):
 # ---------------- Xử lý đầu vào theo cấu hình VLM: n_images / max_side / short_json ----------------
 def _short_template(missing=False):
     tmpl = getattr(settings, 'MISSING_PROMPT_TEMPLATE', settings.PROMPT_TEMPLATE) if missing else settings.PROMPT_TEMPLATE
-    return tmpl.split('Answer JSON only:')[0] + 'Answer JSON only:\n{{"label": "...", "confidence": 0.0}}'
+    return (tmpl.split('Answer JSON only:')[0]
+            + 'Answer JSON only (reason <= 15 words checking hand gesture & real wall contact):\n'
+            + '{{"reason": "...", "label": "...", "confidence": 0.0}}')
 
 
 def _resized(path, side):

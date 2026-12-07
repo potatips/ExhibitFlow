@@ -146,3 +146,23 @@ def test_pick_clean_ref_frame_prefers_zero_or_minimum_people():
     frames = {i: np.full((60, 80, 3), i, dtype=np.uint8) for i in (0, 5, 10)}
     assert segmenter.pick_clean_ref_frame([0, 5, 10], frames, detector=_StubDet({0: 2, 5: 0, 10: 1})) == 5
     assert segmenter.pick_clean_ref_frame([0, 5, 10], frames, detector=_StubDet({0: 3, 5: 2, 10: 1})) == 10
+
+
+def test_border_sliver_rejected_while_real_paintings_kept():
+    """Vật mỏng chạm sát mép ảnh ([947.8, 102.8, 960.0, 214.5]) bị loại, các tranh thật vẫn giữ nguyên."""
+    stub = _StubSegmenter(
+        main_dets=(
+            [
+                [947.8, 102.8, 960.0, 214.5],
+                [851.6, 123.0, 865.4, 153.0],
+                [75.5, 88.3, 182.8, 172.3],
+            ],
+            ['picture', 'picture frame mounted painting', 'picture frame mounted painting'],
+            np.array([0.42, 0.35, 0.40], dtype=np.float32),
+        ),
+    )
+    arts, _, _ = stub._segment(_blank_frame(), 0, [], {0: _blank_frame()}, {0: []})
+    boxes = [a['box'] for a in arts]
+    assert [947.8, 102.8, 960.0, 214.5] not in boxes
+    assert [851.6, 123.0, 865.4, 153.0] in boxes
+    assert [75.5, 88.3, 182.8, 172.3] in boxes

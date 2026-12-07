@@ -45,7 +45,7 @@ def effective_hold_seconds():
 def effective_contact_thr(is_pedestal=False):
     """Ngưỡng khoảng cách chạm chuẩn hoá (nới lên 0.45 cho mask bệ pedestal khi relaxed_gate=True)."""
     base = float(CFG['state_contact_thr'])
-    if is_pedestal and CFG.get('relaxed_gate', False) and base == _BASE_CONTACT_THR:
+    if is_pedestal and CFG.get('relaxed_gate', False) and base in (_BASE_CONTACT_THR, 0.25):
         return float(CFG.get('relaxed_pedestal_contact_thr', 0.45))
     return base
 
@@ -101,9 +101,49 @@ def _missing_detect_cfg():
 
 
 def hand_at_own_head(rec, anchor):
+    x1, y1, x2, y2 = rec['box']
+    box_h = max(y2 - y1, 1e-3)
+    thr = CFG['pose_conf_thr']
+    if any(math.dist(anchor, rec['kp'][k]) <= CFG['self_touch_head_frac'] * box_h
+           for k in HEAD_IDX if rec['kc'][k] >= thr):
+        return True
+    sh_vis = [k for k in (5, 6) if rec['kc'][k] >= thr]
+    hx = 0.5 * (rec['kp'][5][0] + rec['kp'][6][0]) if len(sh_vis) == 2 else 0.5 * (x1 + x2)
+    hy2 = min(rec['kp'][k][1] for k in sh_vis) if sh_vis else (y1 + 0.20 * box_h)
+    hy2 = max(y1 + 0.12 * box_h, min(y1 + 0.24 * box_h, hy2))
+    hw = 0.32 * abs(rec['kp'][5][0] - rec['kp'][6][0]) if len(sh_vis) == 2 else 0.12 * box_h
+    hw = max(0.08 * box_h, min(0.16 * box_h, hw))
+    if (hx - hw <= anchor[0] <= hx + hw) and (y1 <= anchor[1] <= hy2):
+        if anchor[1] >= y1 + 0.04 * box_h:
+            return True
+        if len(sh_vis) == 2 and abs(anchor[0] - hx) <= 0.5 * abs(rec['kp'][5][0] - rec['kp'][6][0]):
+            return True
+    return False
+
+
+def occluded_offhand_in_torso(rec, hand, anchor):
+    """True nếu người quay lưng và cổ tay tin cậy thấp nằm kẹt bên trong vùng thân."""
+    kp, kc = rec.get('kp'), rec.get('kc')
+    if kp is None or kc is None:
+        return False
+    thr = float(CFG['pose_conf_thr'])
+    if any(kc[k] >= thr for k in HEAD_IDX):
+        return False
+    if kc[5] < thr or kc[6] < thr:
+        return False
     box_h = max(rec['box'][3] - rec['box'][1], 1e-3)
-    return any(math.dist(anchor, rec['kp'][k]) <= CFG['self_touch_head_frac'] * box_h
-               for k in HEAD_IDX if rec['kc'][k] >= CFG['pose_conf_thr'])
+    sh_min_x = min(kp[5][0], kp[6][0])
+    sh_max_x = max(kp[5][0], kp[6][0])
+    sh_y = 0.5 * (kp[5][1] + kp[6][1])
+    hip_ys = [kp[k][1] for k in (11, 12) if kc[k] >= thr]
+    hip_y = max(hip_ys) if hip_ys else (rec['box'][1] + 0.58 * box_h)
+    w_idx = WRIST_IDX[hand]
+    w_conf = float(kc[w_idx]) if w_idx < len(kc) else 0.0
+    return (
+        (sh_min_x + 0.05 * box_h <= anchor[0] <= sh_max_x - 0.05 * box_h)
+        and (sh_y <= anchor[1] <= hip_y)
+        and w_conf < float(CFG.get('occluded_wrist_conf_thr', 0.45))
+    )
 
 
 def arm_at_rest(rec, hand, anchor):
@@ -182,6 +222,8 @@ def contact_gate(rec, hand, anchor, aid, pedestal_foot, work_width=None):
             return 'depth_mismatch'
     if hand_at_own_head(rec, anchor):
         return 'self_touch'
+    if occluded_offhand_in_torso(rec, hand, anchor):
+        return 'occluded_wrist'
     if CFG['state_reject_rest_arm'] and arm_at_rest(rec, hand, anchor):
         return 'arm_at_rest'
     return None
@@ -276,15 +318,13 @@ def render_crop(img_store, fi, g, ctx, marked=True, before=False):
         return img
     T = lambda pts: (np.asarray(pts, np.float32) * ctx.Sst - np.array([x1, y1], np.float32)) * sc
     th = max(2, EXPORT['crop_out_long'] // 300)
+    art_th = max(1, EXPORT['crop_out_long'] // 450)
     fs = max(0.7, EXPORT['crop_out_long'] / 900)
     for aid in g['artifact_ids']:
         if aid not in ctx.artifact_by_id:
             continue
         for c in ctx.art.contours.get(aid, []):
-            cv2.polylines(img, [T(c).astype(np.int32)], True, (255, 90, 0), th)
-        a = ctx.artifact_by_id[aid]
-        p = T([[a['box'][0], a['box'][3]]])[0]
-        put_label(img, f'EXHIBIT {aid}', (p[0], p[1] + 6 + int(22 * fs)), (200, 70, 0), fs)
+            cv2.polylines(img, [T(c).astype(np.int32)], True, (255, 90, 0), art_th)
     if before:
         put_label(img, 'BEFORE', (6, int(28 * fs) + 6), (40, 40, 40), fs)
         return img
@@ -431,6 +471,58 @@ def _select_missing_samples(ctx, g, ws, we, n_seq=3):
     return sorted(picked)[:n_seq]
 
 
+def _select_peak_samples(ctx, g, ws, we, n_seq=5):
+    """Chọn N frame tập trung quanh đỉnh tương tác (peak) thay vì dàn đều cả đoạn đi vào/ra."""
+    avail = [fi for fi in range(ws, we + 1) if ctx.store.get(fi) is not None]
+    if not avail or len(avail) <= max(1, int(n_seq)):
+        return avail
+    n_seq = max(3, int(n_seq))
+    fps = max(float(getattr(ctx, 'fps', 25.0) or 25.0), 1e-3)
+    ev_start = int(g.get('start', ws))
+    ev_end = int(g.get('end', we))
+    peak = int(g.get('peak') if g.get('peak') is not None else (ev_start + ev_end) // 2)
+    c_frames = [
+        int(f)
+        for ev in (g.get('events') or ())
+        for f in (ev.get('contact_frames') or ())
+    ]
+    c0, c1 = (min(c_frames), max(c_frames)) if c_frames else (ev_start, ev_end)
+    f_pre = max(ws, ev_start - int(round(0.35 * fps)))
+    f_post = min(we, ev_end + int(round(0.60 * fps)))
+    half_peak = int(round(0.60 * fps))
+    p0 = max(c0, peak - half_peak)
+    p1 = min(c1, peak + half_peak)
+    if p1 < p0:
+        p0, p1 = c0, c1
+
+    n_mid = n_seq - 2
+    mid_targets = [int(round(v)) for v in np.linspace(p0, p1, n_mid).tolist()]
+    targets = [f_pre] + mid_targets + [f_post]
+
+    picked = set()
+
+    def _pick_nearest(target, pool):
+        unused = [f for f in pool if f not in picked]
+        if not unused:
+            return None
+        best = min(unused, key=lambda f: (abs(f - target), f))
+        picked.add(best)
+        return best
+
+    _pick_nearest(peak, avail)
+    for t in targets:
+        if len(picked) >= n_seq:
+            break
+        _pick_nearest(t, avail)
+
+    focus_pool = [f for f in avail if f_pre <= f <= f_post] or avail
+    while len(picked) < n_seq:
+        if _pick_nearest(peak, focus_pool) is None:
+            if _pick_nearest(peak, avail) is None:
+                break
+    return sorted(picked)[:n_seq]
+
+
 def prepare_task_for_vlm(ctx, g, async_export=False):
     """Lấy tham chiếu frame trong RAM (~<1ms); nếu async_export=True thì đẩy bước vẽ/nén/ghi JPEG sang VLMWorker."""
     t0 = time.perf_counter()
@@ -440,7 +532,7 @@ def prepare_task_for_vlm(ctx, g, async_export=False):
     if g.get('missing'):
         samples = _select_missing_samples(ctx, g, ws, we, n_seq=int(EXPORT.get('missing_n_images', 3)))
     else:
-        samples = sorted(set(np.linspace(ws, we, min(EXPORT['n_sample_frames'], we - ws + 1)).round().astype(int).tolist()))
+        samples = _select_peak_samples(ctx, g, ws, we, n_seq=int(EXPORT.get('n_sample_frames', 5)))
     g['samples'] = samples
     g['crop'], g['scale'] = plan_crop(g, ctx)
     gdir = ctx.dir / 'vlm_inputs' / g['name']
@@ -1229,8 +1321,9 @@ class OnlineInteraction:
                 self._reject(i, tid, 'no_pose')
                 continue
             box_h = rec['box'][3] - rec['box'][1]
-            saw_near = False
-            saw_contact = False
+            cx_person = 0.5 * (rec['box'][0] + rec['box'][2])
+            bw_person = max(rec['box'][2] - rec['box'][0], 1e-3)
+            hand_entries = []
             for hand in WRIST_IDX:
                 anchor, src = hand_anchor_point(rec, hand)
                 if anchor is None:
@@ -1250,8 +1343,6 @@ class OnlineInteraction:
                     self._reject(i, tid, 'no_artifact_in_range')
                     continue
                 d0, aid0 = cands[0]
-                if d0 <= CFG['state_near_thr']:
-                    saw_near = True
                 ambiguous_thr = float(CFG.get('ambiguous_diff_thr', 0.15))
                 ambiguous = len(cands) > 1 and (cands[1][0] - d0) < ambiguous_thr
                 ps = self.pair_states.setdefault((rec['id'], aid0, hand), PairState())
@@ -1268,13 +1359,35 @@ class OnlineInteraction:
                         self._reject(i, tid, 'ambiguous')
                     else:
                         self.ambiguous_resolved += 1
-                if state == 'CONTACT_LIKE':
+                w_idx = WRIST_IDX[hand]
+                w_conf = float(rec['kc'][w_idx]) if rec.get('kc') is not None and w_idx < len(rec['kc']) else 0.0
+                hand_entries.append(dict(
+                    track_id=rec['id'], artifact_id=aid0, hand=hand, norm_dist=d0, state=state,
+                    anchor_source=src, anchor_xy=(float(anchor[0]), float(anchor[1])),
+                    gate=gate, w_conf=w_conf,
+                ))
+            if len(hand_entries) == 2:
+                h0, h1 = hand_entries[0], hand_entries[1]
+                if (h0['state'] == 'CONTACT_LIKE' and h1['state'] == 'CONTACT_LIKE'
+                        and h0['artifact_id'] != h1['artifact_id']):
+                    for pri, sec in ((h0, h1), (h1, h0)):
+                        sec_in_center = abs(sec['anchor_xy'][0] - cx_person) <= 0.25 * bw_person
+                        if (pri['norm_dist'] + 0.08 < sec['norm_dist']) or (
+                            pri['w_conf'] > sec['w_conf'] + 0.15 and sec_in_center
+                        ):
+                            sec['state'] = 'NEAR'
+                            break
+            saw_near = False
+            saw_contact = False
+            for he in hand_entries:
+                if he['norm_dist'] <= CFG['state_near_thr']:
+                    saw_near = True
+                if he['state'] == 'CONTACT_LIKE':
                     saw_contact = True
-                if (state in ('NEAR', 'CONTACT_LIKE')
-                        and gate not in ('too_small', 'depth_mismatch')):
-                    near_cands[tid].append((d0, aid0, hand, state))
-                out.append(dict(track_id=rec['id'], artifact_id=aid0, hand=hand, norm_dist=d0, state=state,
-                                anchor_source=src, anchor_xy=(float(anchor[0]), float(anchor[1]))))
+                if (he['state'] in ('NEAR', 'CONTACT_LIKE')
+                        and he['gate'] not in ('too_small', 'depth_mismatch')):
+                    near_cands[tid].append((he['norm_dist'], he['artifact_id'], he['hand'], he['state']))
+                out.append({k: he[k] for k in ('track_id', 'artifact_id', 'hand', 'norm_dist', 'state', 'anchor_source', 'anchor_xy')})
             if saw_near:
                 ts['near_frames'] += 1
             if saw_contact:
@@ -1384,7 +1497,7 @@ class OnlineInteraction:
         )
         self.events.append(e)
         g = self._new_group(e)
-        g['artifact_ids'] = sorted(st['aids'])
+        g['artifact_ids'] = [st['aid']]
         g['periodic'] = True
         g['flush'] = True
         self._set_window(g)
@@ -1469,7 +1582,7 @@ class OnlineInteraction:
             )
             self.events.append(e)
             g = self._new_group(e)
-            g['artifact_ids'] = sorted(st['aids'])
+            g['artifact_ids'] = [st['aid']]
             g['periodic'] = True
             max_win_frames = max(1, int(EXPORT['max_window_sec'] * fps))
             ws = max(0, st['start_frame'] - int(EXPORT['pre_sec'] * fps), i - max_win_frames + 1)
@@ -1523,12 +1636,12 @@ class OnlineInteraction:
         self.events.append(e)
         if e['group'] is not None:
             return
-        for g in self.pending:   # gộp event cùng người chồng thời gian (như group_tasks)
-            if g['tid'] == e['track_id'] and (min(g['end'], e['end_frame']) - max(g['start'], e['start_frame']) >
-                                              0.3 * min(g['end'] - g['start'] + 1, e['end_frame'] - e['start_frame'] + 1)):
+        for g in self.pending:   # chỉ gộp event cùng người và cùng 1 hiện vật
+            if (g['tid'] == e['track_id'] and g['artifact_ids'] == [e['artifact_id']]
+                    and (min(g['end'], e['end_frame']) - max(g['start'], e['start_frame']) >
+                         0.3 * min(g['end'] - g['start'] + 1, e['end_frame'] - e['start_frame'] + 1))):
                 g['events'].append(e)
                 e['group'] = g
-                g['artifact_ids'] = sorted(set(g['artifact_ids']) | {e['artifact_id']})
                 g['start'], g['end'] = min(g['start'], e['start_frame']), max(g['end'], e['end_frame'])
                 if len(e['contact_frames']) > len(g['_main']['contact_frames']):
                     g['peak'], g['_main'] = e['peak'], e

@@ -3,11 +3,11 @@
 # exclude_artifacts, manual_artifacts, seg_ref_frames, alarm_onset, vlm_min_conf, vlm_image_set, mask_regions.
 
 models:
-  vlm:                       # cấu hình sản phẩm hiện tại = "8f_512_short" (xem README)
-    n_images: 8              # số ảnh gửi VLM (lấy đều trong 12 ảnh xuất ra)
+  vlm:                       # cấu hình sản phẩm hiện tại = "5f_peak_512_reason" (1 BEFORE + 5 peak)
+    n_images: 5              # số ảnh chuỗi quanh peak gửi VLM (+ 1 ảnh BEFORE = 6 ảnh tổng)
     max_side: 512            # cạnh dài tối đa của ảnh (px)
-    short_json: true         # chỉ trả {"label", "confidence"}
-    max_new_tokens: 64
+    short_json: true         # trả {"reason", "label", "confidence"}
+    max_new_tokens: 96
     # Muốn chính xác hơn (chậm hơn ~3x trên T4, F1 0.74-0.79 thay vì 0.69):
     #   n_images: 12
     #   max_side: 768

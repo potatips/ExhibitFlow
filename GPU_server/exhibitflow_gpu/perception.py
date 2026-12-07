@@ -418,12 +418,31 @@ def _has_close_boxes(tlbrs, pad_frac=0.15):
     return bool(hit.any())
 
 
+def _pairwise_max_iou(tlbrs):
+    """Với mỗi box trong danh sách, trả về IoU lớn nhất với bất kỳ box nào khác."""
+    a = np.asarray(tlbrs, np.float32).reshape(-1, 4)
+    n = len(a)
+    if n <= 1:
+        return [0.0] * n
+    x1 = np.maximum(a[:, 0:1], a[None, :, 0])
+    y1 = np.maximum(a[:, 1:2], a[None, :, 1])
+    x2 = np.minimum(a[:, 2:3], a[None, :, 2])
+    y2 = np.minimum(a[:, 3:4], a[None, :, 3])
+    inter = np.maximum(0.0, x2 - x1) * np.maximum(0.0, y2 - y1)
+    areas = np.maximum(0.0, a[:, 2] - a[:, 0]) * np.maximum(0.0, a[:, 3] - a[:, 1])
+    union = areas[:, None] + areas[None, :] - inter
+    iou = np.where(union > 1e-6, inter / np.maximum(union, 1e-6), 0.0)
+    np.fill_diagonal(iou, 0.0)
+    return iou.max(axis=1).tolist()
+
+
 @register('tracker', 'bytetrack_dma_ltc')
 class ByteTrackDMALTC:
     """Tham số mặc định = `make track-video-full-torch` (tools/track_video_bench.py), tinh chỉnh giảm ID switch và giữ track dự đoán."""
 
-    def __init__(self, device=GPU_A, with_reid=True, track_thresh=0.5, track_buffer=30, match_thresh=0.9,
+    def __init__(self, device=GPU_A, with_reid=True, track_thresh=0.5, track_buffer=150, match_thresh=0.9,
                  reid_model='osnet_x0_25', reid_ckpt='osnet_x0_25.pth', reid_weight=0.5, reid_thresh=0.6,
+                 reid_occ_iou_thr=0.30, reid_recover_thresh=0.35, reid_recover_margin=0.06,
                  ltc_ckpt='ltc_motion_mot17.pth', ltc_min_history=10, dma_ckpt='dma_gbm_mot17.gbm',
                  min_box_area=100, max_aspect=1.6, keep_predicted_frames=8,
                  attach_min_iou=0.30, attach_stable_min_iou=0.15, attach_stable_frames=10,
@@ -459,6 +478,9 @@ class ByteTrackDMALTC:
         self._track_state = {}
         self.tracker = None
         self.reid_stride = max(1, int(reid_stride))
+        self.reid_occ_iou_thr = float(reid_occ_iou_thr)
+        self.reid_recover_thresh = float(reid_recover_thresh)
+        self.reid_recover_margin = float(reid_recover_margin)
         self._crop_scale = 1.0
         print(f"    ByteTrack-DMA-LTC | ReID {reid_model if with_reid else 'off'} ({self.args.reid_model_path or '-'}) | "
               f"DMA {self.args.ml_weights} | LTC min_history={ltc_min_history} | "
@@ -474,6 +496,7 @@ class ByteTrackDMALTC:
         _single_thread_gbm(self.tracker)
         _profile_tracker(self.tracker)
         self._wrap_reid()
+        self._wrap_occlusion_reid()
         for name, ok in (('DMA GBM', getattr(self.tracker, 'dma', None) is not None),
                          ('LTC motion', getattr(getattr(self.tracker, 'motion_predictor', None), 'enabled', False)),
                          ('ReID', getattr(self.tracker, 'reid_extractor', None) is not None or not self.args.with_reid)):
@@ -505,6 +528,99 @@ class ByteTrackDMALTC:
                 tlbrs = np.asarray(tlbrs, np.float32) * self._crop_scale
             return orig(frame, tlbrs)
         tr._extract_reid_features = extract
+
+    def _wrap_occlusion_reid(self):
+        """Đóng băng smooth_feat khi 2 người chồng box và khôi phục ID cũ cho track mất qua ReID."""
+        tr = self.tracker
+        if tr is None or not getattr(tr, 'with_reid', False):
+            return
+        from yolox.tracker.basetrack import TrackState
+
+        orig_update = tr.update
+        occ_iou_thr = float(getattr(self, 'reid_occ_iou_thr', 0.30))
+        rec_thresh = float(getattr(self, 'reid_recover_thresh', 0.35))
+        rec_margin = float(getattr(self, 'reid_recover_margin', 0.06))
+
+        def wrapped_update(output_results, img_info, img_size, frame=None):
+            prev_smooth = {}
+            prev_feat_len = {}
+            for t in list(getattr(tr, 'tracked_stracks', ())) + list(getattr(tr, 'lost_stracks', ())):
+                sf = getattr(t, 'smooth_feat', None)
+                if sf is not None:
+                    prev_smooth[int(t.track_id)] = np.array(sf, dtype=np.float32, copy=True)
+                    prev_feat_len[int(t.track_id)] = len(getattr(t, 'features', ()))
+
+            online = orig_update(output_results, img_info, img_size, frame=frame)
+            img_w = float(img_info[1]) if img_info is not None and len(img_info) >= 2 else 960.0
+            fid = int(getattr(tr, 'frame_id', 0))
+
+            if fid > 1:
+                new_tracks = [
+                    t for t in tr.tracked_stracks
+                    if getattr(t, 'start_frame', None) == fid and getattr(t, 'curr_feat', None) is not None
+                ]
+                lost_pool = [lt for lt in tr.lost_stracks if getattr(lt, 'smooth_feat', None) is not None]
+                if new_tracks and lost_pool:
+                    cands = []
+                    for nt in new_tracks:
+                        nx1, ny1, nx2, ny2 = nt.tlbr
+                        ncx, ncy = 0.5 * (nx1 + nx2), 0.5 * (ny1 + ny2)
+                        nh = max(float(ny2 - ny1), 1.0)
+                        plausible = []
+                        for lt in lost_pool:
+                            lx1, ly1, lx2, ly2 = lt.tlbr
+                            lcx, lcy = 0.5 * (lx1 + lx2), 0.5 * (ly1 + ly2)
+                            lh = max(float(ly2 - ly1), 1.0)
+                            ratio = nh / lh
+                            if ratio < 0.5 or ratio > 2.0:
+                                continue
+                            if math.hypot(ncx - lcx, ncy - lcy) > max(2.5 * max(nh, lh), 0.35 * img_w):
+                                continue
+                            dist = 1.0 - cosine_similarity(lt.smooth_feat, nt.curr_feat)
+                            plausible.append((dist, lt))
+                        if not plausible:
+                            continue
+                        plausible.sort(key=lambda x: x[0])
+                        best_d, best_lt = plausible[0]
+                        if best_d > rec_thresh:
+                            continue
+                        if len(plausible) >= 2 and (plausible[1][0] - best_d) < rec_margin:
+                            continue
+                        cands.append((best_d, nt, best_lt))
+
+                    cands.sort(key=lambda x: x[0])
+                    used_nt, used_lt = set(), set()
+                    for _, nt, lt in cands:
+                        if id(nt) in used_nt or id(lt) in used_lt:
+                            continue
+                        used_nt.add(id(nt))
+                        used_lt.add(id(lt))
+                        lt.mean, lt.covariance = tr.kalman_filter.initiate(lt.tlwh_to_xyah(nt.tlwh))
+                        lt.state = TrackState.Tracked
+                        lt.is_activated = True
+                        lt.frame_id = fid
+                        lt.score = nt.score
+                        lt.tracklet_len = 0
+                        if hasattr(lt, '_append_motion_history'):
+                            lt._append_motion_history(fid, nt.score, is_missing=False)
+                        tr.tracked_stracks = [t for t in tr.tracked_stracks if t is not nt] + [lt]
+                        tr.lost_stracks = [t for t in tr.lost_stracks if t is not lt]
+                        online = [t for t in online if t is not nt] + [lt]
+
+            if tr.tracked_stracks:
+                max_ious = _pairwise_max_iou([t.tlbr for t in tr.tracked_stracks])
+                for t, miou in zip(tr.tracked_stracks, max_ious):
+                    tid = int(t.track_id)
+                    if miou >= occ_iou_thr and tid in prev_smooth:
+                        t.smooth_feat = prev_smooth[tid]
+                        feats_q = getattr(t, 'features', None)
+                        if feats_q is not None and tid in prev_feat_len:
+                            while len(feats_q) > prev_feat_len[tid]:
+                                feats_q.pop()
+
+            return online
+
+        tr.update = wrapped_update
 
     def _valid_track_box(self, t):
         w, h = float(t.tlwh[2]), float(t.tlwh[3])

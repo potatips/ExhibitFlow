@@ -44,7 +44,7 @@ def encode_live_jpeg(bgr, max_w=LIVE_MAX_WIDTH, quality=LIVE_JPEG_QUALITY):
 DEFAULT_SETTINGS = dict(
     # --- model ---
     vlm_backend='llama.cpp',
-    vlm_n_images=8, vlm_max_side=512, vlm_max_new_tokens=64, vlm_short_json=True,
+    vlm_n_images=5, vlm_max_side=512, vlm_max_new_tokens=96, vlm_short_json=True,
     vlm_min_conf=None,
     # --- pipeline ---
     pose_gate_norm_dist=1.5, queue_size=8, max_frames=0, alarm_show_sec=4.0,
