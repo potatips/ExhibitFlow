@@ -937,3 +937,111 @@ def test_video_result_and_save_run_preserve_vlm_timings(tmp_path: Path) -> None:
     vlm_info = next(m for m in run_json["models"] if m["role"] == "VLM")
     assert "ctx None" not in vlm_info["detail"]
     assert "ctx " in vlm_info["detail"]
+
+
+def test_rtmw_warmup_cudnn_fallback_tiers(monkeypatch: pytest.MonkeyPatch) -> None:
+    import exhibitflow_gpu.perception as ep
+
+    def _make_fake_pm(want_gpu: bool, algo_search: str):
+        class _FakeSess:
+            def get_providers(self):
+                return ["CUDAExecutionProvider", "CPUExecutionProvider"] if want_gpu else ["CPUExecutionProvider"]
+
+        pm = SimpleNamespace(
+            session=_FakeSess(),
+            backend="onnxruntime",
+            device="cuda" if want_gpu else "cpu",
+            to_openpose=False,
+            algo_search=algo_search,
+        )
+        return pm
+
+    def _make_inst(require_gpu: bool = False):
+        inst = ep.RTMWWholebodyPose.__new__(ep.RTMWWholebodyPose)
+        inst.batch = True
+        inst._algo_search = "HEURISTIC"
+        inst._rtmw_cfg = dict(mode="lightweight", device="cuda:0", want_gpu=True, threads=2, require_gpu=require_gpu)
+        inst.pose_model = _make_fake_pm(True, "HEURISTIC")
+        inst._update_on_gpu()
+        inst._smoother = None
+        return inst
+
+    # Tier 1: HEURISTIC fails with CUDNN_FE failure 8 -> DEFAULT succeeds on GPU with batch=True
+    calls_t1: list[tuple[bool, str, bool]] = []
+    inst1 = _make_inst(require_gpu=True)
+    monkeypatch.setattr(
+        inst1,
+        "_build_pose_model",
+        lambda mode, dev, want_gpu, threads, algo_search="HEURISTIC": _make_fake_pm(want_gpu, algo_search),
+    )
+
+    def _run_t1():
+        calls_t1.append((inst1.on_gpu, inst1._algo_search, inst1.batch))
+        if inst1.on_gpu and inst1._algo_search == "HEURISTIC":
+            raise RuntimeError("CUDNN_FE failure 8: HEURISTIC_QUERY_FAILED ; GPU=0")
+
+    monkeypatch.setattr(inst1, "_run_warmup_once", _run_t1)
+    inst1.warmup()
+    assert inst1.on_gpu is True
+    assert inst1._algo_search == "DEFAULT"
+    assert inst1.batch is True
+    assert calls_t1 == [(True, "HEURISTIC", True), (True, "DEFAULT", True)]
+
+    # Tier 2: HEURISTIC and DEFAULT with batch=True fail on b=4 -> DEFAULT with batch=False (b=1) succeeds on GPU
+    calls_t2: list[tuple[bool, str, bool]] = []
+    inst2 = _make_inst(require_gpu=True)
+    monkeypatch.setattr(
+        inst2,
+        "_build_pose_model",
+        lambda mode, dev, want_gpu, threads, algo_search="HEURISTIC": _make_fake_pm(want_gpu, algo_search),
+    )
+
+    def _run_t2():
+        calls_t2.append((inst2.on_gpu, inst2._algo_search, inst2.batch))
+        if inst2.on_gpu and inst2.batch:
+            raise RuntimeError("OP not supported by CUDNN Frontend: CUDNN_FE failure 8: HEURISTIC_QUERY_FAILED")
+
+    monkeypatch.setattr(inst2, "_run_warmup_once", _run_t2)
+    inst2.warmup()
+    assert inst2.on_gpu is True
+    assert inst2._algo_search == "DEFAULT"
+    assert inst2.batch is False
+    assert calls_t2 == [
+        (True, "HEURISTIC", True),
+        (True, "DEFAULT", True),
+        (True, "DEFAULT", False),
+    ]
+
+    # Tier 3a: GPU fails even at b=1 -> falls back to CPU when require_gpu=False
+    inst3 = _make_inst(require_gpu=False)
+    monkeypatch.setattr(
+        inst3,
+        "_build_pose_model",
+        lambda mode, dev, want_gpu, threads, algo_search="HEURISTIC": _make_fake_pm(want_gpu, algo_search),
+    )
+
+    def _run_t3():
+        if inst3.on_gpu:
+            raise RuntimeError("Non-zero status code returned while running Conv node. ExecuteKernel CUDNN_STATUS_NOT_SUPPORTED")
+
+    monkeypatch.setattr(inst3, "_run_warmup_once", _run_t3)
+    inst3.warmup()
+    assert inst3.on_gpu is False
+    assert inst3.pose_model.device == "cpu"
+
+    # Tier 3b: GPU fails even at b=1 with require_gpu=True -> re-raises
+    inst4 = _make_inst(require_gpu=True)
+    monkeypatch.setattr(
+        inst4,
+        "_build_pose_model",
+        lambda mode, dev, want_gpu, threads, algo_search="HEURISTIC": _make_fake_pm(want_gpu, algo_search),
+    )
+
+    def _run_t4():
+        if inst4.on_gpu:
+            raise RuntimeError("CUDNN_FE failure 8: HEURISTIC_QUERY_FAILED")
+
+    monkeypatch.setattr(inst4, "_run_warmup_once", _run_t4)
+    with pytest.raises(RuntimeError, match="HEURISTIC_QUERY_FAILED"):
+        inst4.warmup()
+
