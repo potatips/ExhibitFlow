@@ -96,16 +96,18 @@ RT = dict(
         artwork_max_disp=0.15,
         artwork_labels=('painting', 'artwork', 'wall art', 'picture frame', 'statue', 'sculpture', 'bust', 'portrait'),
     ),
-    seg_ref_default='auto',
+    seg_ref_default='first',
     seg_multi_frame=dict(
-        enabled=True,
+        enabled=False,
         step_sec=2.0,
         max_frames_per_scene=4,
     ),
+    seg_clean_window_sec=2.0,
+    seg_clean_max_candidates=5,
     seg_merge_iou=0.5,
     seg_merge_min_votes=1,
     seg_merge_keep_ref=True,
-    seg_merge_min_votes_extra=1,
+    seg_merge_min_votes_extra=2,
     scene_cut_diff=25.0,
     scene_color_cut=True,
     scene_color_hist_thr=0.35,
@@ -115,11 +117,11 @@ RT = dict(
     artifact_cache=True,
     ring_seconds=20.0,
     store_long=1280,
-    vlm_early_sec=None,
+    vlm_early_sec=1.5,
     periodic_vlm=dict(
         enabled=True,
         min_near_sec=1.0,
-        cooldown_sec=3.0,
+        cooldown_sec=5.0,
         max_near_gap_frames=5,
         flush_on_end=True,
         flush_min_sec=1.0,
@@ -127,8 +129,8 @@ RT = dict(
     ),
     missing_detect=dict(
         enabled=True,
-        check_sec=1.0,
-        sustain_sec=1.5,
+        check_sec=0.5,
+        sustain_sec=0.7,
         max_side=160,
         change_thr=0.35,
         edge_weight=0.5,
@@ -141,7 +143,10 @@ RT = dict(
         cooldown_sec=4.0,
         carry_detect=True,
         carry_change_thr=0.42,
-        carry_sustain_sec=1.5,
+        carry_sustain_sec=0.8,
+        restore_thr=0.22,
+        restore_sustain_sec=1.0,
+        max_suspect_tids=3,
     ),
     limit_cpu_threads=False,
     render_live=False,
@@ -183,7 +188,7 @@ CFG = dict(
     state_min_person_h_px=80, state_reject_rest_arm=True, rest_arm_max_dx=0.10, rest_arm_min_dy=-0.12,
     self_touch_head_frac=0.10, state_ground_max_gap=0.30,
     foot_from_pose=True, foot_extend_min_frac=0.15, foot_extend_max_frac=0.8,
-    event_merge_gap_seconds=0.5, event_min_frames=12, max_tasks_per_video=40,
+    event_merge_gap_seconds=0.5, event_min_frames=12, max_tasks_per_video=0,
     ambiguous_policy='nearest',
     ambiguous_diff_thr=0.15,
     relaxed_gate=True,
@@ -192,9 +197,10 @@ CFG = dict(
 )
 SEGMENTATION_CFG = dict(
     sculpture_phrases=['statue', 'sculpture', 'bust'],
-    painting_phrases=['painting', 'framed artwork', 'picture frame', 'artwork on wall', 'wall art', 'mounted painting'],
+    painting_phrases=['painting', 'framed artwork', 'picture frame', 'mounted painting', 'framed picture'],
+    background_labels=['wall', 'floor', 'ceiling', 'room', 'hallway', 'corridor', 'window', 'door', 'curtain', 'blind', 'background'],
     pedestal_phrases=['pedestal'],
-    full_thr=0.30, text_thr=0.25, mask_overlap=0.80, pedestal_merge=True,
+    full_thr=0.30, text_thr=0.25, max_area_frac=0.25, mask_overlap=0.80, pedestal_merge=True,
     pedestal_point_frac=0.25, pedestal_max_area_ratio=4.0, pedestal_max_person_frac=0.30, min_mask_fill=0.15,
     merge_standalone_pedestal=True, pedestal_cover_merge=0.5,
     fallback_when_no_3d=False,
@@ -208,7 +214,7 @@ EXCLUDE_ARTIFACTS = {}
 MANUAL_ARTIFACTS = {}
 SEG_REF_FRAMES = {}
 
-EXPORT = dict(pre_sec=1.0, post_sec=3.0, max_window_sec=10.0, n_sample_frames=12, missing_n_images=3, crop_pad=0.4, crop_out_long=768,
+EXPORT = dict(pre_sec=1.0, post_sec=1.5, max_window_sec=10.0, n_sample_frames=12, missing_n_images=3, crop_pad=0.4, crop_out_long=768,
               before_ref=True)
 MASK_REGIONS = [[0.855, 0.925, 0.995, 0.990]]
 VLM_IMAGE_SET = 'marked'
@@ -237,6 +243,20 @@ BLUE outline(s) mark exhibit(s).
 Answer JSON only:
 {{"label": "...", "confidence": 0.0, "contact_frames": [], "evidence": "<one sentence>"}}
 "contact_frames" = the Frame numbers (1..{n}) in which the red-box person's hand is VISIBLY touching/holding the exhibit (empty list if never). Do not include frames where the hand is only approaching or near.''')
+MISSING_PROMPT_TEMPLATE = _PromptTemplate('''You are a museum security analyst. The {n} images are consecutive frames \
+(about {dt:.2f}s apart, in order) cropped around ONE visitor marked with a RED box labeled "ID {tid}". \
+BLUE outline(s) mark exhibit(s).
+{before_note}IMPORTANT: Image 1 is BEFORE (the exhibit inside the BLUE outline is intact on the wall/pedestal). \
+Compare Image 1 against the later frames: if the exhibit inside the BLUE outline is now MISSING/removed from its spot or being taken/carried away by ID {tid}, answer "stealing" (even if ID {tid} is touching a nearby area, if the outlined exhibit disappeared after ID {tid} interacted with it, answer "stealing").
+Classify ONLY the red-box person's behavior toward the exhibit:
+- "normal": exhibit is still intact in place and person does not touch or take it
+- "touching": hand makes contact with the exhibit, exhibit stays in place
+- "holding": person lifts / holds / moves the exhibit while still visible
+- "stealing": exhibit inside the BLUE outline is missing/removed in later frames, or ID {tid} takes/hides/carries it away
+- "uncertain": view is occluded or too small to decide
+Answer JSON only:
+{{"label": "...", "confidence": 0.0, "contact_frames": [], "evidence": "<one sentence>"}}
+"contact_frames" = the Frame numbers (1..{n}) in which the red-box person's hand is VISIBLY touching/holding/taking the exhibit (empty list if never).''')
 SYSTEM_PROMPT = ('You are a careful CCTV analyst for a museum. Judge only what is visible in the frames. '
                  'Touching means the hand visibly reaches the exhibit or its pedestal; being near is not touching. '
                  'Always answer with a single JSON object and nothing else.')
@@ -250,7 +270,7 @@ ALARM_ONSET = 'vlm'
 
 # ---------------- Ghi đè cấu hình ----------------
 _DICTS = ('MODELS', 'RT', 'RUN', 'CFG', 'SEGMENTATION_CFG', 'EXPORT', 'EXCLUDE_ARTIFACTS', 'MANUAL_ARTIFACTS', 'SEG_REF_FRAMES')
-_SCALARS = ('ALARM_ONSET', 'VLM_MIN_CONF', 'VLM_IMAGE_SET', 'MASK_REGIONS', 'ANOMALY_LABELS', 'PROMPT_TEMPLATE', 'SYSTEM_PROMPT')
+_SCALARS = ('ALARM_ONSET', 'VLM_MIN_CONF', 'VLM_IMAGE_SET', 'MASK_REGIONS', 'ANOMALY_LABELS', 'PROMPT_TEMPLATE', 'MISSING_PROMPT_TEMPLATE', 'SYSTEM_PROMPT')
 
 
 def _merge_inplace(dst, over):

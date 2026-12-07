@@ -58,7 +58,7 @@ DEFAULT_SETTINGS = dict(
     realtime=False, drop_frames=True, vlm_sync=False, render_live=True,
     weights_dir='', work_dir='work', use_cpu=False,
     pipeline_mode='full',
-    scene_mode='auto',
+    scene_mode='first',
     vlm_prompt='', vlm_system_prompt='',
     # --- map 2D ---
     make_map=False,

@@ -113,3 +113,36 @@ def test_fallback_runs_only_when_main_pass_finds_nothing():
     arts, _, _ = stub._segment(_blank_frame(), 0, [], {0: _blank_frame()}, {0: []})
     assert len(stub.calls) == 2
     assert len(arts) == 1 and arts[0]['label'] == 'display case' and arts[0]['fallback'] is True
+
+
+def test_background_wall_and_oversized_masks_are_rejected():
+    """Nhãn nền như 'wall' và mask quá lớn (>25% khung hình) ở pass chính phải bị loại bỏ."""
+    stub = _StubSegmenter(
+        main_dets=(
+            [
+                [0.0, 0.0, 895.0, 540.0],
+                [50.0, 40.0, 650.0, 480.0],
+                [75.0, 89.0, 182.0, 170.0],
+            ],
+            ['wall', 'picture frame mounted painting', 'picture frame mounted painting'],
+            np.array([0.55, 0.45, 0.35], dtype=np.float32),
+        ),
+    )
+    arts, _, _ = stub._segment(_blank_frame(), 0, [], {0: _blank_frame()}, {0: []})
+    assert len(arts) == 1
+    assert arts[0]['box'] == [75.0, 89.0, 182.0, 170.0]
+
+
+def test_pick_clean_ref_frame_prefers_zero_or_minimum_people():
+    """Chọn frame đầu tiên có 0 người; nếu frame nào cũng có người thì chọn frame ít người nhất."""
+    class _StubDet:
+        def __init__(self, counts):
+            self.counts = counts
+
+        def detect(self, frame):
+            fid = int(frame[0, 0, 0])
+            return [[10, 10, 50, 100, 0.9] for _ in range(self.counts[fid])]
+
+    frames = {i: np.full((60, 80, 3), i, dtype=np.uint8) for i in (0, 5, 10)}
+    assert segmenter.pick_clean_ref_frame([0, 5, 10], frames, detector=_StubDet({0: 2, 5: 0, 10: 1})) == 5
+    assert segmenter.pick_clean_ref_frame([0, 5, 10], frames, detector=_StubDet({0: 3, 5: 2, 10: 1})) == 10

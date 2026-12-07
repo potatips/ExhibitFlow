@@ -109,12 +109,22 @@ class AlarmBoard:
             bool(self.persist) if persist is None else bool(persist))
         with self.lock:
             if use_persist:
-                out = {a['tid']: a for a in self.alarms if a.get('shown_from', 0) <= frame}
+                out = {}
+                for a in self.alarms:
+                    if a.get('shown_from', 0) <= frame:
+                        tid = a['tid']
+                        info = self.flagged.get(tid) or {}
+                        out[tid] = dict(a, behavior=info.get('behavior') or a.get('behavior'))
                 for tid, info in self.flagged.items():
                     if tid not in out and info.get('first_frame', 0) <= frame:
                         out[tid] = dict(tid=tid, behavior=info.get('behavior'), shown_from=info.get('first_frame', 0))
                 return out
-            out = {a['tid']: a for a in self.alarms if a.get('shown_from', 0) <= frame <= a.get('shown_from', 0) + hold_frames}
+            out = {}
+            for a in self.alarms:
+                if a.get('shown_from', 0) <= frame <= a.get('shown_from', 0) + hold_frames:
+                    tid = a['tid']
+                    info = self.flagged.get(tid) or {}
+                    out[tid] = dict(a, behavior=info.get('behavior') or a.get('behavior'))
             for tid in self.inherited_from:
                 if tid not in out and tid in self.flagged:
                     info = self.flagged[tid]
@@ -409,7 +419,22 @@ class VideoRun:
         self.writer = None
         self.pending_clips = {}
         self.pending_clips_lock = threading.Lock()
+        self._scene_mask_lock = threading.Lock()
         self._clip_exec = None
+
+    def update_scene_masks(self, scene_idx, active_aids):
+        """Cập nhật lại union mask và distance map của cảnh khi có hiện vật bị ẩn/khôi phục."""
+        if not (0 <= int(scene_idx) < len(self.scenes)):
+            return
+        with self._scene_mask_lock:
+            sc = self.scenes[int(scene_idx)]
+            union = np.zeros((self.d['H'], self.d['W']), bool)
+            for aid, mk in (sc.get('masks') or {}).items():
+                if int(aid) in active_aids:
+                    union |= mk
+            dist = cv2.distanceTransform((~union).astype(np.uint8), cv2.DIST_L2, 5) if union.any() else None
+            sc['union'] = union
+            sc['dist'] = dist
 
     def pause_overlap(self, a, b):
         """Tổng thời gian dừng chờ VLM nằm trong khoảng [a, b] (perf_counter) - trừ ra khi tính FPS / latency."""
@@ -557,6 +582,8 @@ class VideoRun:
     # ---- callback từ VLMWorker (thread VLM) ----
     def on_vlm_result(self, task, rec):
         decision, behavior, conf = decide(rec)
+        if hasattr(self.inter, 'on_vlm_decision'):
+            decision, behavior = self.inter.on_vlm_decision(task, rec, decision, behavior)
         rec['decision'] = decision
         with self.pending_clips_lock:
             clip_snap = self.pending_clips.pop(task['task_id'], None)
@@ -891,6 +918,9 @@ def finalize_video(ctx):
     for g in ctx.inter.tasks:
         r = ctx.vlm.results.get(g.get('task_id'))
         decision, behavior, conf = decide(r)
+        if g.get('promoted_behavior'):
+            decision = 'ANOMALY'
+            behavior = g['promoted_behavior']
         parsed = (r or {}).get('parsed') or {}
         g.update(decision=decision, behavior=behavior, vlm_conf=conf, vlm_evidence=parsed.get('evidence'),
                  vlm_status=(r or {}).get('status', g.get('vlm_status', 'not_run')), t_alarm=(r or {}).get('t_done'))

@@ -16,7 +16,7 @@ models:
 
 rt:
   pose_gate_norm_dist: 1.5   # chỉ chạy pose + hand cho người cách hiện vật <= 1.5 x chiều cao người (null = mọi người)
-  seg_ref_default: auto      # auto = tự tách cảnh (đổi camera) rồi segment mỗi cảnh | first = chỉ frame đầu
+  seg_ref_default: first     # first = segment 1 lần ở frame đầu ít người nhất | auto = tự tách cảnh (đổi camera) rồi segment mỗi cảnh
 
 # VLM trả "touching" / "holding" / "stealing" thì cảnh báo. Ngưỡng tin cậy tối thiểu (0 = không lọc):
 vlm_min_conf: 0.0

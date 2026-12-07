@@ -553,8 +553,9 @@ class VLMWorker(threading.Thread):
 
 
 # ---------------- Xử lý đầu vào theo cấu hình VLM: n_images / max_side / short_json ----------------
-def _short_template():
-    return settings.PROMPT_TEMPLATE.split('Answer JSON only:')[0] + 'Answer JSON only:\n{{"label": "...", "confidence": 0.0}}'
+def _short_template(missing=False):
+    tmpl = getattr(settings, 'MISSING_PROMPT_TEMPLATE', settings.PROMPT_TEMPLATE) if missing else settings.PROMPT_TEMPLATE
+    return tmpl.split('Answer JSON only:')[0] + 'Answer JSON only:\n{{"label": "...", "confidence": 0.0}}'
 
 
 def _resized(path, side):
@@ -596,7 +597,11 @@ def adapt_task(task, spec):
         m = re.search(r'about ([\d.]+)s apart', prompt)
         step = float(np.mean(np.diff(idx))) if len(idx) > 1 else 1.0
         dt = float(m.group(1)) * step if m else (float(np.mean(np.diff(seq_times))) if len(seq_times) > 1 else 0.0)
-        tmpl = _short_template() if short else settings.PROMPT_TEMPLATE
+        is_missing = bool(task.get('missing'))
+        if short:
+            tmpl = _short_template(missing=is_missing)
+        else:
+            tmpl = getattr(settings, 'MISSING_PROMPT_TEMPLATE', settings.PROMPT_TEMPLATE) if is_missing else settings.PROMPT_TEMPLATE
         before_note = getattr(settings, 'BEFORE_NOTE', '') if has_before else ''
         prompt = tmpl.format(n=len(imgs), dt=dt, tid=task['tid'], before_note=before_note)
     return {**task, 'images': imgs, 'times': times, 'prompt': prompt}

@@ -82,8 +82,18 @@ def _is_sculpture(label):
     return any(w in str(label) for w in SEGMENTATION_CFG['sculpture_phrases'])
 
 
+def _is_background_label(label):
+    """True nếu nhãn chỉ gồm các từ nền (wall, floor, ceiling...) chứ không phải hiện vật."""
+    tokens = re.findall(r'[a-z]+', str(label or '').strip().lower())
+    if not tokens:
+        return True
+    bg = set(SEGMENTATION_CFG.get('background_labels') or ())
+    return all(tok in bg for tok in tokens)
+
+
 def _is_painting(label):
-    return any(w in str(label) for w in SEGMENTATION_CFG['painting_phrases'])
+    phrases = list(SEGMENTATION_CFG['painting_phrases']) + ['wall art', 'artwork on wall']
+    return any(w in str(label) for w in phrases)
 
 
 def _box_contains(outer, inner, tol_frac=0.05):
@@ -303,10 +313,14 @@ class GroundingDinoSAM:
                 if max_keep is not None and added >= max_keep:
                     break
                 box, label = boxes[i], labels[i] or 'object'
+                if _is_background_label(label):
+                    continue
                 if max_area is not None and (box[2] - box[0]) * (box[3] - box[1]) > max_area * W * H:
                     continue
                 mask = self.sam_box(rgb, box)
                 if mask is None or mask.sum() / max(1.0, (box[2] - box[0]) * (box[3] - box[1])) < C['min_mask_fill']:
+                    continue
+                if max_area is not None and int(mask.sum()) > max_area * W * H:
                     continue
                 aid = id_offset + i
                 why = artifact_is_person(mask, box, person_boxes, sample_frames, tracks, ref_idx)
@@ -338,7 +352,7 @@ class GroundingDinoSAM:
                 added += 1
 
         if boxes:
-            add_candidates(boxes, labels, scores, 0)
+            add_candidates(boxes, labels, scores, 0, max_area=C.get('max_area_frac', 0.25))
         run_fallback = (C.get('fallback_when_empty', True) and not artifacts) or (
             C.get('fallback_when_no_3d', False) and not any(_is_3d(a['label']) for a in artifacts)
         )
@@ -434,17 +448,19 @@ SCENE_ID_STEP = 10000    # id hiện vật của cảnh k = id gốc + k * 10000
 def artifact_cache_dir(key, seg_spec, ref_idx, sample_idxs=None):
     refs = [int(i) for i in (sample_idxs if sample_idxs is not None else [ref_idx])]
     tag = spec_tag(dict(
-        v=4,
+        v=5,
         seg=seg_spec,
         cfg=SEGMENTATION_CFG,
         ref=int(ref_idx),
         refs=refs,
         w=CFG['width'],
         mf=RT.get('seg_multi_frame'),
+        cw=RT.get('seg_clean_window_sec', 2.0),
+        cm=RT.get('seg_clean_max_candidates', 5),
         iou=RT.get('seg_merge_iou', 0.5),
         mv=RT.get('seg_merge_min_votes', 1),
         kr=RT.get('seg_merge_keep_ref', True),
-        mve=RT.get('seg_merge_min_votes_extra', 1),
+        mve=RT.get('seg_merge_min_votes_extra', 2),
     ))
     return settings.CACHE / f'{key}_artifacts_{tag}'
 
@@ -561,13 +577,55 @@ def merge_masks(frame_results, iou_thr=0.5, min_votes=1, keep_ref=True, min_vote
 def scene_sample_frames(start, ref, end, fps, is_live=False, explicit_ref=False):
     """Chọn các frame lấy mẫu để segment trong 1 cảnh [start, end] theo RT['seg_multi_frame']."""
     mf = RT.get('seg_multi_frame') or {}
-    if is_live or explicit_ref or not mf.get('enabled', True):
+    if is_live or explicit_ref or not mf.get('enabled', False):
         return [int(ref)]
     step_sec = float(mf.get('step_sec', 2.0) or 2.0)
     max_f = max(1, int(mf.get('max_frames_per_scene', 4) or 1))
     step = max(1, int(round(step_sec * (fps or 25.0))))
     idxs = list(range(int(ref), int(end) + 1, step))[:max_f]
     return idxs or [int(ref)]
+
+
+def clean_ref_candidates(ref, end, fps, is_live=False, explicit_ref=False):
+    """Chọn danh sách frame ứng viên đầu cảnh để tìm frame ít người nhất (khi tắt seg_multi_frame)."""
+    mf = RT.get('seg_multi_frame') or {}
+    win_sec = float(RT.get('seg_clean_window_sec', 2.0) or 0.0)
+    max_cands = max(1, int(RT.get('seg_clean_max_candidates', 5) or 1))
+    if is_live or explicit_ref or mf.get('enabled', False) or win_sec <= 0.0 or max_cands <= 1:
+        return [int(ref)]
+    hi = min(int(end), int(ref) + int(round(win_sec * (fps or 25.0))))
+    if hi <= int(ref):
+        return [int(ref)]
+    idxs = sorted(set(np.linspace(int(ref), hi, min(max_cands, hi - int(ref) + 1)).round().astype(int).tolist()))
+    return idxs or [int(ref)]
+
+
+def pick_clean_ref_frame(cands, frames, detector=None, person_boxes_by_frame=None):
+    """Chọn frame đầu tiên có 0 người; nếu frame nào cũng có người thì chọn frame ít người nhất."""
+    if not cands:
+        return 0
+    if len(cands) == 1:
+        return int(cands[0])
+    min_score = float(RT.get('artifact_person_min_score', 0.45))
+    best_fi, best_cnt = int(cands[0]), None
+    for fi in cands:
+        fi = int(fi)
+        if fi not in frames:
+            continue
+        if person_boxes_by_frame is not None and fi in person_boxes_by_frame:
+            pboxes = person_boxes_by_frame[fi]
+        elif RT.get('artifact_person_filter', True) and detector is not None:
+            pboxes = [list(b[:4]) for b in detector.detect(frames[fi]) if b[4] >= min_score]
+            if person_boxes_by_frame is not None:
+                person_boxes_by_frame[fi] = pboxes
+        else:
+            pboxes = []
+        cnt = len(pboxes)
+        if cnt == 0:
+            return fi
+        if best_cnt is None or cnt < best_cnt:
+            best_cnt, best_fi = cnt, fi
+    return best_fi
 
 
 def read_frames(d, idxs):
@@ -689,7 +747,8 @@ def cached_video_scenes(ckey, key, d):
     return scenes
 
 
-def segment_scene(key, M, seg, frame, ref_idx, sid, cache_key=None, frames=None, sample_idxs=None, person_boxes_by_frame=None):
+def segment_scene(key, M, seg, frame, ref_idx, sid, cache_key=None, frames=None, sample_idxs=None,
+                  person_boxes_by_frame=None, chosen_ref=None):
     """Segment hiện vật trên 1 hoặc nhiều frame của 1 cảnh (cache theo video + frame + segmenter) -> artifacts, masks (id đã cộng sid*SCENE_ID_STEP)."""
     if sample_idxs is not None:
         s_idxs = [int(i) for i in sample_idxs]
@@ -697,12 +756,15 @@ def segment_scene(key, M, seg, frame, ref_idx, sid, cache_key=None, frames=None,
         s_idxs = sorted(int(i) for i in frames)
     else:
         s_idxs = [int(ref_idx)]
+    eff_ref = int(chosen_ref if chosen_ref is not None else ref_idx)
     cache_dir = artifact_cache_dir(cache_key or key, seg.spec, ref_idx, sample_idxs=s_idxs)
     reg = cache_dir / 'artifacts.json'
     if RT['artifact_cache'] and reg.exists():
         registry, source = json.loads(reg.read_text()), 'cache'
     else:
-        sample_items = [(fi, frames[fi]) for fi in s_idxs] if frames else [(int(ref_idx), frame)]
+        sample_items = ([(eff_ref, frames[eff_ref])] if (chosen_ref is not None and frames and eff_ref in frames)
+                        else [(fi, frames[fi]) for fi in s_idxs] if frames
+                        else [(eff_ref, frame)])
         per_frame, person_like, n_person_boxes = [], [], 0
         for fidx, img in sample_items:
             # box người trên frame segment (chỉ detector) -> loại các 'hiện vật' thực chất là người
@@ -727,13 +789,13 @@ def segment_scene(key, M, seg, frame, ref_idx, sid, cache_key=None, frames=None,
                 iou_thr=float(RT.get('seg_merge_iou', 0.5)),
                 min_votes=int(RT.get('seg_merge_min_votes', 1)),
                 keep_ref=bool(RT.get('seg_merge_keep_ref', True)),
-                min_votes_extra=int(RT.get('seg_merge_min_votes_extra', 1)),
-                ref_frame=int(ref_idx),
+                min_votes_extra=int(RT.get('seg_merge_min_votes_extra', 2)),
+                ref_frame=eff_ref,
             )
         cache_dir.mkdir(parents=True, exist_ok=True)
         for aid, mk in masks.items():
             np.save(cache_dir / f'artifact_{aid}_mask.npy', mk.astype(np.uint8))
-        registry = dict(reference=dict(frame_idx=int(ref_idx), sample_frames=s_idxs, n_person_boxes=n_person_boxes),
+        registry = dict(reference=dict(frame_idx=eff_ref, sample_frames=s_idxs, n_person_boxes=n_person_boxes),
                         artifacts=arts, person_like_removed=person_like)
         reg.write_text(json.dumps(registry, indent=2, ensure_ascii=False))
         source = 'computed'
@@ -766,47 +828,71 @@ def prepare_artifacts(key, d, M, seg, detector_loader=None):
         is_live = is_stream(d['path'])
         spec = _seg_ref_spec(key, d)
         explicit_ref = isinstance(spec, (int, np.integer, list, tuple))
-        scene_samples = []
+        mf_enabled = bool((RT.get('seg_multi_frame') or {}).get('enabled', False))
+        scene_samples, cached_refs = [], {}
+        need_idxs = {r for _, r in scenes}
+        miss_sids = set()
         for sid, (start, ref) in enumerate(scenes):
             end = scenes[sid + 1][0] - 1 if sid + 1 < len(scenes) else max(d['n'] - 1, 0)
-            scene_samples.append(scene_sample_frames(start, ref, end, d['fps'], is_live=is_live, explicit_ref=explicit_ref))
-        need_idxs = {r for _, r in scenes}
-        miss_idxs = set()
-        for sid, (start, ref) in enumerate(scenes):
-            s_idxs = scene_samples[sid]
+            s_idxs = (scene_sample_frames(start, ref, end, d['fps'], is_live=is_live, explicit_ref=explicit_ref)
+                      if mf_enabled else clean_ref_candidates(ref, end, d['fps'], is_live=is_live, explicit_ref=explicit_ref))
+            scene_samples.append(s_idxs)
             reg = artifact_cache_dir(ckey, seg.spec, ref, sample_idxs=s_idxs) / 'artifacts.json'
-            if not (RT['artifact_cache'] and reg.exists()):
+            if RT['artifact_cache'] and reg.exists():
+                try:
+                    cref = int(json.loads(reg.read_text()).get('reference', {}).get('frame_idx', ref))
+                except Exception:
+                    cref = int(ref)
+                cached_refs[sid] = cref
+                need_idxs.add(cref)
+            else:
+                miss_sids.add(sid)
                 need_idxs.update(s_idxs)
-                miss_idxs.update(s_idxs)
         frames = read_frames(d, sorted(need_idxs))
-        person_boxes_by_frame = None
-        if miss_idxs and RT['artifact_person_filter'] and getattr(M, 'detector', None) is None and detector_loader is not None:
-            det = detector_loader()
+        person_boxes_by_frame = {}
+        chosen_refs = dict(cached_refs)
+        if miss_sids:
+            det = getattr(M, 'detector', None)
+            loaded_det = False
+            if RT['artifact_person_filter'] and det is None and detector_loader is not None:
+                det = detector_loader()
+                loaded_det = True
             try:
-                person_boxes_by_frame = {
-                    fi: [list(b[:4]) for b in det.detect(frames[fi]) if b[4] >= RT['artifact_person_min_score']]
-                    for fi in sorted(miss_idxs) if fi in frames
-                }
+                for sid in sorted(miss_sids):
+                    s_idxs = scene_samples[sid]
+                    if mf_enabled:
+                        chosen_refs[sid] = int(scenes[sid][1])
+                        if RT['artifact_person_filter'] and det is not None:
+                            for fi in s_idxs:
+                                if fi in frames and fi not in person_boxes_by_frame:
+                                    person_boxes_by_frame[fi] = [
+                                        list(b[:4]) for b in det.detect(frames[fi]) if b[4] >= RT['artifact_person_min_score']
+                                    ]
+                    else:
+                        chosen_refs[sid] = pick_clean_ref_frame(s_idxs, frames, detector=det, person_boxes_by_frame=person_boxes_by_frame)
             finally:
-                getattr(det, 'close', lambda: None)()
-                M.detector = None
-                free_gpu()
+                if loaded_det:
+                    getattr(det, 'close', lambda: None)()
+                    M.detector = None
+                    free_gpu()
         sources, reviews = [], []
         for sid, (start, ref) in enumerate(scenes):
             s_idxs = scene_samples[sid]
+            cref = chosen_refs.get(sid, int(ref))
             sc_frames = {fi: frames[fi] for fi in s_idxs if fi in frames}
-            arts, masks, src = segment_scene(key, M, seg, frames[ref], ref, sid, cache_key=ckey,
+            arts, masks, src = segment_scene(key, M, seg, frames[cref], ref, sid, cache_key=ckey,
                                              frames=sc_frames, sample_idxs=s_idxs,
-                                             person_boxes_by_frame=person_boxes_by_frame)
+                                             person_boxes_by_frame=person_boxes_by_frame or None,
+                                             chosen_ref=None if mf_enabled else cref)
             sources.append(src)
-            res.scenes.append(dict(start=start, ref_idx=ref, artifacts=arts, masks=masks, ref_frame=frames[ref]))
+            res.scenes.append(dict(start=start, ref_idx=cref, artifacts=arts, masks=masks, ref_frame=frames[cref]))
             res.artifacts += arts
             res.masks.update(masks)
-            rv = draw_artifacts(frames[ref], arts, masks)
-            extra = f' ({len(s_idxs)}f)' if len(s_idxs) > 1 else ''
-            put_label(rv, f'scene {sid}: frame {start}+ | segment frame {ref}{extra} | {len(arts)} hien vat', (8, 24), (0, 0, 0), 0.6)
+            rv = draw_artifacts(frames[cref], arts, masks)
+            extra = f' ({len(s_idxs)}f)' if (mf_enabled and len(s_idxs) > 1) else ''
+            put_label(rv, f'scene {sid}: frame {start}+ | segment frame {cref}{extra} | {len(arts)} hien vat', (8, 24), (0, 0, 0), 0.6)
             reviews.append(rv)
-        res.ref_idx = scenes[0][1]
+        res.ref_idx = chosen_refs.get(0, scenes[0][1])
         res.contours = {aid: mask_contours(mk) for aid, mk in res.masks.items()}
         res.review = np.vstack(reviews)
         res.timing['source'] = 'cache' if all(s == 'cache' for s in sources) else 'computed'
