@@ -360,7 +360,8 @@ def test_raw_jpeg_passthrough_and_fallbacks(mock_llama, tmp_path: Path, monkeypa
     client = ev.LlamaCppVLM(server_url=url, max_pixels=512 * 512, raw_jpeg_passthrough=True, short_json=True)
     try:
         client.infer(_short_task(jpg_small))
-        img_url = state.requests[-1]["messages"][-1]["content"][1]["image_url"]["url"]
+        user_msg = next(m for m in state.requests[-1]["messages"] if m["role"] == "user")
+        img_url = user_msg["content"][1]["image_url"]["url"]
         assert img_url == "data:image/jpeg;base64," + raw_b64
         assert called["load"] == 0
 
@@ -644,4 +645,54 @@ def test_vlm_worker_forwards_n_images_to_export(monkeypatch) -> None:
         w.stop()
 
     assert seen_export == {"defer_io": True, "n_images": 4}
+
+
+def test_resized_32px_align_quality_and_asymmetric_before(tmp_path: Path) -> None:
+    from PIL import Image
+
+    src_dir = tmp_path / "clip0" / "marked"
+    src_dir.mkdir(parents=True)
+    # 720x505 (non-32-aligned) before + 2 sequence frames
+    paths = []
+    for idx, name in enumerate(("00_before_f00001.jpg", "01_f00010.jpg", "02_f00020.jpg")):
+        p = src_dir / name
+        Image.new("RGB", (720, 505), (idx * 40, 100, 150)).save(p, format="JPEG", quality=95)
+        paths.append(str(p))
+
+    task = {
+        "task_id": "t_align",
+        "tid": 3,
+        "images": paths,
+        "times": [None, 0.0, 0.4],
+        "has_before": True,
+        "prompt": "The 3 images are consecutive frames (about 0.40s apart, in order) ID 3",
+    }
+
+    # 1) Legacy resize (align=0, q=92) writes into marked_512 and preserves exact scaling (512x359)
+    ad_legacy = ev.adapt_task(task, {"n_images": 8, "max_side": 512, "short_json": True})
+    assert Path(ad_legacy["images"][0]).parent.name == "marked_512"
+    with Image.open(ad_legacy["images"][1]) as im:
+        assert im.size == (512, 359)
+
+    # 2) Round-2 resize (align=32, q=82, before_max_side=320): isolated dirs & exact 32-px multiples
+    ad_r2 = ev.adapt_task(
+        task,
+        {
+            "n_images": 8,
+            "max_side": 448,
+            "before_max_side": 320,
+            "align_side": 32,
+            "jpeg_quality": 82,
+            "short_json": True,
+        },
+    )
+    assert Path(ad_r2["images"][0]).parent.name == "marked_320_a32_q82"
+    assert Path(ad_r2["images"][1]).parent.name == "marked_448_a32_q82"
+    with Image.open(ad_r2["images"][0]) as im_b:
+        wb, hb = im_b.size
+        assert wb % 32 == 0 and hb % 32 == 0 and max(wb, hb) <= 320
+    with Image.open(ad_r2["images"][1]) as im_f:
+        wf, hf = im_f.size
+        assert wf % 32 == 0 and hf % 32 == 0 and max(wf, hf) <= 448
+
 

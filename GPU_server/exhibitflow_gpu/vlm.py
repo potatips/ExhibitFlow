@@ -485,11 +485,12 @@ class LlamaCppVLM:
                  n_gpu_layers=99, ctx=None, ctx_size=None, max_new_tokens=256, max_pixels=768 * 768, max_side=None,
                  port=8089, startup_timeout=900, extra_args=None, cache_prompt=None, flash_attn='on', server_url=None,
                  decode_mode=None, hoist_static_prompt=None, raw_jpeg_passthrough=None, measure_gpu_mem=None,
-                 batch_size=None, ubatch_size=None, threads=None, n_parallel=1, short_json=False, **_):
+                 batch_size=None, ubatch_size=None, threads=None, mtmd_batch_max_tokens=None, n_parallel=1,
+                 short_json=False, **_):
         vcfg = getattr(settings, 'VLM_CFG', None) or {}
         self.cache_prompt = bool(vcfg.get('cache_prompt', True) if cache_prompt is None else cache_prompt)
-        resolved_decode = str(vcfg.get('decode_mode', 'stop_brace') if decode_mode is None else decode_mode).strip().lower()
-        self.decode_mode = resolved_decode if resolved_decode in _DECODE_MODES else 'stop_brace'
+        resolved_decode = str(vcfg.get('decode_mode', 'assistant_prefill') if decode_mode is None else decode_mode).strip().lower()
+        self.decode_mode = resolved_decode if resolved_decode in _DECODE_MODES else 'assistant_prefill'
         self.hoist_static_prompt = bool(
             vcfg.get('hoist_static_prompt', False) if hoist_static_prompt is None else hoist_static_prompt
         )
@@ -561,6 +562,7 @@ class LlamaCppVLM:
         batch_resolved = vcfg.get('batch_size', 2048) if batch_size is None else batch_size
         ubatch_resolved = vcfg.get('ubatch_size', 1024) if ubatch_size is None else ubatch_size
         threads_resolved = vcfg.get('threads') if threads is None else threads
+        mtmd_batch_resolved = vcfg.get('mtmd_batch_max_tokens') if mtmd_batch_max_tokens is None else mtmd_batch_max_tokens
         extra_list = _parse_extra_args(vcfg.get('extra_args', '') if extra_args is None else extra_args)
         resolved_max_side = int(max_side) if max_side is not None else 512
         cmd = build_llama_server_cmd(
@@ -577,7 +579,9 @@ class LlamaCppVLM:
             threads=threads_resolved,
             flash_attn=_normalize_flash_attn(flash_attn),
             max_side=resolved_max_side,
+            mtmd_batch_max_tokens=mtmd_batch_resolved,
             extra_args=extra_list or None,
+            server_env=xenv,
         )
         self.log = open(self.log_path, 'w')
         self.proc = subprocess.Popen(cmd, env=env, stdout=self.log, stderr=subprocess.STDOUT)
@@ -659,9 +663,9 @@ class LlamaCppVLM:
         return ('"label"' in prompt) and ('"evidence"' not in prompt) and ('"contact_frames"' not in prompt)
 
     def _resolve_decode_mode(self, task):
-        mode = str(task.get('decode_mode') or self.decode_mode or 'stop_brace').strip().lower()
+        mode = str(task.get('decode_mode') or self.decode_mode or 'assistant_prefill').strip().lower()
         if mode not in _DECODE_MODES:
-            mode = 'stop_brace'
+            mode = 'assistant_prefill'
         if not self._is_short_json_task(task):
             return 'default'
         if mode == 'early_stop_label':
@@ -1010,24 +1014,43 @@ def _short_template():
     return settings.PROMPT_TEMPLATE.split('Answer JSON only:')[0] + 'Answer JSON only:\n{{"label": "...", "confidence": 0.0}}'
 
 
-def _resized(path, side):
+def _resized(path, side, *, align=0, jpeg_quality=92):
     p = Path(path)
-    dst = p.parent.with_name(f'{p.parent.name}_{side}') / p.name
+    align = int(align or 0)
+    jq = max(50, min(100, int(jpeg_quality or 92)))
+    side_tag = str(side) if side else 'orig'
+    suffix = f'_{side_tag}' + (f'_a{align}' if align > 1 else '') + (f'_q{jq}' if jq != 92 else '')
+    dst = p.parent.with_name(f'{p.parent.name}{suffix}') / p.name
     if not dst.exists():
         img = cv2.imread(str(p))
         h, w = img.shape[:2]
-        if max(h, w) > side:
+        nw, nh = w, h
+        if side and max(h, w) > side:
             r = side / max(h, w)
-            img = cv2.resize(img, (max(1, round(w * r)), max(1, round(h * r))), interpolation=cv2.INTER_AREA)
+            nw, nh = max(1, round(w * r)), max(1, round(h * r))
+        if align > 1:
+            max_aligned = max(align, (int(side) // align) * align) if side and int(side) >= align else None
+
+            def _snap(dim):
+                snapped = max(align, int(round(dim / align) * align))
+                return min(snapped, max_aligned) if max_aligned is not None else snapped
+
+            nw, nh = _snap(nw), _snap(nh)
+        if (nw, nh) != (w, h):
+            interp = cv2.INTER_AREA if (nw < w or nh < h) else cv2.INTER_LINEAR
+            img = cv2.resize(img, (nw, nh), interpolation=interp)
         dst.parent.mkdir(parents=True, exist_ok=True)
-        cv2.imwrite(str(dst), img, [cv2.IMWRITE_JPEG_QUALITY, 92])
+        cv2.imwrite(str(dst), img, [cv2.IMWRITE_JPEG_QUALITY, jq])
     return str(dst)
 
 
 def adapt_task(task, spec):
     """n_images: lấy đều N ảnh | max_side: thu nhỏ cạnh dài | short_json: prompt chỉ hỏi label + confidence."""
     n, side, short = spec.get('n_images'), spec.get('max_side'), spec.get('short_json')
-    if not (n or side or short):
+    before_side = spec.get('before_max_side')
+    align = int(spec.get('align_side') or 0)
+    jq = int(spec.get('jpeg_quality') or 92)
+    if not (n or side or short or before_side or align > 1 or jq != 92):
         return task
     has_before = bool(task.get('has_before')) and len(task.get('images', [])) >= 1
     if has_before:
@@ -1042,8 +1065,13 @@ def adapt_task(task, spec):
         seq_times = [seq_times[i] for i in idx]
     imgs = ([before_img] + seq_imgs) if has_before else seq_imgs
     times = ([before_time] + seq_times) if has_before else seq_times
-    if side:
-        imgs = [_resized(p, side) for p in imgs]
+    need_resize = bool(side or align > 1 or jq != 92)
+    if has_before and before_side:
+        b_img = _resized(imgs[0], int(before_side), align=align, jpeg_quality=jq)
+        rest = [_resized(p, side, align=align, jpeg_quality=jq) for p in imgs[1:]] if need_resize else imgs[1:]
+        imgs = [b_img] + rest
+    elif need_resize:
+        imgs = [_resized(p, side, align=align, jpeg_quality=jq) for p in imgs]
     prompt = task['prompt']
     if n or short:
         m = re.search(r'about ([\d.]+)s apart', prompt)

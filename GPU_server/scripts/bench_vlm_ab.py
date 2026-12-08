@@ -124,6 +124,63 @@ PROFILES: dict[str, dict[str, Any]] = {
     },
 }
 
+_R2_COMMON = {
+    'short_json': True,
+    'max_new_tokens': 64,
+    'flash_attn': 'on',
+    'ctx_size': None,
+    'batch_size': 4096,
+    'ubatch_size': 2048,
+    'mtmd_batch_max_tokens': 4096,
+    'align_side': 32,
+    'jpeg_quality': 82,
+    'cache_prompt': True,
+    'decode_mode': 'assistant_prefill',
+    'hoist_static_prompt': False,
+    'raw_jpeg_passthrough': True,
+    'measure_gpu_mem': 'once',
+}
+
+PROFILES.update(
+    {
+        'r2_mtmd_align': {
+            'description': 'Round 2 Cat A: assistant_prefill + 8f×512px + 32px align + q82 + b4096/ub2048/mtmd4096',
+            'vlm': {**_R2_COMMON, 'n_images': 8, 'max_side': 512},
+        },
+        'r2_before_320': {
+            'description': 'Round 2: r2_mtmd_align + BEFORE ref frame at 320px (8 seq frames stay 512px)',
+            'vlm': {**_R2_COMMON, 'n_images': 8, 'max_side': 512, 'before_max_side': 320},
+        },
+        'r2_8f_448': {
+            'description': 'Round 2: assistant_prefill + 8f×448px (32px align, q82, mtmd4096)',
+            'vlm': {**_R2_COMMON, 'n_images': 8, 'max_side': 448},
+        },
+        'r2_6f_512': {
+            'description': 'Round 2: assistant_prefill + 6f×512px (32px align, q82, mtmd4096)',
+            'vlm': {**_R2_COMMON, 'n_images': 6, 'max_side': 512},
+        },
+        'r2_6f_448': {
+            'description': 'Round 2: assistant_prefill + 6f×448px (32px align, q82, mtmd4096)',
+            'vlm': {**_R2_COMMON, 'n_images': 6, 'max_side': 448},
+        },
+        'r2_8f_384': {
+            'description': 'Round 2: assistant_prefill + 8f×384px (32px align, q82, mtmd4096)',
+            'vlm': {**_R2_COMMON, 'n_images': 8, 'max_side': 384},
+        },
+        'r2_4b_8f_512': {
+            'description': 'Round 2: Qwen3-VL-4B-Instruct Q4_K_M + assistant_prefill + 8f×512px (32px align, q82)',
+            'vlm': {
+                **_R2_COMMON,
+                'repo_id': 'unsloth/Qwen3-VL-4B-Instruct-GGUF',
+                'quant_file': 'Q4_K_M',
+                'mmproj': 'F16',
+                'n_images': 8,
+                'max_side': 512,
+            },
+        },
+    }
+)
+
 
 def _to_binary_gt(value: Any, anomaly_labels: tuple[str, ...] = ANOMALY_LABELS_DEFAULT) -> bool:
     if isinstance(value, bool):
@@ -569,6 +626,52 @@ def _run_profile(
     return records
 
 
+def _pick_evenly(items: list[dict[str, Any]], k: int) -> list[dict[str, Any]]:
+    if k <= 0 or not items:
+        return []
+    n = len(items)
+    if k >= n:
+        return list(items)
+    if k == 1:
+        return [items[0]]
+    return [items[(i * n) // k] for i in range(k)]
+
+
+def select_stratified_tasks(
+    tasks: list[dict[str, Any]],
+    gt_map: dict[str, bool],
+    max_tasks: int,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """Deterministically subsample up to `max_tasks` keeping ALL anomaly positives when labeled."""
+    _ = seed
+    if not max_tasks or max_tasks <= 0 or len(tasks) <= max_tasks:
+        return list(tasks)
+
+    pos: list[dict[str, Any]] = []
+    neg: list[dict[str, Any]] = []
+    other: list[dict[str, Any]] = []
+    for t in tasks:
+        tid = str(t.get('task_id') or '')
+        if tid in gt_map:
+            (pos if gt_map[tid] else neg).append(t)
+        else:
+            other.append(t)
+
+    if pos:
+        if len(pos) >= max_tasks:
+            picked = _pick_evenly(pos, max_tasks)
+        else:
+            rem = max_tasks - len(pos)
+            pool = neg + other
+            picked = pos + _pick_evenly(pool, rem)
+    else:
+        picked = _pick_evenly(tasks, max_tasks)
+
+    keep = {id(t) for t in picked}
+    return [t for t in tasks if id(t) in keep]
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description='A/B benchmark VLM optimization profiles on exported clips')
     ap.add_argument('--tasks-dir', required=True, help='Directory containing exported clip/task folders')
@@ -582,19 +685,38 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument('--server-url', default='', help='Optional existing llama-server URL (skips spawning per profile)')
     ap.add_argument('--warmup-runs', type=int, default=1, help='Warmup inferences before timing each profile')
     ap.add_argument('--runs', type=int, default=1, help='Repetitions over the clip set per profile')
+    ap.add_argument('--stratified-max', type=int, default=0, help='Optional stratified cap keeping all positive clips (0 = all)')
+    ap.add_argument('--seed', type=int, default=42, help='Deterministic selection seed')
+    ap.add_argument('--ref-profile', default='', help='Reference profile for label agreement (default: baseline or first)')
     ap.add_argument('--out', default='', help='Optional output directory for Markdown, JSON, and CSV reports')
     ap.add_argument('--dry-run', action='store_true', help='Use DryRunVLM on CPU to validate harness & formatting')
     args = ap.parse_args(argv)
 
     profile_names = [p.strip() for p in args.profiles.split(',') if p.strip()]
+    if not profile_names:
+        raise SystemExit('At least one profile must be specified')
     for pname in profile_names:
         if pname not in PROFILES:
             raise SystemExit(f"Unknown profile '{pname}'. Valid profiles: {list(PROFILES)}")
+
+    ref_profile = args.ref_profile.strip() if args.ref_profile.strip() else ('baseline' if 'baseline' in profile_names else profile_names[0])
+    if ref_profile not in profile_names:
+        raise SystemExit(f"Reference profile '{ref_profile}' must be included in --profiles ({profile_names})")
 
     tasks = discover_tasks(args.tasks_dir, image_set=args.image_set)
     if not tasks:
         raise SystemExit(f'No valid clip/task directories found under {args.tasks_dir}')
     gt_map = load_ground_truth(args.gt or None)
+    total_discovered = len(tasks)
+    if args.stratified_max and args.stratified_max > 0:
+        tasks = select_stratified_tasks(tasks, gt_map, args.stratified_max, seed=args.seed)
+        n_pos = sum(1 for t in tasks if gt_map.get(str(t.get('task_id') or '')) is True)
+        n_neg = sum(1 for t in tasks if gt_map.get(str(t.get('task_id') or '')) is False)
+        print(
+            f'[bench_vlm_ab] Stratified subsample: {len(tasks)}/{total_discovered} tasks '
+            f'(pos={n_pos}, neg={n_neg})',
+            flush=True,
+        )
 
     summary_rows: list[dict[str, Any]] = []
     all_details: dict[str, list[dict[str, Any]]] = {}
@@ -614,16 +736,16 @@ def main(argv: list[str] | None = None) -> int:
         summary_rows.append(summarize_profile_run(pname, pspec['description'], recs, gt_map))
 
     baseline_agreement: dict[str, dict[str, Any]] = {}
-    if 'baseline' in all_details:
-        base_recs = all_details['baseline']
+    if ref_profile in all_details:
+        ref_recs = all_details[ref_profile]
         for pname in profile_names:
-            baseline_agreement[pname] = compute_baseline_agreement(base_recs, all_details[pname])
+            baseline_agreement[pname] = compute_baseline_agreement(ref_recs, all_details[pname])
 
     md_table = format_markdown_table(summary_rows)
     print('\n' + md_table, flush=True)
 
     if baseline_agreement:
-        agree_lines = ['Baseline label agreement:']
+        agree_lines = [f'Reference label agreement (vs {ref_profile}):']
         for pname in profile_names:
             ag = baseline_agreement[pname]
             pct = f"{ag['match_pct']:.1f}%" if ag['match_pct'] is not None else '-'
@@ -638,13 +760,14 @@ def main(argv: list[str] | None = None) -> int:
         out_dir.mkdir(parents=True, exist_ok=True)
         md_extra = ''
         if baseline_agreement:
-            md_extra = '\n### Baseline Label Agreement\n\n' + '\n'.join(
+            md_extra = f'\n### Reference Label Agreement (vs `{ref_profile}`)\n\n' + '\n'.join(
                 f"- `{p}`: {baseline_agreement[p]['exact_match']}/{baseline_agreement[p]['n_compared']} "
                 f"({baseline_agreement[p]['match_pct']}%)"
                 for p in profile_names
             ) + '\n'
         (out_dir / 'vlm_ab_benchmark.md').write_text(
-            f'# VLM A/B Optimization Benchmark\n\n- **Tasks:** `{len(tasks)}`\n- **Timestamp:** `{time.strftime("%Y-%m-%d %H:%M:%S")}`\n\n'
+            f'# VLM A/B Optimization Benchmark\n\n- **Tasks:** `{len(tasks)}` (of `{total_discovered}`)\n'
+            f'- **Ref Profile:** `{ref_profile}`\n- **Timestamp:** `{time.strftime("%Y-%m-%d %H:%M:%S")}`\n\n'
             + md_table
             + md_extra,
             encoding='utf-8',
@@ -652,6 +775,9 @@ def main(argv: list[str] | None = None) -> int:
         (out_dir / 'vlm_ab_benchmark.json').write_text(
             json.dumps(
                 {
+                    'ref_profile': ref_profile,
+                    'n_tasks_run': len(tasks),
+                    'n_tasks_total': total_discovered,
                     'rows': summary_rows,
                     'baseline_agreement': baseline_agreement,
                     'details': all_details,

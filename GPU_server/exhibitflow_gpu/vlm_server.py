@@ -47,7 +47,7 @@ def _has_flag(args: list[str], *flags: str) -> bool:
     return False
 
 
-def _probe_llama_help(server_bin: str) -> str:
+def _probe_llama_help(server_bin: str, extra_env: dict | None = None) -> str:
     """Probe `llama-server --help` once per executable path to gate optional flags safely."""
     key = str(server_bin)
     with _HELP_CACHE_LOCK:
@@ -56,8 +56,10 @@ def _probe_llama_help(server_bin: str) -> str:
     text = ''
     try:
         if key and os.path.isfile(key) and os.access(key, os.X_OK):
+            env = {**os.environ, **extra_env} if extra_env else None
             res = subprocess.run(
                 [key, '--help'],
+                env=env,
                 capture_output=True,
                 text=True,
                 timeout=5.0,
@@ -66,8 +68,9 @@ def _probe_llama_help(server_bin: str) -> str:
             text = (res.stdout or '') + '\n' + (res.stderr or '')
     except Exception:
         text = ''
-    with _HELP_CACHE_LOCK:
-        _HELP_CACHE[key] = text
+    if text:
+        with _HELP_CACHE_LOCK:
+            _HELP_CACHE[key] = text
     return text
 
 
@@ -109,9 +112,11 @@ def build_llama_server_cmd(
     threads: int | None = None,
     flash_attn: bool | str = True,
     max_side: int = 512,
+    mtmd_batch_max_tokens: int | None = None,
     extra_args=None,
+    server_env: dict | None = None,
 ) -> list[str]:
-    """Build a unified, Cat-A-optimized `llama-server` CLI command."""
+    """Build a unified, optimized `llama-server` CLI command."""
     n_par = max(1, int(n_parallel or 1))
     resolved_ctx = resolve_llama_ctx_size(ctx_size, n_parallel=n_par, max_side=max_side)
     resolved_batch = DEFAULT_VLM_BATCH_SIZE if batch_size is None else int(batch_size)
@@ -145,10 +150,18 @@ def build_llama_server_cmd(
     if fa_val and not _has_flag(extra, '-fa', '--flash-attn'):
         cmd += ['-fa', fa_val]
 
-    if n_par > 1 and not _has_flag(extra, '-kvu', '--kv-unified', '-no-kvu', '--no-kv-unified'):
-        help_text = _probe_llama_help(str(server_bin))
-        if '--kv-unified' in help_text or '-kvu' in help_text:
+    need_kvu = n_par > 1 and not _has_flag(extra, '-kvu', '--kv-unified', '-no-kvu', '--no-kv-unified')
+    need_mtmd_batch = (
+        mtmd_batch_max_tokens is not None
+        and int(mtmd_batch_max_tokens) > 0
+        and not _has_flag(extra, '--mtmd-batch-max-tokens')
+    )
+    if need_kvu or need_mtmd_batch:
+        help_text = _probe_llama_help(str(server_bin), extra_env=server_env)
+        if need_kvu and ('--kv-unified' in help_text or '-kvu' in help_text):
             cmd += ['-kvu']
+        if need_mtmd_batch and '--mtmd-batch-max-tokens' in help_text:
+            cmd += ['--mtmd-batch-max-tokens', str(int(mtmd_batch_max_tokens))]
 
     if extra:
         cmd += extra
@@ -279,6 +292,7 @@ class SharedVLMServer:
             batch_size = spec.get('batch_size') if spec.get('batch_size') is not None else vlm_defaults.get('batch_size', DEFAULT_VLM_BATCH_SIZE)
             ubatch_size = spec.get('ubatch_size') if spec.get('ubatch_size') is not None else vlm_defaults.get('ubatch_size', DEFAULT_VLM_UBATCH_SIZE)
             threads = spec.get('threads') if spec.get('threads') is not None else vlm_defaults.get('threads')
+            mtmd_batch_max_tokens = spec.get('mtmd_batch_max_tokens') if spec.get('mtmd_batch_max_tokens') is not None else vlm_defaults.get('mtmd_batch_max_tokens')
             n_gpu_layers = int(spec.get('n_gpu_layers', vlm_defaults.get('n_gpu_layers', 99)))
             device = spec.get('device', vlm_defaults.get('device', settings.GPU_B))
             flash_attn = spec.get('flash_attn', vlm_defaults.get('flash_attn', 'on'))
@@ -328,7 +342,9 @@ class SharedVLMServer:
                     threads=threads,
                     flash_attn=flash_attn,
                     max_side=max_side,
+                    mtmd_batch_max_tokens=mtmd_batch_max_tokens,
                     extra_args=extra_args,
+                    server_env=xenv,
                 )
 
                 self._port = port

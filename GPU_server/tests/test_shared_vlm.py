@@ -222,7 +222,7 @@ def test_vlm_cfg_defaults_and_env_overrides(monkeypatch) -> None:
 
     assert settings.VLM_CFG is settings.MODELS["vlm"]
     assert settings.VLM_CFG["cache_prompt"] is True
-    assert settings.VLM_CFG["decode_mode"] == "stop_brace"
+    assert settings.VLM_CFG["decode_mode"] == "assistant_prefill"
     assert settings.VLM_CFG["hoist_static_prompt"] is False
     assert settings.VLM_CFG["raw_jpeg_passthrough"] is True
     assert settings.VLM_CFG["measure_gpu_mem"] == "once"
@@ -230,10 +230,14 @@ def test_vlm_cfg_defaults_and_env_overrides(monkeypatch) -> None:
     assert settings.VLM_CFG["batch_size"] == 2048
     assert settings.VLM_CFG["ubatch_size"] == 1024
     assert settings.VLM_CFG["threads"] is None
+    assert settings.VLM_CFG["mtmd_batch_max_tokens"] is None
+    assert settings.VLM_CFG["align_side"] == 0
+    assert settings.VLM_CFG["jpeg_quality"] == 92
+    assert settings.VLM_CFG["before_max_side"] is None
     assert settings.VLM_CFG["extra_args"] == ""
 
     monkeypatch.setenv("EF_VLM_CACHE_PROMPT", "false")
-    monkeypatch.setenv("EF_VLM_DECODE_MODE", "assistant_prefill")
+    monkeypatch.setenv("EF_VLM_DECODE_MODE", "early_stop_label")
     monkeypatch.setenv("EF_VLM_HOIST_STATIC_PROMPT", "1")
     monkeypatch.setenv("EF_VLM_RAW_JPEG_PASSTHROUGH", "0")
     monkeypatch.setenv("EF_VLM_MEASURE_GPU_MEM", "never")
@@ -241,12 +245,16 @@ def test_vlm_cfg_defaults_and_env_overrides(monkeypatch) -> None:
     monkeypatch.setenv("EF_VLM_BATCH_SIZE", "4096")
     monkeypatch.setenv("EF_VLM_UBATCH_SIZE", "2048")
     monkeypatch.setenv("EF_VLM_THREADS", "6")
+    monkeypatch.setenv("EF_VLM_MTMD_BATCH_MAX_TOKENS", "4096")
+    monkeypatch.setenv("EF_VLM_ALIGN_SIDE", "32")
+    monkeypatch.setenv("EF_VLM_JPEG_QUALITY", "82")
+    monkeypatch.setenv("EF_VLM_BEFORE_MAX_SIDE", "320")
     monkeypatch.setenv("EF_VLM_EXTRA_ARGS", "--cache-type-k q8_0")
 
     over = settings.read_vlm_env_overrides()
     assert over == {
         "cache_prompt": False,
-        "decode_mode": "assistant_prefill",
+        "decode_mode": "early_stop_label",
         "hoist_static_prompt": True,
         "raw_jpeg_passthrough": False,
         "measure_gpu_mem": "never",
@@ -254,6 +262,10 @@ def test_vlm_cfg_defaults_and_env_overrides(monkeypatch) -> None:
         "batch_size": 4096,
         "ubatch_size": 2048,
         "threads": 6,
+        "mtmd_batch_max_tokens": 4096,
+        "align_side": 32,
+        "jpeg_quality": 82,
+        "before_max_side": 320,
         "extra_args": "--cache-type-k q8_0",
     }
 
@@ -262,7 +274,7 @@ def test_vlm_cfg_defaults_and_env_overrides(monkeypatch) -> None:
     monkeypatch.setenv("EF_VLM_MEASURE_GPU_MEM", "invalid")
     monkeypatch.setenv("EF_VLM_CTX_SIZE", "not_a_number")
     over_fallback = settings.read_vlm_env_overrides()
-    assert over_fallback["decode_mode"] == "stop_brace"
+    assert over_fallback["decode_mode"] == "assistant_prefill"
     assert over_fallback["measure_gpu_mem"] == "once"
     assert over_fallback["ctx_size"] is None
 
@@ -301,7 +313,7 @@ def test_default_yaml_has_vlm_cat_a_defaults() -> None:
                 else:
                     vlm[k] = v.strip('"').strip("'")
     assert vlm["cache_prompt"] is True
-    assert vlm["decode_mode"] == "stop_brace"
+    assert vlm["decode_mode"] == "assistant_prefill"
     assert vlm["hoist_static_prompt"] is False
     assert vlm["raw_jpeg_passthrough"] is True
     assert vlm["measure_gpu_mem"] == "once"
@@ -309,6 +321,10 @@ def test_default_yaml_has_vlm_cat_a_defaults() -> None:
     assert vlm["batch_size"] == 2048
     assert vlm["ubatch_size"] == 1024
     assert vlm["threads"] is None
+    assert vlm["mtmd_batch_max_tokens"] is None
+    assert vlm["align_side"] == 0
+    assert vlm["jpeg_quality"] == 92
+    assert vlm["before_max_side"] is None
     assert vlm["extra_args"] == ""
 
 
@@ -406,5 +422,89 @@ def test_bench_vlm_ab_warmup_avoids_cache_contamination() -> None:
     bench_vlm_ab._run_warmup(m_single, [{"task_id": "clip_0"}], {}, warmup_runs=1, adapt_fn=lambda t, _: t)
     assert m_single.calls == [("clip_0", False)]
     assert m_single.cache_prompt is True
+
+
+def test_mtmd_batch_max_tokens_help_gated_and_round2_bench(tmp_path: Path) -> None:
+    import stat
+
+    from exhibitflow_gpu.vlm_server import _HELP_CACHE, build_llama_server_cmd
+    from scripts import bench_vlm_ab
+
+    fake_bin = tmp_path / "fake_llama_mtmd.sh"
+    fake_bin.write_text("#!/bin/sh\necho '  --mtmd-batch-max-tokens N  max image tokens'\n", encoding="utf-8")
+    fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IEXEC)
+    _HELP_CACHE.pop(str(fake_bin), None)
+
+    cmd = build_llama_server_cmd(str(fake_bin), "/m.gguf", mtmd_batch_max_tokens=4096)
+    assert _flag_val(cmd, "--mtmd-batch-max-tokens") == "4096"
+
+    # Binary without flag omits it safely
+    fake_old = tmp_path / "fake_llama_old.sh"
+    fake_old.write_text("#!/bin/sh\necho '  --ctx-size N'\n", encoding="utf-8")
+    fake_old.chmod(fake_old.stat().st_mode | stat.S_IEXEC)
+    _HELP_CACHE.pop(str(fake_old), None)
+    cmd_old = build_llama_server_cmd(str(fake_old), "/m.gguf", mtmd_batch_max_tokens=4096)
+    assert "--mtmd-batch-max-tokens" not in cmd_old
+
+    # All Round-2 profiles exist
+    for pname in (
+        "r2_mtmd_align",
+        "r2_before_320",
+        "r2_8f_448",
+        "r2_6f_512",
+        "r2_6f_448",
+        "r2_8f_384",
+        "r2_4b_8f_512",
+    ):
+        assert pname in bench_vlm_ab.PROFILES
+
+    # Stratified selection preserves ALL positives and uniformly samples negatives
+    tasks = []
+    gt_map = {}
+    for i in range(5):
+        tid = f"pos_{i}"
+        tasks.append({"task_id": tid})
+        gt_map[tid] = True
+    for i in range(15):
+        tid = f"neg_{i:02d}"
+        tasks.append({"task_id": tid})
+        gt_map[tid] = False
+
+    sub = bench_vlm_ab.select_stratified_tasks(tasks, gt_map, max_tasks=10, seed=42)
+    assert len(sub) == 10
+    sub_ids = [t["task_id"] for t in sub]
+    assert all(f"pos_{i}" in sub_ids for i in range(5))
+    sub_ids_2 = [t["task_id"] for t in bench_vlm_ab.select_stratified_tasks(tasks, gt_map, max_tasks=10, seed=42)]
+    assert sub_ids == sub_ids_2 and len(set(sub_ids)) == 10
+
+    # End-to-end dry-run with --stratified-max and --ref-profile
+    tasks_dir = tmp_path / "clips_r2"
+    gt_csv = tmp_path / "gt_r2.csv"
+    csv_lines = ["task_id,label"]
+    for i in range(4):
+        tid = f"clip_{i}"
+        mdir = tasks_dir / tid / "marked"
+        mdir.mkdir(parents=True)
+        (mdir / "001.jpg").write_bytes(b"\xff\xd8\xff\xd9")
+        csv_lines.append(f"{tid},{'touching' if i < 2 else 'normal'}")
+    gt_csv.write_text("\n".join(csv_lines) + "\n", encoding="utf-8")
+
+    out_dir = tmp_path / "rep_r2"
+    rc = bench_vlm_ab.main([
+        "--tasks-dir", str(tasks_dir),
+        "--gt", str(gt_csv),
+        "--profiles", "assistant_prefill,r2_mtmd_align",
+        "--stratified-max", "3",
+        "--ref-profile", "assistant_prefill",
+        "--out", str(out_dir),
+        "--dry-run",
+    ])
+    assert rc == 0
+    rep = json.loads((out_dir / "vlm_ab_benchmark.json").read_text(encoding="utf-8"))
+    assert rep["ref_profile"] == "assistant_prefill"
+    assert rep["n_tasks_run"] == 3
+    assert rep["n_tasks_total"] == 4
+    assert rep["baseline_agreement"]["r2_mtmd_align"]["n_compared"] == 3
+
 
 

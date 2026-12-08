@@ -90,7 +90,7 @@ def read_vlm_env_overrides() -> dict:
     """Read current EF_VLM_* environment overrides for VLM configuration."""
     return dict(
         cache_prompt=_env_bool('EF_VLM_CACHE_PROMPT', True),
-        decode_mode=_env_choice('EF_VLM_DECODE_MODE', VLM_DECODE_MODES, 'stop_brace'),
+        decode_mode=_env_choice('EF_VLM_DECODE_MODE', VLM_DECODE_MODES, 'assistant_prefill'),
         hoist_static_prompt=_env_bool('EF_VLM_HOIST_STATIC_PROMPT', False),
         raw_jpeg_passthrough=_env_bool('EF_VLM_RAW_JPEG_PASSTHROUGH', True),
         measure_gpu_mem=_env_choice('EF_VLM_MEASURE_GPU_MEM', VLM_GPU_MEM_MODES, 'once'),
@@ -98,6 +98,10 @@ def read_vlm_env_overrides() -> dict:
         batch_size=_env_int('EF_VLM_BATCH_SIZE', 2048),
         ubatch_size=_env_int('EF_VLM_UBATCH_SIZE', 1024),
         threads=_env_int('EF_VLM_THREADS', None),
+        mtmd_batch_max_tokens=_env_int('EF_VLM_MTMD_BATCH_MAX_TOKENS', None),
+        align_side=_env_int('EF_VLM_ALIGN_SIDE', 0),
+        jpeg_quality=_env_int('EF_VLM_JPEG_QUALITY', 92),
+        before_max_side=_env_int('EF_VLM_BEFORE_MAX_SIDE', None),
         extra_args=_env_str('EF_VLM_EXTRA_ARGS', ''),
     )
 
