@@ -44,6 +44,68 @@ CUDA_VISIBLE_DEVICES_0 = os.environ.get('CUDA_VISIBLE_DEVICES')   # Ultralytics 
 GPU_A = 'cuda:0' if N_GPU >= 1 else 'cpu'              # luồng perception theo frame
 GPU_B = 'cuda:1' if N_GPU >= 2 else GPU_A              # riêng VLM; chỉ 1 GPU thì dùng chung GPU_A
 
+VLM_DECODE_MODES = ('default', 'stop_brace', 'early_stop_label', 'assistant_prefill')
+VLM_GPU_MEM_MODES = ('once', 'always', 'never')
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    val = raw.strip().lower()
+    if val in ('1', 'true', 'yes', 'on'):
+        return True
+    if val in ('0', 'false', 'no', 'off'):
+        return False
+    return default
+
+
+def _env_int(name: str, default: int | None) -> int | None:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    val = raw.strip().lower()
+    if val in ('none', 'null', 'auto'):
+        return None
+    try:
+        return int(val)
+    except ValueError:
+        return default
+
+
+def _env_choice(name: str, choices: tuple[str, ...], default: str) -> str:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    val = raw.strip().lower()
+    return val if val in choices else default
+
+
+def _env_str(name: str, default: str) -> str:
+    raw = os.environ.get(name)
+    return default if raw is None else raw
+
+
+def read_vlm_env_overrides() -> dict:
+    """Read current EF_VLM_* environment overrides for VLM configuration."""
+    return dict(
+        cache_prompt=_env_bool('EF_VLM_CACHE_PROMPT', True),
+        decode_mode=_env_choice('EF_VLM_DECODE_MODE', VLM_DECODE_MODES, 'assistant_prefill'),
+        hoist_static_prompt=_env_bool('EF_VLM_HOIST_STATIC_PROMPT', False),
+        raw_jpeg_passthrough=_env_bool('EF_VLM_RAW_JPEG_PASSTHROUGH', True),
+        measure_gpu_mem=_env_choice('EF_VLM_MEASURE_GPU_MEM', VLM_GPU_MEM_MODES, 'once'),
+        ctx_size=_env_int('EF_VLM_CTX_SIZE', None),
+        batch_size=_env_int('EF_VLM_BATCH_SIZE', 4096),
+        ubatch_size=_env_int('EF_VLM_UBATCH_SIZE', 2048),
+        threads=_env_int('EF_VLM_THREADS', None),
+        mtmd_batch_max_tokens=_env_int('EF_VLM_MTMD_BATCH_MAX_TOKENS', 4096),
+        align_side=_env_int('EF_VLM_ALIGN_SIDE', 32),
+        jpeg_quality=_env_int('EF_VLM_JPEG_QUALITY', 82),
+        before_max_side=_env_int('EF_VLM_BEFORE_MAX_SIDE', 320),
+        extra_args=_env_str('EF_VLM_EXTRA_ARGS', ''),
+    )
+
+
 # ---------------- Model ----------------
 MODELS = dict(
     detector=dict(backend='yolox', device=GPU_A, conf=0.01, nms=0.7, fp16=True, fuse=True, gpu_preproc=True,
@@ -60,10 +122,14 @@ MODELS = dict(
     hand=dict(backend='none'),
     segmenter=dict(backend='gdino_sam', device=GPU_A, fp16=True,
                    dino='openmmlab-community/mm_grounding_dino_large_all', sam='sam2.1_b.pt'),
-    vlm=dict(backend='llama_cpp', repo_id='unsloth/Qwen3-VL-8B-Instruct-GGUF', quant_file='Q4_K_M', mmproj='F16',
-             device=GPU_B, n_gpu_layers=99, ctx=16384, max_new_tokens=64, max_pixels=768 * 768, flash_attn='on',
-             n_images=8, max_side=512, short_json=True),
+    vlm=dict(
+        backend='llama_cpp', repo_id='unsloth/Qwen3-VL-8B-Instruct-GGUF', quant_file='Q4_K_M', mmproj='F16',
+        device=GPU_B, n_gpu_layers=99, ctx=None, max_new_tokens=64, max_pixels=768 * 768, flash_attn='on',
+        n_images=7, max_side=512, short_json=True,
+        **read_vlm_env_overrides(),
+    ),
 )
+VLM_CFG = MODELS['vlm']
 
 # ---------------- Engine realtime ----------------
 RT = dict(
@@ -244,7 +310,7 @@ VLM_MIN_CONF = 0.0
 ALARM_ONSET = 'vlm'
 
 # ---------------- Ghi đè cấu hình ----------------
-_DICTS = ('MODELS', 'RT', 'RUN', 'CFG', 'SEGMENTATION_CFG', 'EXPORT', 'EXCLUDE_ARTIFACTS', 'MANUAL_ARTIFACTS', 'SEG_REF_FRAMES')
+_DICTS = ('MODELS', 'VLM_CFG', 'RT', 'RUN', 'CFG', 'SEGMENTATION_CFG', 'EXPORT', 'EXCLUDE_ARTIFACTS', 'MANUAL_ARTIFACTS', 'SEG_REF_FRAMES')
 _SCALARS = ('ALARM_ONSET', 'VLM_MIN_CONF', 'VLM_IMAGE_SET', 'MASK_REGIONS', 'ANOMALY_LABELS', 'PROMPT_TEMPLATE', 'SYSTEM_PROMPT')
 
 

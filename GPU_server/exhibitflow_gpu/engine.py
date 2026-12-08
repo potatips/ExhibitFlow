@@ -422,10 +422,18 @@ class VideoRun:
             return
         t0 = time.perf_counter()
         deadline = t0 + float(self.rt.get('vlm_sync_timeout_s') or 180.0)
+        wait_idle = getattr(vlm, 'wait_until_idle', None)
         self.vlm_hold.set()
         try:
-            while vlm.pending() > 0 and not self.stop.is_set() and time.perf_counter() < deadline:
-                time.sleep(0.03)
+            while vlm.pending() > 0 and not self.stop.is_set():
+                rem = deadline - time.perf_counter()
+                if rem <= 0:
+                    break
+                if callable(wait_idle):
+                    if wait_idle(timeout=min(rem, 0.2)):
+                        break
+                else:
+                    time.sleep(min(rem, 0.01))
         finally:
             self.pauses.append((t0, time.perf_counter()))
             self.vlm_hold.clear()
@@ -521,16 +529,20 @@ class VideoRun:
                 return out_mp4
             return None
 
-    def export_null_vlm_clip(self, task):
-        """Export alert clip asynchronously when VLM is disabled (tracking / tracking_seg modes)."""
+    def _submit_clip_job(self, fn):
         from concurrent.futures import ThreadPoolExecutor
 
         with self.pending_clips_lock:
-            clip_snap = self.pending_clips.pop(task['task_id'], None)
-            if clip_snap is not None and self._clip_exec is None:
+            if self._clip_exec is None:
                 self._clip_exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix='clip-export')
             exec_pool = self._clip_exec
-        if clip_snap is None or exec_pool is None:
+        exec_pool.submit(fn)
+
+    def export_null_vlm_clip(self, task):
+        """Export alert clip asynchronously when VLM is disabled (tracking / tracking_seg modes)."""
+        with self.pending_clips_lock:
+            clip_snap = self.pending_clips.pop(task['task_id'], None)
+        if clip_snap is None:
             return
 
         def _work():
@@ -546,7 +558,7 @@ class VideoRun:
                 except Exception:
                     pass
 
-        exec_pool.submit(_work)
+        self._submit_clip_job(_work)
 
     def drain_clips(self):
         with self.pending_clips_lock:
@@ -560,22 +572,46 @@ class VideoRun:
         rec['decision'] = decision
         with self.pending_clips_lock:
             clip_snap = self.pending_clips.pop(task['task_id'], None)
-        if decision in ('ANOMALY', 'CANDIDATE') and clip_snap is not None:
-            try:
-                self._export_alert_clip(clip_snap, decision, behavior)
-            except Exception:
-                pass
+        hook = self.rt.get('alert_hook') if decision == 'ANOMALY' else None
         if decision == 'ANOMALY':
             g = next((g for g in self.inter.tasks if g.get('task_id') == task['task_id']), None)
             self.board.add(dict(tid=task['tid'], behavior=behavior, conf=conf, segment=task['segment'],
                                 shown_from=max(self.last_frame, 0), t_alarm=rec['t_done'],
                                 artifact_ids=g['artifact_ids'] if g else []))
-            hook = self.rt.get('alert_hook')
+        need_clip = decision in ('ANOMALY', 'CANDIDATE') and clip_snap is not None
+        if not need_clip:
             if hook is not None:
                 try:
                     hook(self, task, rec, behavior, conf)
                 except Exception:
                     pass
+            return
+
+        hook_snap = None
+        if hook is not None:
+            snap_fn = getattr(getattr(hook, '__self__', None), 'snapshot_alert_frame', None)
+            if callable(snap_fn):
+                try:
+                    hook_snap = snap_fn()
+                except Exception:
+                    hook_snap = None
+        task_copy = dict(task)
+        if hook_snap is not None:
+            task_copy['_alert_frame_snap'] = hook_snap
+        rec_copy = dict(rec)
+
+        def _work():
+            try:
+                self._export_alert_clip(clip_snap, decision, behavior)
+            except Exception:
+                pass
+            if hook is not None:
+                try:
+                    hook(self, task_copy, rec_copy, behavior, conf)
+                except Exception:
+                    pass
+
+        self._submit_clip_job(_work)
 
 
 def _stage_fns(ctx):
@@ -848,8 +884,10 @@ def run_video(exp, key, d, M, vlm, art, mode='parallel', rt=None):
     cv2.setNumThreads(thr0[1])
     if ctx.stop.is_set() and not ctx.errors:
         vlm.cancel_pending()              # dừng theo yêu cầu: không đợi VLM xử lý hết các đoạn còn xếp hàng
+    ctx._vlm_drained = False
     if RUN['wait_vlm_per_video']:
         vlm.drain()
+        ctx._vlm_drained = True
     ctx.t_all_done = time.perf_counter()
     if mon:
         mon.stop()
@@ -907,3 +945,4 @@ def finalize_video(ctx):
                                    'behavior', 'vlm_conf', 'alarm_spans', 'alarm_onset_source', 'task', 'vlm_evidence')}
             for e in ctx.inter.events]
     pd.DataFrame(rows).to_csv(ctx.dir / 'events.csv', index=False, encoding='utf-8')
+    ctx._finalized = True

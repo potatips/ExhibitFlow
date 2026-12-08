@@ -44,7 +44,7 @@ def encode_live_jpeg(bgr, max_w=LIVE_MAX_WIDTH, quality=LIVE_JPEG_QUALITY):
 DEFAULT_SETTINGS = dict(
     # --- model ---
     vlm_backend='llama.cpp',
-    vlm_n_images=8, vlm_max_side=512, vlm_max_new_tokens=64, vlm_short_json=True,
+    vlm_n_images=7, vlm_max_side=512, vlm_max_new_tokens=64, vlm_short_json=True,
     vlm_min_conf=None,
     # --- pipeline ---
     pose_gate_norm_dist=1.5, queue_size=8, max_frames=0, alarm_show_sec=4.0,
@@ -179,7 +179,8 @@ def models_info():
                  detail='bundled in rtmw_wholebody' if 'rtmw_wholebody' in str(p.get('backend')) and h.get('backend') == 'none' else h.get('backend')),
             dict(role='Segmenter · DINO', name=str(sg.get('dino')), detail='Grounding-DINO · fp16=%s' % sg.get('fp16')),
             dict(role='Segmenter · SAM', name=str(sg.get('sam')), detail='SAM 2.1'),
-            dict(role='VLM', name=vname, detail=f"{v.get('repo_id', '')} · mmproj {v.get('mmproj', '')} · ctx {v.get('ctx')}")]
+            dict(role='VLM', name=vname,
+                 detail=f"{v.get('repo_id', '')} · mmproj {v.get('mmproj', '')} · ctx {v.get('ctx_size') or v.get('ctx') or 'auto'}")]
 
 
 def homography(h):
@@ -455,13 +456,26 @@ class PipelineRunner:
                      (W, Hh), p.idx, ctx.n, perf['fps'], perf['e2e_ms'],
                      force=bool(getattr(p, 'redraw', False)), people=people)
 
+    def snapshot_alert_frame(self):
+        """Capture an immutable frame/tracks/idx snapshot before async clip export runs."""
+        st = self.state
+        with st.lock:
+            bgr = st.last_bgr.copy() if st.last_bgr is not None else None
+            tracks = list(st.last_tracks)
+            fidx = int(st.frame_idx)
+        return bgr, tracks, fidx
+
     def _alert_hook(self, ctx, task, rec, behavior, conf):
         st = self.state
         behavior = str(behavior or 'touching').lower()
         tid = int(task['tid'])
         art_ids = [int(a) for a in (task.get('artifact_ids') or [])]
-        with st.lock:
-            bgr, tracks = (st.last_bgr.copy() if st.last_bgr is not None else None), list(st.last_tracks)
+        snap = task.get('_alert_frame_snap')
+        if snap is not None:
+            bgr, tracks, snap_fidx = snap
+        else:
+            with st.lock:
+                bgr, tracks, snap_fidx = (st.last_bgr.copy() if st.last_bgr is not None else None), list(st.last_tracks), int(st.frame_idx)
         person_jpg = art_jpg = None
         if bgr is not None:
             tr = next((t for t in tracks if t['id'] == tid), None)
@@ -495,11 +509,11 @@ class PipelineRunner:
             start_s = round(ws / fps_val, 2)
             end_s = round(we / fps_val, 2)
         else:
-            start_s = max(0.0, round(st.frame_idx / fps_val - 3.0, 2))
-            end_s = round(st.frame_idx / fps_val, 2)
+            start_s = max(0.0, round(snap_fidx / fps_val - 3.0, 2))
+            end_s = round(snap_fidx / fps_val, 2)
         decision = str(rec.get('decision') or 'ANOMALY').upper()
         conf_val = None if conf is None else round(float(conf), 2)
-        st.add_alert(dict(time=time.strftime('%H:%M:%S'), video_time=round(st.frame_idx / fps_val, 1),
+        st.add_alert(dict(time=time.strftime('%H:%M:%S'), video_time=round(snap_fidx / fps_val, 1),
                           start_s=start_s, end_s=end_s, segment=seg,
                           clip_path=str(clip_path) if (clip_path is not None and clip_path.is_file()) else None,
                           sheet_path=str(sheet_path) if (sheet_path is not None and sheet_path.is_file()) else None,
@@ -521,7 +535,7 @@ class PipelineRunner:
         s = 160 / max(c.shape[:2])
         if s < 1:
             c = cv2.resize(c, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
-        ok, buf = cv2.imencode('.jpg', c, [cv2.IMWRITE_JPEG_QUALITY, 85])
+        ok, buf = cv2.imencode('.jpg', c, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
         return buf.tobytes() if ok else None
 
     def _save_run(self, video, res, s):
@@ -565,9 +579,13 @@ class PipelineRunner:
                     models=models_info(), prompt=dict(vlm=_settings_prompt('PROMPT_TEMPLATE'), system=_settings_prompt('SYSTEM_PROMPT')),
                     prepare=dict(res.get('prepare') or {}, map=st.map_info or dict(source='off')), load_times=cfg.get('load_times'),
                     environment=cfg.get('environment'), performance=perf, summary=res.get('summary'),
-                    vlm_tasks=[{k: t.get(k) for k in ('task', 'track_id', 'status', 'decision', 'label', 'confidence', 'n_images',
-                                                      'n_input_tokens', 'latency_s', 'infer_s', 'prefill_s', 'queue_wait_s', 'error')}
-                               for t in res.get('vlm_tasks', [])],
+                    vlm_tasks=[{k: t.get(k) for k in (
+                        'task', 'track_id', 'status', 'decision', 'label', 'confidence', 'n_images',
+                        'n_input_tokens', 'n_output_tokens', 'latency_s', 'infer_s', 'prefill_s',
+                        'prep_s', 'generate_s', 'prompt_ms', 'predicted_ms',
+                        'cache_n', 'prompt_n', 'predicted_n', 'prompt_tok_per_s', 'output_tok_per_s',
+                        'export_ms', 'queue_wait_s', 'error',
+                    )} for t in res.get('vlm_tasks', [])],
                     alerts=alerts, alerts_ui=alerts_ui, has_map=has_map)
         (d / 'run.json').write_text(json.dumps(info, ensure_ascii=False, indent=1, default=str), encoding='utf-8')
         (d / 'timeline.json').write_text(json.dumps(dict(fps=v.get('fps'), n_frames=v.get('n_frames'), width=v.get('width'),

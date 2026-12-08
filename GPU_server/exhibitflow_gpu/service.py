@@ -244,8 +244,12 @@ class Engine:
             d = dict(path=vpath, **video_meta(vpath, RUN['max_frames']))
             print(f"\n> {key} [{mode}] | {d['n']} frames @ {d['fps']:.1f}fps | {d['NW']}x{d['NH']}", flush=True)
             ctx = run_video(exp, key, d, M, vlm, art, RT['mode'], RT)
-            vlm.drain()
-            finalize_video(ctx)
+            if not getattr(ctx, '_vlm_drained', False) or vlm.pending() > 0:
+                vlm.drain()
+                ctx.drain_clips()
+                finalize_video(ctx)
+            elif not getattr(ctx, '_finalized', False):
+                finalize_video(ctx)
             recs = [r for r in vlm.records if r['task_id'].startswith(f'{exp}/{key}/')]
             res = video_result(ctx, vpath, d, self.models, recs, M.load_times)
             res['mode'] = mode

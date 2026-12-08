@@ -3,11 +3,26 @@
 # exclude_artifacts, manual_artifacts, seg_ref_frames, alarm_onset, vlm_min_conf, vlm_image_set, mask_regions.
 
 models:
-  vlm:                       # cấu hình sản phẩm hiện tại = "8f_512_short" (xem README)
-    n_images: 8              # số ảnh gửi VLM (lấy đều trong 12 ảnh xuất ra)
-    max_side: 512            # cạnh dài tối đa của ảnh (px)
+  vlm:                       # cấu hình sản phẩm tối ưu <1s ("7f_512_b320_prefill")
+    n_images: 7              # số ảnh chuỗi gửi VLM (+ 1 ảnh BEFORE 320px)
+    max_side: 512            # cạnh dài tối đa của 7 ảnh chuỗi (px)
     short_json: true         # chỉ trả {"label", "confidence"}
     max_new_tokens: 64
+    # Tối ưu tốc độ VLM đã kiểm chứng Vòng 1 (907 clip) + Vòng 2 (250 clip phân tầng):
+    cache_prompt: true             # EF_VLM_CACHE_PROMPT: giữ KV prefix cache giữa các lượt gọi
+    decode_mode: assistant_prefill # EF_VLM_DECODE_MODE: mặc định (khớp 100% nhãn trên 907 clip, decode nhanh hơn 15.9x)
+    hoist_static_prompt: false     # EF_VLM_HOIST_STATIC_PROMPT (KHÔNG bật: A/B trên 907 clip bị tụt -0.032 F1)
+    raw_jpeg_passthrough: true     # EF_VLM_RAW_JPEG_PASSTHROUGH: tránh giải mã + nén lại JPEG qua PIL
+    measure_gpu_mem: once          # EF_VLM_MEASURE_GPU_MEM: once | always | never (tránh gọi nvidia-smi mỗi task)
+    ctx_size: null                 # EF_VLM_CTX_SIZE: null = tự chọn (4096*np cho <=512px, 8192*np cho >512px)
+    batch_size: 4096               # EF_VLM_BATCH_SIZE
+    ubatch_size: 2048              # EF_VLM_UBATCH_SIZE
+    threads: null                  # EF_VLM_THREADS: null = min(8, cpu_count)
+    mtmd_batch_max_tokens: 4096    # EF_VLM_MTMD_BATCH_MAX_TOKENS: gom batch ViT (tự kiểm tra qua --help)
+    align_side: 32                 # EF_VLM_ALIGN_SIDE: căn bội 32px khớp patch=16*merge=2 của Qwen3-VL ViT
+    jpeg_quality: 82               # EF_VLM_JPEG_QUALITY
+    before_max_side: 320           # EF_VLM_BEFORE_MAX_SIDE: ảnh BEFORE 320px (cắt -176ms T4, tăng Prec/F1)
+    extra_args: ""                 # EF_VLM_EXTRA_ARGS
     # Muốn chính xác hơn (chậm hơn ~3x trên T4, F1 0.74-0.79 thay vì 0.69):
     #   n_images: 12
     #   max_side: 768

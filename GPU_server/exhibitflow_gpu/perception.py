@@ -1304,6 +1304,11 @@ def _hand_quality(kp_hand, kc_hand, conf_thr, min_diag_px):
     return ('too_small' if diag < min_diag_px else 'ok'), n_visible
 
 
+def _is_cudnn_conv_error(exc):
+    msg = str(exc).lower()
+    return any(tok in msg for tok in ('cudnn_fe', 'heuristic_query_failed', 'cudnn_status_not_supported', 'cudnn', 'executekernel'))
+
+
 @register('hand', 'rtmw')
 class RTMWHand:
     """RTMW wholebody (rtmlib, onnxruntime) trên crop ảnh gốc quanh track."""
@@ -1316,6 +1321,8 @@ class RTMWHand:
         from rtmlib import Wholebody
         self.batch = bool(batch)         # True: gom crop của mọi người trong frame thành 1 lượt chạy model (nhanh hơn nhiều)
         want_gpu = 'cuda' in str(device)
+        self._rtmw_cfg = dict(mode=mode, device=device, want_gpu=want_gpu, threads=threads, require_gpu=require_gpu)
+        self._algo_search = (os.environ.get('EF_ORT_CUDNN_ALGO', 'HEURISTIC').strip().upper() or 'HEURISTIC')
         if want_gpu and hasattr(ort, 'preload_dlls'):
             try:
                 ort.preload_dlls(cuda=True, cudnn=True)  # nạp CUDA/cuDNN từ gói nvidia-* (onnxruntime-gpu[cuda,cudnn])
@@ -1327,13 +1334,11 @@ class RTMWHand:
             except Exception as e:
                 print(f'    onnxruntime preload_dlls lỗi: {e}')
         try:
-            self.pose_model = self._build_pose_model(mode, device, want_gpu, threads)
+            self.pose_model = self._build_pose_model(mode, device, want_gpu, threads, algo_search=self._algo_search)
         except Exception as e:           # không dựng trực tiếp được -> dùng Wholebody mặc định của rtmlib
             print(f'    RTMW dựng trực tiếp lỗi ({type(e).__name__}: {e}) -> dùng Wholebody')
             self.pose_model = Wholebody(mode=mode, backend='onnxruntime', device='cuda' if want_gpu else 'cpu').pose_model
-        sess = getattr(self.pose_model, 'session', None)
-        providers = sess.get_providers() if sess is not None else []
-        self.on_gpu = bool(providers) and providers[0] == 'CUDAExecutionProvider'
+        providers = self._update_on_gpu()
         print(f'    RTMW onnxruntime {ort.__version__} | session providers: {providers}')
         if want_gpu and not self.on_gpu:
             msg = ('RTMW đang chạy trên CPU (onnxruntime không dùng được CUDA) -> rất chậm và chiếm CPU của các module khác. '
@@ -1343,8 +1348,17 @@ class RTMWHand:
                 raise RuntimeError(msg)
             print('    !!! ' + msg)
 
+    def _update_on_gpu(self):
+        sess = getattr(self.pose_model, 'session', None)
+        providers = sess.get_providers() if sess is not None else []
+        if sess is not None:
+            self.on_gpu = bool(providers) and providers[0] == 'CUDAExecutionProvider'
+        else:
+            self.on_gpu = getattr(self.pose_model, 'device', '') == 'cuda'
+        return providers
+
     @staticmethod
-    def _build_pose_model(mode, device, want_gpu, threads):
+    def _build_pose_model(mode, device, want_gpu, threads, algo_search='HEURISTIC'):
         """Chỉ nạp RTMPose (bỏ YOLOX của Wholebody không dùng) và dùng cuDNN HEURISTIC thay cho EXHAUSTIVE (dò thuật toán gây khựng ~200ms)."""
         import onnxruntime as ort
         from rtmlib import RTMPose, Wholebody
@@ -1357,7 +1371,7 @@ class RTMWHand:
         providers = ['CPUExecutionProvider']
         if want_gpu:
             dev_id = int(str(device).split(':')[-1]) if ':' in str(device) else 0
-            providers = [('CUDAExecutionProvider', {'device_id': dev_id, 'cudnn_conv_algo_search': 'HEURISTIC'}), 'CPUExecutionProvider']
+            providers = [('CUDAExecutionProvider', {'device_id': dev_id, 'cudnn_conv_algo_search': algo_search}), 'CPUExecutionProvider']
         sess = ort.InferenceSession(path, sess_options=so, providers=providers)
         pm = RTMPose.__new__(RTMPose)
         pm.session, pm.onnx_model, pm.model_input_size = sess, path, cfg['pose_input_size']
@@ -1365,12 +1379,58 @@ class RTMWHand:
         pm.backend, pm.device, pm.to_openpose = 'onnxruntime', ('cuda' if want_gpu else 'cpu'), False
         return pm
 
-    def warmup(self):
+    def _run_warmup_once(self):
         img = np.zeros((256, 192, 3), np.uint8)
         self.pose_model(img, bboxes=np.array([[0, 0, 192, 256]], np.float32))
         if self.batch and self._can_batch():          # làm nóng từng mức lô để lần gặp đầu không bị chậm
             for b in self.BUCKETS:
                 self._infer_batch([(img, [0, 0, 192, 256])] * b)
+
+    def warmup(self):
+        try:
+            self._run_warmup_once()
+            return
+        except Exception as exc:
+            if not (getattr(self, 'on_gpu', False) and _is_cudnn_conv_error(exc)):
+                raise
+            cfg = getattr(self, '_rtmw_cfg', None) or {}
+            mode = cfg.get('mode', 'lightweight')
+            device = cfg.get('device', 'cuda')
+            threads = cfg.get('threads', 2)
+            require_gpu = bool(cfg.get('require_gpu', False))
+            last_exc = exc
+
+            if getattr(self, '_algo_search', 'HEURISTIC') != 'DEFAULT':
+                try:
+                    print(f'    RTMW GPU warmup lỗi cuDNN ({type(last_exc).__name__}); thử lại với algo_search=DEFAULT')
+                    self.pose_model = self._build_pose_model(mode, device, True, threads, algo_search='DEFAULT')
+                    self._algo_search = 'DEFAULT'
+                    self._update_on_gpu()
+                    self._run_warmup_once()
+                    return
+                except Exception as exc2:
+                    if not (getattr(self, 'on_gpu', False) and _is_cudnn_conv_error(exc2)):
+                        raise
+                    last_exc = exc2
+
+            if getattr(self, 'batch', False):
+                try:
+                    print(f'    RTMW GPU batch warmup lỗi cuDNN ({type(last_exc).__name__}); tắt batch trên GPU (b=1)')
+                    self.batch = False
+                    self._run_warmup_once()
+                    return
+                except Exception as exc3:
+                    if not (getattr(self, 'on_gpu', False) and _is_cudnn_conv_error(exc3)):
+                        raise
+                    last_exc = exc3
+
+            if not require_gpu:
+                print(f'    RTMW GPU warmup vẫn lỗi cuDNN ({type(last_exc).__name__}); chuyển RTMW sang CPUExecutionProvider')
+                self.pose_model = self._build_pose_model(mode, 'cpu', False, threads)
+                self._update_on_gpu()
+                self._run_warmup_once()
+                return
+            raise last_exc
 
     def _can_batch(self):
         pm = self.pose_model

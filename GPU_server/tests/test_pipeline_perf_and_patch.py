@@ -578,3 +578,470 @@ def test_suspect_missing_selects_3_to_4_images_with_closest_person(tmp_path: Pat
     assert "The 4 images" in adapted["prompt"]
 
 
+def test_mask_regions_disjoint_skip_and_ref_cache(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import exhibitflow_gpu.common as ec
+    import exhibitflow_gpu.interaction as ei
+    from exhibitflow_gpu.engine import FrameStore
+
+    # MASK_REGIONS default is bottom-right corner [[0.855, 0.925, 0.995, 0.990]]
+    assert ec.crop_intersects_mask_regions([0, 0, 100, 100], (180, 320, 3)) is False
+    assert ec.crop_intersects_mask_regions([260, 160, 320, 180], (180, 320, 3)) is True
+
+    store = FrameStore(capacity=16, native_wh=(320, 180), store_long=320)
+    ref = np.full((180, 320, 3), 40, np.uint8)
+    store.put(0, ref)
+    for fi in range(1, 5):
+        store.put(fi, np.full((180, 320, 3), 50 + fi * 10, np.uint8))
+
+    calls = []
+    orig_mask = ei.mask_regions
+
+    def counted_mask(img):
+        calls.append(img.shape)
+        return orig_mask(img)
+
+    monkeypatch.setattr(ei, "mask_regions", counted_mask)
+
+    # 1. Crop disjoint from bottom-right MASK_REGIONS -> 0 mask_regions calls
+    ctx = SimpleNamespace(
+        exp="exp1",
+        key="cam1",
+        fps=10.0,
+        Sst=1.0,
+        dir=tmp_path / "disjoint",
+        store=store,
+        tracks={fi: [{"id": 1, "box": [10, 10, 80, 100]}] for fi in range(5)},
+        artifact_by_id={1: {"id": 1, "box": [60, 20, 100, 80]}},
+        art=SimpleNamespace(contours={1: []}),
+        get_ref_frame=lambda _fi: (0, store.get(0)),
+    )
+    g1 = {"tid": 1, "name": "seg_disjoint", "artifact_ids": [1], "start": 1, "end": 4, "window": [1, 4]}
+    ei.prepare_task_for_vlm(ctx, g1, async_export=False)
+    assert calls == [], f"Expected 0 mask_regions calls for disjoint crop, got {len(calls)}"
+
+    # 2. Crop intersecting bottom-right MASK_REGIONS -> ref_img masked ONCE across two tasks on same ctx
+    ctx2 = SimpleNamespace(
+        exp="exp1",
+        key="cam1",
+        fps=10.0,
+        Sst=1.0,
+        dir=tmp_path / "overlap",
+        store=store,
+        tracks={fi: [{"id": 2, "box": [240, 100, 318, 178]}] for fi in range(5)},
+        artifact_by_id={2: {"id": 2, "box": [270, 140, 319, 179]}},
+        art=SimpleNamespace(contours={2: []}),
+        get_ref_frame=lambda _fi: (0, store.get(0)),
+    )
+    g2a = {"tid": 2, "name": "seg_ov_a", "artifact_ids": [2], "start": 1, "end": 2, "window": [1, 2]}
+    g2b = {"tid": 2, "name": "seg_ov_b", "artifact_ids": [2], "start": 3, "end": 4, "window": [3, 4]}
+    ei.prepare_task_for_vlm(ctx2, g2a, async_export=False)
+    first_count = len(calls)
+    assert first_count == 3  # 1 ref + 2 seq frames
+    ei.prepare_task_for_vlm(ctx2, g2b, async_export=False)
+    # ref_img was cached -> only 2 seq frames masked on 2nd task!
+    assert len(calls) == first_count + 2
+
+
+def test_deferred_io_export_and_vlm_drain_guarantee(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import exhibitflow_gpu.interaction as ei
+    import exhibitflow_gpu.vlm as ev
+    from exhibitflow_gpu.engine import FrameStore
+
+    store = FrameStore(capacity=32, native_wh=(320, 180), store_long=320)
+    for fi in range(13):
+        store.put(fi, np.full((180, 320, 3), fi * 15, np.uint8))
+
+    ctx = SimpleNamespace(
+        exp="exp1",
+        key="cam1",
+        fps=10.0,
+        Sst=1.0,
+        dir=tmp_path,
+        store=store,
+        vlm=SimpleNamespace(spec={"n_images": 8}),
+        tracks={fi: [{"id": 5, "box": [20, 20, 90, 140]}] for fi in range(13)},
+        artifact_by_id={1: {"id": 1, "box": [80, 30, 120, 90]}},
+        art=SimpleNamespace(contours={1: []}),
+        get_ref_frame=lambda _fi: (0, store.get(0)),
+    )
+    g = {"tid": 5, "name": "seg_defer_12", "artifact_ids": [1], "start": 1, "end": 12, "window": [1, 12]}
+    task = ei.prepare_task_for_vlm(ctx, g, async_export=True)
+    exported = task["_export"](defer_io=True)
+    assert callable(exported.get("_deferred_io"))
+    # Full length preserved (1 before + 12 seq = 13) so adapt_task computes identical idx/dt
+    assert len(exported["images"]) == 13
+    gdir = tmp_path / "vlm_inputs" / g["name"]
+    marked_sync = list((gdir / "marked").glob("*.jpg"))
+    # Only BEFORE + 8 selected frames written on critical path
+    assert len(marked_sync) == 9
+    assert not (gdir / "clean").exists()
+    assert not (gdir / "sheet.jpg").exists()
+    assert not (gdir / "prompt.txt").exists()
+
+    # adapt_task only touches the 9 synchronously written files
+    merged_task = {**task, **exported}
+    adapted = ev.adapt_task(merged_task, {"n_images": 8, "max_side": 512, "short_json": True})
+    assert len(adapted["images"]) == 9
+    assert all(Path(p).is_file() for p in adapted["images"])
+
+    # Executing deferred IO completes remaining 4 marked frames, all 13 clean frames, sheet.jpg, prompt.txt
+    exported["_deferred_io"]()
+    assert len(list((gdir / "marked").glob("*.jpg"))) == 13
+    assert len(list((gdir / "clean").glob("*.jpg"))) == 13
+    assert (gdir / "sheet.jpg").is_file()
+    assert (gdir / "prompt.txt").is_file()
+
+    # Backwards compatibility: defer_io=False writes everything synchronously with no _deferred_io key
+    g_sync = {"tid": 5, "name": "seg_sync_12", "artifact_ids": [1], "start": 1, "end": 12, "window": [1, 12]}
+    task_sync = ei.prepare_task_for_vlm(ctx, g_sync, async_export=True)
+    exp_sync = task_sync["_export"]()
+    assert "_deferred_io" not in exp_sync
+    gdir_sync = tmp_path / "vlm_inputs" / g_sync["name"]
+    assert (gdir_sync / "sheet.jpg").is_file()
+    assert (gdir_sync / "prompt.txt").is_file()
+
+
+def test_on_vlm_result_async_clip_and_alert_hook_ordering(tmp_path: Path) -> None:
+    import threading
+    import time
+    from exhibitflow_gpu.engine import AlarmBoard, VideoRun
+
+    ctx = object.__new__(VideoRun)
+    ctx.pending_clips = {}
+    ctx.pending_clips_lock = threading.Lock()
+    ctx._clip_exec = None
+    ctx.board = AlarmBoard(persist=True)
+    ctx.last_frame = 42
+    ctx.inter = SimpleNamespace(tasks=[{"task_id": "t1", "artifact_ids": [3]}])
+
+    clip_started = threading.Event()
+    allow_clip_finish = threading.Event()
+    order = []
+    hook_seen = {}
+
+    def fake_export(clip_snap, decision, behavior):
+        clip_started.set()
+        allow_clip_finish.wait(timeout=2.0)
+        out = Path(clip_snap["gdir"]) / "clip.mp4"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"fake-mp4")
+        order.append("clip")
+        return out
+
+    class FakeRunner:
+        def __init__(self):
+            self.frame_idx = 42
+
+        def snapshot_alert_frame(self):
+            return (np.zeros((20, 20, 3), np.uint8), [{"id": 7, "box": [0, 0, 10, 10]}], self.frame_idx)
+
+        def alert_hook(self, _ctx, task, rec, behavior, conf):
+            clip_p = Path(task["gdir"]) / "clip.mp4"
+            hook_seen["clip_exists"] = clip_p.is_file()
+            hook_seen["snap_fidx"] = task.get("_alert_frame_snap", (None, None, -1))[2]
+            order.append("hook")
+
+    runner = FakeRunner()
+    ctx._export_alert_clip = fake_export
+    ctx.rt = {"alert_hook": runner.alert_hook}
+    gdir = tmp_path / "vlm_inputs" / "seg1"
+    ctx.pending_clips["t1"] = {"gdir": gdir, "tid": 7, "frames": []}
+
+    t0 = time.perf_counter()
+    ctx.on_vlm_result(
+        {"task_id": "t1", "tid": 7, "segment": "seg1", "gdir": gdir},
+        {"label": "touching", "parsed": {"confidence": 0.9}, "t_done": 1.0},
+    )
+    elapsed = time.perf_counter() - t0
+
+    # Returns immediately without waiting for clip export; board is updated synchronously!
+    assert elapsed < 0.2
+    assert len(ctx.board.alarms) == 1
+    assert 7 in ctx.board.flagged
+    assert clip_started.wait(timeout=1.0)
+    # Simulate frame advancing while ffmpeg runs
+    runner.frame_idx = 99
+    allow_clip_finish.set()
+    ctx.drain_clips()
+
+    assert order == ["clip", "hook"]
+    assert hook_seen["clip_exists"] is True
+    assert hook_seen["snap_fidx"] == 42
+
+
+def test_vlm_sync_wait_uses_wait_until_idle() -> None:
+    import threading
+    from exhibitflow_gpu.engine import VideoRun
+
+    class FakeVLM:
+        def __init__(self):
+            self._pending = 1
+            self.wait_calls = 0
+
+        def pending(self):
+            return self._pending
+
+        def wait_until_idle(self, timeout=None):
+            self.wait_calls += 1
+            self._pending = 0
+            return True
+
+    ctx = object.__new__(VideoRun)
+    ctx.vlm = FakeVLM()
+    ctx.rt = {"vlm_sync_timeout_s": 5.0}
+    ctx.vlm_hold = threading.Event()
+    ctx.stop = threading.Event()
+    ctx.pauses = []
+
+    ctx.vlm_sync_wait()
+    assert ctx.vlm.wait_calls == 1
+    assert len(ctx.pauses) == 1
+    assert not ctx.vlm_hold.is_set()
+
+
+def test_encode_browser_mp4_caps_ffmpeg_threads(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import exhibitflow_gpu.common as ec
+
+    seen_cmds = []
+
+    def fake_run(cmd, **_kw):
+        seen_cmds.append(cmd)
+        Path(cmd[-1]).write_bytes(b"h264")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(ec, "_find_ffmpeg", lambda: "/usr/bin/ffmpeg")
+    monkeypatch.setattr(ec.subprocess, "run", fake_run)
+    monkeypatch.delenv("EXHIBITFLOW_FFMPEG_THREADS", raising=False)
+
+    tmp1 = tmp_path / "raw1.mp4"
+    out1 = tmp_path / "out1.mp4"
+    tmp1.write_bytes(b"raw")
+    ec.encode_browser_mp4(tmp1, out1)
+    assert "-threads" in seen_cmds[0]
+    assert seen_cmds[0][seen_cmds[0].index("-threads") + 1] == "2"
+
+    monkeypatch.setenv("EXHIBITFLOW_FFMPEG_THREADS", "4")
+    tmp2 = tmp_path / "raw2.mp4"
+    out2 = tmp_path / "out2.mp4"
+    tmp2.write_bytes(b"raw")
+    ec.encode_browser_mp4(tmp2, out2)
+    assert seen_cmds[1][seen_cmds[1].index("-threads") + 1] == "4"
+
+    tmp3 = tmp_path / "raw3.mp4"
+    out3 = tmp_path / "out3.mp4"
+    tmp3.write_bytes(b"raw")
+    ec.encode_browser_mp4(tmp3, out3, threads=1)
+    assert seen_cmds[2][seen_cmds[2].index("-threads") + 1] == "1"
+
+
+def test_video_result_and_save_run_preserve_vlm_timings(tmp_path: Path) -> None:
+    import exhibitflow_gpu.pipeline as ep
+    import exhibitflow_gpu.runner as er
+    from exhibitflow_gpu.engine import LatencyRecorder
+
+    rec = LatencyRecorder()
+    rec.add("detect", 0, 0.0, 5.0)
+    ctx = SimpleNamespace(
+        key="cam1",
+        fps=25.0,
+        n=10,
+        rec=rec,
+        frame_log=[{"frame": 0, "t_cap": 0.0, "t_out": 0.04, "e2e_ms": 40.0}],
+        pauses=[],
+        pause_overlap=lambda a, b: 0.0,
+        wall_s=1.0,
+        wall_with_vlm_s=1.5,
+        dropped=[],
+        gpu_peak_gb={"cuda:0": 1.2},
+        M=SimpleNamespace(tracker=None, pose=None, hand=None),
+        tracks={0: [{"id": 1, "box": [0, 0, 10, 20]}]},
+        art=SimpleNamespace(artifacts=[], scenes=[], error=None),
+        inter=SimpleNamespace(
+            events=[],
+            tasks=[
+                {
+                    "name": "seg_000",
+                    "task_id": "run/cam1/seg_000",
+                    "tid": 1,
+                    "artifact_ids": [1],
+                    "window": [0, 9],
+                    "vlm_status": "ok",
+                    "decision": "ANOMALY",
+                    "vlm_conf": 0.92,
+                    "vlm_evidence": "touch",
+                    "export_ms": 18.5,
+                }
+            ],
+        ),
+    )
+    vlm_records = [
+        {
+            "task_id": "run/cam1/seg_000",
+            "status": "ok",
+            "label": "touching",
+            "raw": '{"label":"touching"}',
+            "n_images": 8,
+            "n_input_tokens": 1800,
+            "n_output_tokens": 12,
+            "latency_s": 0.95,
+            "infer_s": 0.90,
+            "prefill_s": 0.35,
+            "prep_s": 0.005,
+            "generate_s": 0.85,
+            "prompt_ms": 350.0,
+            "predicted_ms": 140.0,
+            "cache_n": 64,
+            "prompt_n": 1736,
+            "predicted_n": 12,
+            "prompt_tok_per_s": 4960.0,
+            "output_tok_per_s": 85.7,
+            "queue_wait_s": 0.05,
+        }
+    ]
+    models = {
+        "detector": {"backend": "yolox"},
+        "tracker": {"backend": "bytetrack_dma_ltc"},
+        "pose": {"backend": "rtmw_wholebody"},
+        "hand": {"backend": "none"},
+        "segmenter": {"backend": "gdino_sam"},
+        "vlm": {"backend": "llama_cpp"},
+    }
+    res = ep.video_result(ctx, tmp_path / "v.mp4", {"NW": 640, "NH": 360}, models, vlm_records, {})
+    assert res["performance"]["vlm"]["prep_mean_s"] == 0.005
+    assert res["performance"]["vlm"]["generate_mean_s"] == 0.85
+    t0 = res["vlm_tasks"][0]
+    for k, expected in (
+        ("prep_s", 0.005),
+        ("generate_s", 0.85),
+        ("prompt_ms", 350.0),
+        ("predicted_ms", 140.0),
+        ("cache_n", 64),
+        ("prompt_n", 1736),
+        ("predicted_n", 12),
+        ("output_tok_per_s", 85.7),
+        ("n_output_tokens", 12),
+        ("export_ms", 18.5),
+    ):
+        assert t0[k] == expected, f"Mismatch for {k}: {t0.get(k)} != {expected}"
+
+    # Also check PipelineRunner._save_run propagates all detailed timing keys to run.json
+    st = er.State(tmp_path / "state")
+    runner = er.PipelineRunner(st)
+    vfile = tmp_path / "v.mp4"
+    vfile.write_bytes(b"0" * 100)
+    runner._save_run(str(vfile), res, st.settings)
+    run_json = json.loads((st.root / "runs" / st.run_id / "run.json").read_text(encoding="utf-8"))
+    rt0 = run_json["vlm_tasks"][0]
+    for k in ("prep_s", "generate_s", "prompt_ms", "predicted_ms", "cache_n", "prompt_n", "predicted_n", "output_tok_per_s", "export_ms"):
+        assert rt0[k] == t0[k], f"run.json missing/mismatched {k}"
+    vlm_info = next(m for m in run_json["models"] if m["role"] == "VLM")
+    assert "ctx None" not in vlm_info["detail"]
+    assert "ctx " in vlm_info["detail"]
+
+
+def test_rtmw_warmup_cudnn_fallback_tiers(monkeypatch: pytest.MonkeyPatch) -> None:
+    import exhibitflow_gpu.perception as ep
+
+    def _make_fake_pm(want_gpu: bool, algo_search: str):
+        class _FakeSess:
+            def get_providers(self):
+                return ["CUDAExecutionProvider", "CPUExecutionProvider"] if want_gpu else ["CPUExecutionProvider"]
+
+        pm = SimpleNamespace(
+            session=_FakeSess(),
+            backend="onnxruntime",
+            device="cuda" if want_gpu else "cpu",
+            to_openpose=False,
+            algo_search=algo_search,
+        )
+        return pm
+
+    def _make_inst(require_gpu: bool = False):
+        inst = ep.RTMWWholebodyPose.__new__(ep.RTMWWholebodyPose)
+        inst.batch = True
+        inst._algo_search = "HEURISTIC"
+        inst._rtmw_cfg = dict(mode="lightweight", device="cuda:0", want_gpu=True, threads=2, require_gpu=require_gpu)
+        inst.pose_model = _make_fake_pm(True, "HEURISTIC")
+        inst._update_on_gpu()
+        inst._smoother = None
+        return inst
+
+    # Tier 1: HEURISTIC fails with CUDNN_FE failure 8 -> DEFAULT succeeds on GPU with batch=True
+    calls_t1: list[tuple[bool, str, bool]] = []
+    inst1 = _make_inst(require_gpu=True)
+    monkeypatch.setattr(
+        inst1,
+        "_build_pose_model",
+        lambda mode, dev, want_gpu, threads, algo_search="HEURISTIC": _make_fake_pm(want_gpu, algo_search),
+    )
+
+    def _run_t1():
+        calls_t1.append((inst1.on_gpu, inst1._algo_search, inst1.batch))
+        if inst1.on_gpu and inst1._algo_search == "HEURISTIC":
+            raise RuntimeError("CUDNN_FE failure 8: HEURISTIC_QUERY_FAILED ; GPU=0")
+
+    monkeypatch.setattr(inst1, "_run_warmup_once", _run_t1)
+    inst1.warmup()
+    assert inst1.on_gpu is True
+    assert inst1._algo_search == "DEFAULT"
+    assert inst1.batch is True
+    assert calls_t1 == [(True, "HEURISTIC", True), (True, "DEFAULT", True)]
+
+    # Tier 2: HEURISTIC and DEFAULT with batch=True fail on b=4 -> DEFAULT with batch=False (b=1) succeeds on GPU
+    calls_t2: list[tuple[bool, str, bool]] = []
+    inst2 = _make_inst(require_gpu=True)
+    monkeypatch.setattr(
+        inst2,
+        "_build_pose_model",
+        lambda mode, dev, want_gpu, threads, algo_search="HEURISTIC": _make_fake_pm(want_gpu, algo_search),
+    )
+
+    def _run_t2():
+        calls_t2.append((inst2.on_gpu, inst2._algo_search, inst2.batch))
+        if inst2.on_gpu and inst2.batch:
+            raise RuntimeError("OP not supported by CUDNN Frontend: CUDNN_FE failure 8: HEURISTIC_QUERY_FAILED")
+
+    monkeypatch.setattr(inst2, "_run_warmup_once", _run_t2)
+    inst2.warmup()
+    assert inst2.on_gpu is True
+    assert inst2._algo_search == "DEFAULT"
+    assert inst2.batch is False
+    assert calls_t2 == [
+        (True, "HEURISTIC", True),
+        (True, "DEFAULT", True),
+        (True, "DEFAULT", False),
+    ]
+
+    # Tier 3a: GPU fails even at b=1 -> falls back to CPU when require_gpu=False
+    inst3 = _make_inst(require_gpu=False)
+    monkeypatch.setattr(
+        inst3,
+        "_build_pose_model",
+        lambda mode, dev, want_gpu, threads, algo_search="HEURISTIC": _make_fake_pm(want_gpu, algo_search),
+    )
+
+    def _run_t3():
+        if inst3.on_gpu:
+            raise RuntimeError("Non-zero status code returned while running Conv node. ExecuteKernel CUDNN_STATUS_NOT_SUPPORTED")
+
+    monkeypatch.setattr(inst3, "_run_warmup_once", _run_t3)
+    inst3.warmup()
+    assert inst3.on_gpu is False
+    assert inst3.pose_model.device == "cpu"
+
+    # Tier 3b: GPU fails even at b=1 with require_gpu=True -> re-raises
+    inst4 = _make_inst(require_gpu=True)
+    monkeypatch.setattr(
+        inst4,
+        "_build_pose_model",
+        lambda mode, dev, want_gpu, threads, algo_search="HEURISTIC": _make_fake_pm(want_gpu, algo_search),
+    )
+
+    def _run_t4():
+        if inst4.on_gpu:
+            raise RuntimeError("CUDNN_FE failure 8: HEURISTIC_QUERY_FAILED")
+
+    monkeypatch.setattr(inst4, "_run_warmup_once", _run_t4)
+    with pytest.raises(RuntimeError, match="HEURISTIC_QUERY_FAILED"):
+        inst4.warmup()
+

@@ -5,6 +5,8 @@ and parallel `cam_worker` subprocesses.
 """
 import atexit
 import os
+import re
+import shlex
 import subprocess
 import threading
 import time
@@ -15,6 +17,155 @@ from . import settings
 
 DEFAULT_VLM_PORT = 8089
 DEFAULT_VLM_NP = 2
+DEFAULT_VLM_BATCH_SIZE = 4096
+DEFAULT_VLM_UBATCH_SIZE = 2048
+
+_HELP_CACHE: dict[str, str] = {}
+_HELP_CACHE_LOCK = threading.Lock()
+
+
+def _parse_extra_args(extra_args) -> list[str]:
+    if not extra_args:
+        return []
+    if isinstance(extra_args, str):
+        return shlex.split(extra_args)
+    out: list[str] = []
+    for item in extra_args:
+        if item is None:
+            continue
+        s = str(item)
+        if s:
+            out.append(s)
+    return out
+
+
+def _has_flag(args: list[str], *flags: str) -> bool:
+    for tok in args:
+        for flag in flags:
+            if tok == flag or tok.startswith(flag + '='):
+                return True
+    return False
+
+
+def _probe_llama_help(server_bin: str, extra_env: dict | None = None) -> str:
+    """Probe `llama-server --help` once per executable path to gate optional flags safely."""
+    key = str(server_bin)
+    with _HELP_CACHE_LOCK:
+        if key in _HELP_CACHE:
+            return _HELP_CACHE[key]
+    text = ''
+    try:
+        if key and os.path.isfile(key) and os.access(key, os.X_OK):
+            env = {**os.environ, **extra_env} if extra_env else None
+            res = subprocess.run(
+                [key, '--help'],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+            text = (res.stdout or '') + '\n' + (res.stderr or '')
+    except Exception:
+        text = ''
+    if text:
+        with _HELP_CACHE_LOCK:
+            _HELP_CACHE[key] = text
+    return text
+
+
+def parse_llama_server_info(log: str) -> str:
+    """Parse Flash Attention and batch/ubatch status from llama-server startup logs."""
+    last = lambda pat: (re.findall(pat, log) or ['?'])[-1]
+    llm_fa = last(r'flash_attn\s*=\s*(\w+)')
+    if re.search(r'Flash Attention not supported', log):
+        llm_fa = 'disabled (không hỗ trợ)'
+    elif re.search(r': Flash Attention enabled', log):
+        llm_fa = 'enabled'
+    img_fa = last(r'flash attention is (enabled|disabled)')
+    nb_, nub = last(r'n_batch\s*=\s*(\d+)'), last(r'n_ubatch\s*=\s*(\d+)')
+    return f'FA LLM={llm_fa} ảnh={img_fa} | n_batch={nb_} n_ubatch={nub}'
+
+
+def resolve_llama_ctx_size(ctx_size, *, n_parallel: int = 1, max_side: int = 512) -> int:
+    """Resolve context size; auto-size when ctx_size is None."""
+    n_par = max(1, int(n_parallel or 1))
+    if ctx_size is not None and str(ctx_size).strip() != '':
+        return int(ctx_size)
+    side = int(max_side or 512)
+    per_slot = 8192 if side > 512 else 4096
+    return per_slot * n_par
+
+
+def build_llama_server_cmd(
+    server_bin,
+    model_path,
+    mmproj_path=None,
+    *,
+    host: str = '127.0.0.1',
+    port: int = DEFAULT_VLM_PORT,
+    ctx_size: int | None = None,
+    n_parallel: int = 1,
+    n_gpu_layers: int = 99,
+    batch_size: int | None = None,
+    ubatch_size: int | None = None,
+    threads: int | None = None,
+    flash_attn: bool | str = True,
+    max_side: int = 512,
+    mtmd_batch_max_tokens: int | None = None,
+    extra_args=None,
+    server_env: dict | None = None,
+) -> list[str]:
+    """Build a unified, optimized `llama-server` CLI command."""
+    n_par = max(1, int(n_parallel or 1))
+    resolved_ctx = resolve_llama_ctx_size(ctx_size, n_parallel=n_par, max_side=max_side)
+    resolved_batch = DEFAULT_VLM_BATCH_SIZE if batch_size is None else int(batch_size)
+    resolved_ubatch = DEFAULT_VLM_UBATCH_SIZE if ubatch_size is None else int(ubatch_size)
+    resolved_threads = min(8, os.cpu_count() or 4) if threads is None else max(1, int(threads))
+    extra = _parse_extra_args(extra_args)
+
+    cmd = [str(server_bin), '-m', str(model_path)]
+    if mmproj_path:
+        cmd += ['--mmproj', str(mmproj_path)]
+    cmd += ['-ngl', str(int(n_gpu_layers))]
+    if not _has_flag(extra, '-c', '--ctx-size'):
+        cmd += ['-c', str(resolved_ctx)]
+    if not _has_flag(extra, '-np', '--parallel'):
+        cmd += ['-np', str(n_par)]
+    if not _has_flag(extra, '-b', '--batch-size'):
+        cmd += ['-b', str(resolved_batch)]
+    if not _has_flag(extra, '-ub', '--ubatch-size'):
+        cmd += ['-ub', str(resolved_ubatch)]
+    if not _has_flag(extra, '-t', '--threads'):
+        cmd += ['-t', str(resolved_threads)]
+    cmd += ['--host', str(host), '--port', str(int(port))]
+
+    fa_val: str | None = None
+    if isinstance(flash_attn, bool):
+        fa_val = 'on' if flash_attn else None
+    elif flash_attn is not None:
+        s = str(flash_attn).strip()
+        if s and s.lower() not in ('0', 'false', 'no'):
+            fa_val = 'on' if s.lower() in ('1', 'true', 'yes') else s
+    if fa_val and not _has_flag(extra, '-fa', '--flash-attn'):
+        cmd += ['-fa', fa_val]
+
+    need_kvu = n_par > 1 and not _has_flag(extra, '-kvu', '--kv-unified', '-no-kvu', '--no-kv-unified')
+    need_mtmd_batch = (
+        mtmd_batch_max_tokens is not None
+        and int(mtmd_batch_max_tokens) > 0
+        and not _has_flag(extra, '--mtmd-batch-max-tokens')
+    )
+    if need_kvu or need_mtmd_batch:
+        help_text = _probe_llama_help(str(server_bin), extra_env=server_env)
+        if need_kvu and ('--kv-unified' in help_text or '-kvu' in help_text):
+            cmd += ['-kvu']
+        if need_mtmd_batch and '--mtmd-batch-max-tokens' in help_text:
+            cmd += ['--mtmd-batch-max-tokens', str(int(mtmd_batch_max_tokens))]
+
+    if extra:
+        cmd += extra
+    return cmd
 
 
 class SharedVLMServer:
@@ -36,6 +187,7 @@ class SharedVLMServer:
         self._n_parallel = DEFAULT_VLM_NP
         self._gpus = []
         self._external = False
+        self._server_info_str = ''
         atexit.register(self.close)
 
     @classmethod
@@ -62,6 +214,9 @@ class SharedVLMServer:
         except Exception:
             pass
         return ''
+
+    def _server_info(self) -> str:
+        return parse_llama_server_info(self._log_tail(10 ** 7))
 
     def _cleanup_proc_locked(self):
         p = self._proc
@@ -125,13 +280,23 @@ class SharedVLMServer:
             self._external = False
             self._state = 'starting'
             self._error = None
+            vlm_defaults = settings.VLM_CFG
             port = int(spec.get('port') or os.environ.get('EF_VLM_PORT') or DEFAULT_VLM_PORT)
             n_parallel = max(1, int(spec.get('n_parallel') or os.environ.get('EF_VLM_NP') or DEFAULT_VLM_NP))
-            ctx = int(spec.get('ctx', 16384))
-            n_gpu_layers = int(spec.get('n_gpu_layers', 99))
-            device = spec.get('device', settings.GPU_B)
-            flash_attn = spec.get('flash_attn', 'on')
-            extra_args = tuple(spec.get('extra_args') or ())
+            ctx_size = spec.get('ctx_size')
+            if ctx_size is None:
+                ctx_size = spec.get('ctx')
+            if ctx_size is None:
+                ctx_size = vlm_defaults.get('ctx_size')
+            max_side = int(spec.get('max_side') or vlm_defaults.get('max_side') or 512)
+            batch_size = spec.get('batch_size') if spec.get('batch_size') is not None else vlm_defaults.get('batch_size', DEFAULT_VLM_BATCH_SIZE)
+            ubatch_size = spec.get('ubatch_size') if spec.get('ubatch_size') is not None else vlm_defaults.get('ubatch_size', DEFAULT_VLM_UBATCH_SIZE)
+            threads = spec.get('threads') if spec.get('threads') is not None else vlm_defaults.get('threads')
+            mtmd_batch_max_tokens = spec.get('mtmd_batch_max_tokens') if spec.get('mtmd_batch_max_tokens') is not None else vlm_defaults.get('mtmd_batch_max_tokens')
+            n_gpu_layers = int(spec.get('n_gpu_layers', vlm_defaults.get('n_gpu_layers', 99)))
+            device = spec.get('device', vlm_defaults.get('device', settings.GPU_B))
+            flash_attn = spec.get('flash_attn', vlm_defaults.get('flash_attn', 'on'))
+            extra_args = spec.get('extra_args') if spec.get('extra_args') is not None else vlm_defaults.get('extra_args', '')
 
             try:
                 exe, xenv = ensure_llama_server()
@@ -162,13 +327,25 @@ class SharedVLMServer:
 
                 settings.WORK.mkdir(parents=True, exist_ok=True)
                 self._log_path = settings.WORK / f'llama_server_{port}.log'
-                cmd = [exe, '-m', model]
-                if proj:
-                    cmd += ['--mmproj', proj]
-                cmd += ['-ngl', str(n_gpu_layers), '-c', str(ctx), '-np', str(n_parallel),
-                        '--host', '127.0.0.1', '--port', str(port), *map(str, extra_args)]
-                if flash_attn and not {'-fa', '--flash-attn'} & set(map(str, extra_args)):
-                    cmd += ['-fa', str(flash_attn)]
+                resolved_ctx = resolve_llama_ctx_size(ctx_size, n_parallel=n_parallel, max_side=max_side)
+                cmd = build_llama_server_cmd(
+                    exe,
+                    model,
+                    proj or None,
+                    host='127.0.0.1',
+                    port=port,
+                    ctx_size=resolved_ctx,
+                    n_parallel=n_parallel,
+                    n_gpu_layers=n_gpu_layers,
+                    batch_size=batch_size,
+                    ubatch_size=ubatch_size,
+                    threads=threads,
+                    flash_attn=flash_attn,
+                    max_side=max_side,
+                    mtmd_batch_max_tokens=mtmd_batch_max_tokens,
+                    extra_args=extra_args,
+                    server_env=xenv,
+                )
 
                 self._port = port
                 self._n_parallel = n_parallel
@@ -192,8 +369,12 @@ class SharedVLMServer:
                     time.sleep(0.4)
 
                 self._state = 'ready'
-                print(f'    [SharedVLM] {model_id} | {self._url} | GPU {gpus or "cpu"} | -np {n_parallel} ctx={ctx}',
-                      flush=True)
+                self._server_info_str = self._server_info()
+                print(
+                    f'    [SharedVLM] {model_id} | {self._url} | GPU {gpus or "cpu"} | '
+                    f'-np {n_parallel} ctx={resolved_ctx} | {self._server_info_str}',
+                    flush=True,
+                )
                 return self._url
             except Exception as e:
                 self._cleanup_proc_locked()
