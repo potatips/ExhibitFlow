@@ -35,6 +35,10 @@ _COMMON_8F_512 = {
     'short_json': True,
     'max_new_tokens': 64,
     'flash_attn': 'on',
+    'mtmd_batch_max_tokens': 0,
+    'align_side': 0,
+    'jpeg_quality': 92,
+    'before_max_side': None,
 }
 
 PROFILES: dict[str, dict[str, Any]] = {
@@ -134,6 +138,7 @@ _R2_COMMON = {
     'mtmd_batch_max_tokens': 4096,
     'align_side': 32,
     'jpeg_quality': 82,
+    'before_max_side': None,
     'cache_prompt': True,
     'decode_mode': 'assistant_prefill',
     'hoist_static_prompt': False,
@@ -177,6 +182,14 @@ PROFILES.update(
                 'n_images': 8,
                 'max_side': 512,
             },
+        },
+        'r3_7f_512_b320': {
+            'description': 'Production Option 1: 7f×512px + BEFORE 320px + assistant_prefill + 32px align + q82 + mtmd4096',
+            'vlm': {**_R2_COMMON, 'n_images': 7, 'max_side': 512, 'before_max_side': 320},
+        },
+        'r3_6f_512_b320': {
+            'description': 'Option 2 (max speed): 6f×512px + BEFORE 320px + assistant_prefill + 32px align + q82 + mtmd4096',
+            'vlm': {**_R2_COMMON, 'n_images': 6, 'max_side': 512, 'before_max_side': 320},
         },
     }
 )

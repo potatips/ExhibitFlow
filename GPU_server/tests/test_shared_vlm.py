@@ -146,8 +146,8 @@ def test_build_llama_server_cmd_defaults_and_auto_ctx() -> None:
     assert _flag_val(cmd_512_np1, "-ngl") == "99"
     assert _flag_val(cmd_512_np1, "-c") == "4096"
     assert _flag_val(cmd_512_np1, "-np") == "1"
-    assert _flag_val(cmd_512_np1, "-b") == "2048"
-    assert _flag_val(cmd_512_np1, "-ub") == "1024"
+    assert _flag_val(cmd_512_np1, "-b") == "4096"
+    assert _flag_val(cmd_512_np1, "-ub") == "2048"
     assert 1 <= int(_flag_val(cmd_512_np1, "-t")) <= 8
     assert _flag_val(cmd_512_np1, "--host") == "127.0.0.1"
     assert _flag_val(cmd_512_np1, "--port") == "8089"
@@ -218,22 +218,25 @@ def test_build_llama_server_cmd_help_gated_kvu_and_server_info(tmp_path: Path) -
 
 
 def test_vlm_cfg_defaults_and_env_overrides(monkeypatch) -> None:
-    from exhibitflow_gpu import settings
+    from exhibitflow_gpu import runner, settings
 
     assert settings.VLM_CFG is settings.MODELS["vlm"]
+    assert settings.VLM_CFG["n_images"] == 7
+    assert settings.VLM_CFG["max_side"] == 512
+    assert runner.DEFAULT_SETTINGS["vlm_n_images"] == 7
     assert settings.VLM_CFG["cache_prompt"] is True
     assert settings.VLM_CFG["decode_mode"] == "assistant_prefill"
     assert settings.VLM_CFG["hoist_static_prompt"] is False
     assert settings.VLM_CFG["raw_jpeg_passthrough"] is True
     assert settings.VLM_CFG["measure_gpu_mem"] == "once"
     assert settings.VLM_CFG["ctx_size"] is None
-    assert settings.VLM_CFG["batch_size"] == 2048
-    assert settings.VLM_CFG["ubatch_size"] == 1024
+    assert settings.VLM_CFG["batch_size"] == 4096
+    assert settings.VLM_CFG["ubatch_size"] == 2048
     assert settings.VLM_CFG["threads"] is None
-    assert settings.VLM_CFG["mtmd_batch_max_tokens"] is None
-    assert settings.VLM_CFG["align_side"] == 0
-    assert settings.VLM_CFG["jpeg_quality"] == 92
-    assert settings.VLM_CFG["before_max_side"] is None
+    assert settings.VLM_CFG["mtmd_batch_max_tokens"] == 4096
+    assert settings.VLM_CFG["align_side"] == 32
+    assert settings.VLM_CFG["jpeg_quality"] == 82
+    assert settings.VLM_CFG["before_max_side"] == 320
     assert settings.VLM_CFG["extra_args"] == ""
 
     monkeypatch.setenv("EF_VLM_CACHE_PROMPT", "false")
@@ -242,13 +245,13 @@ def test_vlm_cfg_defaults_and_env_overrides(monkeypatch) -> None:
     monkeypatch.setenv("EF_VLM_RAW_JPEG_PASSTHROUGH", "0")
     monkeypatch.setenv("EF_VLM_MEASURE_GPU_MEM", "never")
     monkeypatch.setenv("EF_VLM_CTX_SIZE", "8192")
-    monkeypatch.setenv("EF_VLM_BATCH_SIZE", "4096")
-    monkeypatch.setenv("EF_VLM_UBATCH_SIZE", "2048")
+    monkeypatch.setenv("EF_VLM_BATCH_SIZE", "2048")
+    monkeypatch.setenv("EF_VLM_UBATCH_SIZE", "1024")
     monkeypatch.setenv("EF_VLM_THREADS", "6")
-    monkeypatch.setenv("EF_VLM_MTMD_BATCH_MAX_TOKENS", "4096")
-    monkeypatch.setenv("EF_VLM_ALIGN_SIDE", "32")
-    monkeypatch.setenv("EF_VLM_JPEG_QUALITY", "82")
-    monkeypatch.setenv("EF_VLM_BEFORE_MAX_SIDE", "320")
+    monkeypatch.setenv("EF_VLM_MTMD_BATCH_MAX_TOKENS", "2048")
+    monkeypatch.setenv("EF_VLM_ALIGN_SIDE", "0")
+    monkeypatch.setenv("EF_VLM_JPEG_QUALITY", "92")
+    monkeypatch.setenv("EF_VLM_BEFORE_MAX_SIDE", "none")
     monkeypatch.setenv("EF_VLM_EXTRA_ARGS", "--cache-type-k q8_0")
 
     over = settings.read_vlm_env_overrides()
@@ -259,13 +262,13 @@ def test_vlm_cfg_defaults_and_env_overrides(monkeypatch) -> None:
         "raw_jpeg_passthrough": False,
         "measure_gpu_mem": "never",
         "ctx_size": 8192,
-        "batch_size": 4096,
-        "ubatch_size": 2048,
+        "batch_size": 2048,
+        "ubatch_size": 1024,
         "threads": 6,
-        "mtmd_batch_max_tokens": 4096,
-        "align_side": 32,
-        "jpeg_quality": 82,
-        "before_max_side": 320,
+        "mtmd_batch_max_tokens": 2048,
+        "align_side": 0,
+        "jpeg_quality": 92,
+        "before_max_side": None,
         "extra_args": "--cache-type-k q8_0",
     }
 
@@ -312,19 +315,21 @@ def test_default_yaml_has_vlm_cat_a_defaults() -> None:
                     vlm[k] = int(v)
                 else:
                     vlm[k] = v.strip('"').strip("'")
+    assert vlm["n_images"] == 7
+    assert vlm["max_side"] == 512
     assert vlm["cache_prompt"] is True
     assert vlm["decode_mode"] == "assistant_prefill"
     assert vlm["hoist_static_prompt"] is False
     assert vlm["raw_jpeg_passthrough"] is True
     assert vlm["measure_gpu_mem"] == "once"
     assert vlm["ctx_size"] is None
-    assert vlm["batch_size"] == 2048
-    assert vlm["ubatch_size"] == 1024
+    assert vlm["batch_size"] == 4096
+    assert vlm["ubatch_size"] == 2048
     assert vlm["threads"] is None
-    assert vlm["mtmd_batch_max_tokens"] is None
-    assert vlm["align_side"] == 0
-    assert vlm["jpeg_quality"] == 92
-    assert vlm["before_max_side"] is None
+    assert vlm["mtmd_batch_max_tokens"] == 4096
+    assert vlm["align_side"] == 32
+    assert vlm["jpeg_quality"] == 82
+    assert vlm["before_max_side"] == 320
     assert vlm["extra_args"] == ""
 
 
@@ -446,7 +451,7 @@ def test_mtmd_batch_max_tokens_help_gated_and_round2_bench(tmp_path: Path) -> No
     cmd_old = build_llama_server_cmd(str(fake_old), "/m.gguf", mtmd_batch_max_tokens=4096)
     assert "--mtmd-batch-max-tokens" not in cmd_old
 
-    # All Round-2 profiles exist
+    # All Round-2 & Round-3 profiles exist and stay isolated from production defaults
     for pname in (
         "r2_mtmd_align",
         "r2_before_320",
@@ -455,8 +460,15 @@ def test_mtmd_batch_max_tokens_help_gated_and_round2_bench(tmp_path: Path) -> No
         "r2_6f_448",
         "r2_8f_384",
         "r2_4b_8f_512",
+        "r3_7f_512_b320",
+        "r3_6f_512_b320",
     ):
         assert pname in bench_vlm_ab.PROFILES
+    assert bench_vlm_ab.PROFILES["baseline"]["vlm"]["before_max_side"] is None
+    assert bench_vlm_ab.PROFILES["baseline"]["vlm"]["mtmd_batch_max_tokens"] == 0
+    assert bench_vlm_ab.PROFILES["r2_mtmd_align"]["vlm"]["before_max_side"] is None
+    assert bench_vlm_ab.PROFILES["r3_7f_512_b320"]["vlm"]["n_images"] == 7
+    assert bench_vlm_ab.PROFILES["r3_7f_512_b320"]["vlm"]["before_max_side"] == 320
 
     # Stratified selection preserves ALL positives and uniformly samples negatives
     tasks = []

@@ -553,8 +553,8 @@ def test_standalone_llama_cpp_uses_build_llama_server_cmd(tmp_path: Path, monkey
         cmd = launched_cmds[-1]
         assert cmd[0] == "/usr/bin/llama-server"
         assert cmd[cmd.index("-c") + 1] == "4096"
-        assert cmd[cmd.index("-b") + 1] == "2048"
-        assert cmd[cmd.index("-ub") + 1] == "1024"
+        assert cmd[cmd.index("-b") + 1] == "4096"
+        assert cmd[cmd.index("-ub") + 1] == "2048"
         assert cmd[cmd.index("-np") + 1] == "1"
         assert cmd[cmd.index("-fa") + 1] == "on"
         assert "-t" in cmd

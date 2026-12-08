@@ -559,8 +559,8 @@ class LlamaCppVLM:
         self.log_path = settings.WORK / f'llama_server_{port}.log'
 
         ctx_resolved = ctx_size if ctx_size is not None else (ctx if ctx is not None else vcfg.get('ctx_size'))
-        batch_resolved = vcfg.get('batch_size', 2048) if batch_size is None else batch_size
-        ubatch_resolved = vcfg.get('ubatch_size', 1024) if ubatch_size is None else ubatch_size
+        batch_resolved = vcfg.get('batch_size', 4096) if batch_size is None else batch_size
+        ubatch_resolved = vcfg.get('ubatch_size', 2048) if ubatch_size is None else ubatch_size
         threads_resolved = vcfg.get('threads') if threads is None else threads
         mtmd_batch_resolved = vcfg.get('mtmd_batch_max_tokens') if mtmd_batch_max_tokens is None else mtmd_batch_max_tokens
         extra_list = _parse_extra_args(vcfg.get('extra_args', '') if extra_args is None else extra_args)

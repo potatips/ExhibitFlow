@@ -95,13 +95,13 @@ def read_vlm_env_overrides() -> dict:
         raw_jpeg_passthrough=_env_bool('EF_VLM_RAW_JPEG_PASSTHROUGH', True),
         measure_gpu_mem=_env_choice('EF_VLM_MEASURE_GPU_MEM', VLM_GPU_MEM_MODES, 'once'),
         ctx_size=_env_int('EF_VLM_CTX_SIZE', None),
-        batch_size=_env_int('EF_VLM_BATCH_SIZE', 2048),
-        ubatch_size=_env_int('EF_VLM_UBATCH_SIZE', 1024),
+        batch_size=_env_int('EF_VLM_BATCH_SIZE', 4096),
+        ubatch_size=_env_int('EF_VLM_UBATCH_SIZE', 2048),
         threads=_env_int('EF_VLM_THREADS', None),
-        mtmd_batch_max_tokens=_env_int('EF_VLM_MTMD_BATCH_MAX_TOKENS', None),
-        align_side=_env_int('EF_VLM_ALIGN_SIDE', 0),
-        jpeg_quality=_env_int('EF_VLM_JPEG_QUALITY', 92),
-        before_max_side=_env_int('EF_VLM_BEFORE_MAX_SIDE', None),
+        mtmd_batch_max_tokens=_env_int('EF_VLM_MTMD_BATCH_MAX_TOKENS', 4096),
+        align_side=_env_int('EF_VLM_ALIGN_SIDE', 32),
+        jpeg_quality=_env_int('EF_VLM_JPEG_QUALITY', 82),
+        before_max_side=_env_int('EF_VLM_BEFORE_MAX_SIDE', 320),
         extra_args=_env_str('EF_VLM_EXTRA_ARGS', ''),
     )
 
@@ -125,7 +125,7 @@ MODELS = dict(
     vlm=dict(
         backend='llama_cpp', repo_id='unsloth/Qwen3-VL-8B-Instruct-GGUF', quant_file='Q4_K_M', mmproj='F16',
         device=GPU_B, n_gpu_layers=99, ctx=None, max_new_tokens=64, max_pixels=768 * 768, flash_attn='on',
-        n_images=8, max_side=512, short_json=True,
+        n_images=7, max_side=512, short_json=True,
         **read_vlm_env_overrides(),
     ),
 )
