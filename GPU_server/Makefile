@@ -52,7 +52,7 @@ check:
 	  || { echo "[check] ERROR: Python with CUDA-enabled PyTorch is required."; exit 1; }
 
 deps: $(STAMP)/deps
-$(STAMP)/deps:
+$(STAMP)/deps: requirements-gpu.txt scripts/install_deps.py
 	@mkdir -p $(STAMP)
 	cd "$(ROOT)" && "$(PY)" scripts/install_deps.py
 	@"$(PY)" -c "import importlib.metadata as m, packaging.version as v; assert v.parse(m.version('brotli')) >= v.parse('1.2')" 2>/dev/null \

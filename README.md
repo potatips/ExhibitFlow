@@ -130,3 +130,8 @@ python3 GPU_server/scripts/benchmark_gpu.py --dry-run --out docs/benchmarks
 # Đo thực tế Baseline vs Optimized (FP16, Pose Gate 1.5, VLM Q4_K_M 8f_512_short) trên máy GPU:
 python3 GPU_server/scripts/benchmark_gpu.py --video /path/to/test.mp4 --runs 3 --out docs/benchmarks
 ```
+
+### C. VLM Benchmark
+
+Tài liệu và kết quả benchmark VLM được lưu trữ tại Google Drive:
+- **VLM Benchmark (Google Drive):** [https://drive.google.com/drive/folders/1dmfizbrlDoC_GO31mPB7rGXA3Q8FSlR5?usp=drive_link](https://drive.google.com/drive/folders/1dmfizbrlDoC_GO31mPB7rGXA3Q8FSlR5?usp=drive_link)

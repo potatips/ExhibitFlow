@@ -23,7 +23,7 @@ gdown
 lap
 cython_bbox
 loguru
-thop
+# ultralytics==8.3.* installs ultralytics-thop (provides `thop`); installing `thop` alongside it corrupts thop/profile.py
 tabulate
 tensorboard
 yacs

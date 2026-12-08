@@ -38,20 +38,32 @@ def pip(*args: str, check: bool = True) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run([sys.executable, "-m", "pip", *args], check=check)
 
 
+def _dedupe_package(conflict: str, winner: str, *, force: bool = False) -> None:
+    """Remove a conflicting package and reinstall the canonical one so shared module files stay intact."""
+    from importlib import metadata
+
+    installed = {(d.metadata["Name"] or "").lower() for d in metadata.distributions()}
+    if not force and conflict.lower() not in installed:
+        return
+    if _UV:
+        pip("uninstall", "-q", conflict, check=False)
+        pip("install", "--reinstall", "--no-deps", winner)
+    else:
+        pip("uninstall", "-y", "-q", conflict, check=False)
+        pip("install", "--force-reinstall", "--no-deps", winner)
+
+
+def _thop_broken() -> bool:
+    return subprocess.run([sys.executable, "-c", "import thop.profile"], capture_output=True).returncode != 0
+
+
 def main() -> None:
     print("[deps] installer:", " ".join(_UV) + " pip" if _UV else "pip", flush=True)
     gpu_pkg = "onnxruntime" if cpu else "onnxruntime-gpu[cuda,cudnn]"
     pip("install", "-r", str(ROOT / "requirements-gpu.txt"), gpu_pkg)
     if not cpu:
-        from importlib import metadata
-
-        if any((d.metadata["Name"] or "").lower() == "onnxruntime" for d in metadata.distributions()):
-            if _UV:
-                pip("uninstall", "-q", "onnxruntime", check=False)
-                pip("install", "--reinstall", "--no-deps", "onnxruntime-gpu")
-            else:
-                pip("uninstall", "-y", "-q", "onnxruntime", check=False)
-                pip("install", "--force-reinstall", "--no-deps", "onnxruntime-gpu")
+        _dedupe_package("onnxruntime", "onnxruntime-gpu")
+    _dedupe_package("thop", "ultralytics-thop", force=_thop_broken())
     print("[deps] Done. Check worker with: python -m worker.app --demo --help")
 
 

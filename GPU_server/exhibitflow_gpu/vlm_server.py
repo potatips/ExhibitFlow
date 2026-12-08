@@ -216,9 +216,10 @@ class SharedVLMServer:
                 raise
 
     def status(self) -> dict:
-        with self._lock:
+        acquired = self._lock.acquire(blocking=False)
+        try:
             state = self._state
-            if not self._external and self._proc is not None and self._proc.poll() is not None and state == 'ready':
+            if acquired and not self._external and self._proc is not None and self._proc.poll() is not None and state == 'ready':
                 state = 'stopped'
                 self._state = 'stopped'
                 self._url = None
@@ -230,6 +231,9 @@ class SharedVLMServer:
                 'n_parallel': self._n_parallel,
                 'error': self._error,
             }
+        finally:
+            if acquired:
+                self._lock.release()
 
     def close(self):
         with self._lock:
