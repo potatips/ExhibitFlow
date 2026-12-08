@@ -223,7 +223,7 @@ MANUAL_ARTIFACTS = {}
 SEG_REF_FRAMES = {}
 
 EXPORT = dict(pre_sec=1.0, post_sec=1.5, max_window_sec=10.0, n_sample_frames=5, missing_n_images=3, crop_pad=0.4, crop_out_long=768,
-              before_ref=True, small_art_crop_frac=0.025, small_art_upper_body_frac=0.62)
+              before_ref=True, small_art_crop_frac=0.025, small_art_upper_body_frac=0.85)
 MASK_REGIONS = [[0.855, 0.925, 0.995, 0.990]]
 VLM_IMAGE_SET = 'marked'
 
@@ -245,8 +245,8 @@ PROMPT_TEMPLATE = _PromptTemplate('''You are a museum security analyst. The {n} 
 A thin BLUE outline marks the ONE target exhibit to evaluate.
 {before_note}Important rules:
 1. Judge ONLY the single exhibit outlined in BLUE. If ID {tid} touches a DIFFERENT painting without a blue outline, answer "normal".
-2. Beware 2D perspective overlap: if ID {tid} stands back from the wall and points, gestures, or holds an open palm in mid-air to present/explain the exhibit without reaching the wall, answer "normal".
-3. Answer "touching" ONLY when ID {tid} is close enough to reach the wall and their hand/fingers clearly make physical contact with the blue-outlined exhibit (including leaning/reaching in to press on it). If unsure whether the hand touches the wall or is only gesturing in mid-air, prefer "normal" or "uncertain".
+2. Beware 2D perspective overlap: if ID {tid} stands back from the wall and points, gestures in mid-air, or swings/reaches their hands PAST the exhibit into open space without resting on the wall, answer "normal".
+3. Answer "touching" when ID {tid} is close enough to reach the wall and their hand or fingers clearly reach and rest on, press, or contact the surface or edge of the blue-outlined exhibit in one or more frames (even when reaching sideways from beside the painting).
 Classify ONLY the red-box person's behavior toward the blue-outlined exhibit:
 - "normal": looking, walking, pointing, open-palm gesturing in mid-air, standing close without contact, or touching a different un-outlined painting
 - "touching": hand clearly makes physical contact with the blue-outlined exhibit, exhibit stays flat and in place
@@ -271,9 +271,10 @@ Answer JSON only:
 {{"label": "...", "confidence": 0.0, "contact_frames": [], "evidence": "<one sentence>"}}
 "contact_frames" = the Frame numbers (1..{n}) in which the red-box person's hand is VISIBLY touching/holding/taking the exhibit (empty list if never).''')
 SYSTEM_PROMPT = ('You are a careful CCTV analyst for a museum. Judge only what is visible in the frames for the ONE '
-                 'blue-outlined exhibit. Watch out for 2D perspective: pointing or open-palm gesturing in mid-air while '
-                 'standing away from the wall is normal, not touching. Touching means the hand clearly reaches the wall '
-                 'and touches the exhibit or its pedestal. Always answer with a single JSON object and nothing else.')
+                 'blue-outlined exhibit. Watch out for 2D perspective: pointing, gesturing in mid-air, or reaching '
+                 'past the exhibit into open space while standing away from the wall is normal. Touching means the '
+                 'hand or fingers clearly reach and rest on, press, or contact the surface or edge of the '
+                 'blue-outlined exhibit or its pedestal. Always answer with a single JSON object and nothing else.')
 
 DEFAULT_PROMPT_TEMPLATE, DEFAULT_SYSTEM_PROMPT = PROMPT_TEMPLATE, SYSTEM_PROMPT
 PROMPT_FIELDS = ('n', 'dt', 'tid', 'before_note')

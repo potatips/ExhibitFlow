@@ -1387,3 +1387,188 @@ def test_peak_samples_avoid_occlusion_and_early_tail_followup(tmp_path: Path):
     assert len(submitted) == 2
 
 
+def test_achromatic_hsv_and_border_scale_poison_guard():
+    from exhibitflow_gpu.perception import ensure_tracker_repo, ByteTrackDMALTC, body_part_hsv_histograms, cosine_similarity
+    ensure_tracker_repo()
+    from yolox.tracker.basetrack import TrackState
+
+    # 1. Achromatic-safe HSV: dark/black clothes stay stable under slight brightness jitter,
+    #    while black vs white pants remain cleanly separated
+    img = np.zeros((200, 180, 3), dtype=np.uint8)
+    img[20:100, 10:50] = (18, 18, 18)    # black shirt A
+    img[100:180, 10:50] = (20, 20, 20)   # black pants A
+    img[20:100, 65:105] = (32, 32, 32)   # black shirt A' (brightness jitter)
+    img[100:180, 65:105] = (30, 30, 30)  # black pants A'
+    img[20:100, 120:160] = (20, 20, 20)  # black shirt B
+    img[100:180, 120:160] = (225, 225, 220)  # white/light pants B
+
+    up_a, low_a = body_part_hsv_histograms(img, [10, 20, 50, 180])
+    up_a2, low_a2 = body_part_hsv_histograms(img, [65, 20, 105, 180])
+    up_b, low_b = body_part_hsv_histograms(img, [120, 20, 160, 180])
+    assert 1.0 - cosine_similarity(up_a, up_a2) < 0.25
+    assert 1.0 - cosine_similarity(low_a, low_a2) < 0.25
+    assert 1.0 - cosine_similarity(low_a, low_b) > 0.70
+
+    # 2. wrapped_fuse_reid vetoes beige-shirt track on occluded black-shirt det AND scale-jump + different pants
+    feat_same = np.zeros(16, dtype=np.float32)
+    feat_same[0] = 1.0
+    feat_close = np.zeros(16, dtype=np.float32)
+    feat_close[0] = 0.88
+    feat_close[1] = float(np.sqrt(1.0 - 0.88 * 0.88))
+
+    class FakeTrack:
+        def __init__(self, tid, tlbr, smooth_feat, up_hsv=None, low_hsv=None, ref_h=None):
+            self.track_id = tid
+            self.tlbr = np.asarray(tlbr, dtype=np.float32)
+            self.tlwh = np.array([tlbr[0], tlbr[1], tlbr[2] - tlbr[0], tlbr[3] - tlbr[1]], dtype=np.float32)
+            self.smooth_feat = smooth_feat
+            self.features = [smooth_feat]
+            self.state = TrackState.Tracked
+            self.tracklet_len = 12
+            self._ef_hsv_feat = up_hsv
+            self._ef_lower_hsv_feat = low_hsv
+            self._ef_ref_h = ref_h
+
+    class FakeDet:
+        def __init__(self, tlbr, curr_feat):
+            self.tlbr = np.asarray(tlbr, dtype=np.float32)
+            self.tlwh = np.array([tlbr[0], tlbr[1], tlbr[2] - tlbr[0], tlbr[3] - tlbr[1]], dtype=np.float32)
+            self.curr_feat = curr_feat
+
+    class FakeTracker:
+        with_reid = True
+        frame_id = 20
+        args = types.SimpleNamespace(track_thresh=0.5)
+        tracked_stracks = []
+        lost_stracks = []
+
+        def _fuse_reid(self, iou_dists, tracks, detections):
+            return iou_dists.copy()
+
+        def update(self, output_results, img_info, img_size, frame=None):
+            return self.tracked_stracks
+
+    # Construct frame containing beige shirt (left), black+black (mid), black+white tall (right)
+    scene = np.zeros((300, 300, 3), dtype=np.uint8)
+    scene[40:130, 10:60] = (140, 175, 200)   # beige shirt
+    scene[130:210, 10:60] = (100, 100, 100)  # grey shorts
+    scene[40:130, 100:150] = (20, 20, 20)    # black shirt
+    scene[130:210, 100:150] = (20, 20, 20)   # black pants
+    scene[20:140, 220:298] = (20, 20, 20)    # tall black shirt at right border
+    scene[140:280, 220:298] = (230, 230, 225)  # white pants at right border
+
+    u_beige, l_beige = body_part_hsv_histograms(scene, [10, 40, 60, 210])
+    u_blk, l_blk = body_part_hsv_histograms(scene, [100, 40, 150, 210])
+
+    obj = object.__new__(ByteTrackDMALTC)
+    obj.tracker = FakeTracker()
+    obj._crop_scale = 1.0
+    obj.reid_occ_iou_thr = 0.30
+    obj.reid_occ_ioa_thr = 0.45
+    obj.reid_hard_veto = 0.50
+    obj.reid_occ_veto = 0.42
+    obj.reid_occ_crop_veto = 0.55
+    obj.reid_step3_veto = 0.42
+    obj.reid_hsv_weight = 0.25
+    obj.reid_recover_thresh = 0.35
+    obj.reid_recover_margin = 0.06
+    obj.lost_vx_decay = 0.80
+    obj.lost_vy_decay = 0.40
+    obj.partial_crop_protect = False
+    obj._wrap_occlusion_reid()
+
+    t_beige = FakeTrack(6, [10, 40, 60, 210], feat_same, u_beige, l_beige, ref_h=170.0)
+    t_blk = FakeTrack(2, [220, 40, 270, 210], feat_same, u_blk, l_blk, ref_h=170.0)
+    d_occ_blk = FakeDet([100, 40, 150, 210], feat_same)
+    d_large = FakeDet([80, 20, 210, 280], feat_same)
+    d_tall_wht = FakeDet([220, 20, 298, 280], feat_close)  # h=260 vs ref_h=170 (ratio 1.53)
+
+    # Set active_frame via update() once, then test _fuse_reid
+    obj.tracker.tracked_stracks = [t_blk]
+    t_blk.frame_id = 20
+    # Simulate sudden border scale jump on t_blk: features & _ef_ref_h must stay frozen
+    t_blk.tlbr = np.asarray([220, 20, 298, 280], dtype=np.float32)
+    t_blk.smooth_feat = feat_close.copy()
+    t_blk.features = [feat_same, feat_close]
+    obj.tracker.update(np.empty((0, 5), dtype=np.float32), (300, 300), (300, 300), frame=scene)
+    # _ef_ref_h must NOT jump from 170.0 when scale_poisoned at border
+    assert t_blk._ef_ref_h == 170.0
+
+    fused = obj.tracker._fuse_reid(
+        np.array([[0.20, 0.90, 0.95], [0.95, 0.90, 0.25]], dtype=np.float32),
+        [t_beige, t_blk],
+        [d_occ_blk, d_large, d_tall_wht],
+    )
+    # Beige track vetoed from occluded black-shirt detection despite det_occ_larger=True
+    assert fused[0, 0] == 1.0
+    # Black+black track vetoed from tall border white-pants detection despite close OSNet
+    assert fused[1, 2] == 1.0
+
+
+def test_plan_crop_includes_outstretched_hands_and_peak_samples_spread(tmp_path: Path):
+    import exhibitflow_gpu.interaction as ei
+
+    store_frames = {fi: _painting_frame(h=360, w=640) for fi in range(0, 60)}
+    # Small artifact at [50, 40, 70, 75] (area=700); visitor stands at [90, 80, 180, 320]
+    # with wrists outstretched past the left edge of the artifact (x=35)
+    kp = np.zeros((17, 2), dtype=np.float32)
+    kc = np.zeros(17, dtype=np.float32)
+    kp[9] = [35.0, 55.0]
+    kc[9] = 0.9
+    kp[10] = [42.0, 60.0]
+    kc[10] = 0.9
+    tracks = {
+        fi: [{'id': 1, 'box': [90.0, 80.0, 180.0, 320.0], 'kp': kp, 'kc': kc}]
+        for fi in range(10, 26)
+    }
+    ctx = types.SimpleNamespace(
+        dir=tmp_path / 'run',
+        exp='exp',
+        key='cam1',
+        Sst=1.0,
+        fps=14.286,
+        n=60,
+        cur_scene=0,
+        last_frame=0,
+        store=types.SimpleNamespace(size=(640, 360), oldest=lambda: 0, get=lambda f: store_frames.get(f)),
+        tracks=tracks,
+        artifact_by_id={10: {'id': 10, 'box': [50.0, 40.0, 70.0, 75.0]}},
+        art=types.SimpleNamespace(contours={10: []}),
+        d={'H': 360, 'W': 640},
+    )
+
+    g_crop = {
+        'tid': 1,
+        'artifact_ids': [10],
+        'start': 12,
+        'end': 24,
+        'peak': 12,
+        'window': [5, 30],
+        'samples': [12, 15, 18, 21, 24],
+        'missing': False,
+    }
+    crop_box, _ = ei.plan_crop(g_crop, ctx)
+    # Must not slice off outstretched left hand (x=35) or cut right at artifact edge (x=50)
+    assert crop_box[0] < 35
+    # Must preserve lower-body/stance context (not cut at 0.62h = 228)
+    assert crop_box[3] > 260
+
+    # Early-submitted window (we == c1, peak == c0): samples must spread evenly across [f_pre, c1]
+    g_early = {
+        'tid': 1,
+        'artifact_ids': [10],
+        'start': 10,
+        'end': 34,
+        'peak': 12,
+        'window': [0, 34],
+        'events': [{'contact_frames': list(range(12, 35))}],
+        'missing': False,
+    }
+    samples = ei._select_peak_samples(ctx, g_early, 0, 34, n_seq=5)
+    assert len(samples) == 5
+    # Should not cluster 3 samples at the start [10, 12, 13]; interior gaps must be well-spaced
+    assert samples[-1] >= 32
+    assert sum(1 for f in samples if f >= 20) >= 3
+
+
+

@@ -243,14 +243,53 @@ class PairState:
 
 
 # ---------------- Ảnh cho VLM (cắt từ ring buffer) ----------------
+def _person_boxes_with_hands(recs):
+    """Mở rộng bbox người để bao gồm cổ tay/bàn tay vươn ra ngoài (tránh cắt cụt tay khi crop)."""
+    out = []
+    thr = float(CFG.get('pose_conf_thr', 0.30))
+    for r in recs:
+        b = r.get('box')
+        if b is None or len(b) < 4:
+            continue
+        x1, y1, x2, y2 = float(b[0]), float(b[1]), float(b[2]), float(b[3])
+        bh = max(y2 - y1, 1.0)
+        pad_h = 0.12 * bh
+        kp, kc = r.get('kp'), r.get('kc')
+        if kp is not None and kc is not None:
+            for idx in WRIST_IDX.values():
+                if idx < len(kc) and idx < len(kp) and float(kc[idx]) >= thr:
+                    wx, wy = float(kp[idx][0]), float(kp[idx][1])
+                    x1 = min(x1, wx - pad_h)
+                    y1 = min(y1, wy - pad_h)
+                    x2 = max(x2, wx + pad_h)
+                    y2 = max(y2, wy + pad_h)
+        hkp, hkc = r.get('hand_kp'), r.get('hand_kc')
+        if isinstance(hkp, dict) and isinstance(hkc, dict):
+            h_thr = float(CFG.get('hand_conf_thr', 0.30))
+            for hand_name in WRIST_IDX:
+                pts = hkp.get(hand_name)
+                confs = hkc.get(hand_name)
+                if pts is not None and confs is not None:
+                    for pt, cf in zip(pts, confs):
+                        if float(cf) >= h_thr:
+                            px, py = float(pt[0]), float(pt[1])
+                            x1 = min(x1, px - 0.5 * pad_h)
+                            y1 = min(y1, py - 0.5 * pad_h)
+                            x2 = max(x2, px + 0.5 * pad_h)
+                            y2 = max(y2, py + 0.5 * pad_h)
+        out.append([x1, y1, x2, y2])
+    return out
+
+
 def plan_crop(g, ctx):
     Ss = ctx.Sst   # px ring buffer / px ảnh làm việc
     ws, we = g['window']
     art_boxes = [ctx.artifact_by_id[a]['box'] for a in g['artifact_ids'] if a in ctx.artifact_by_id]
     samples = g.get('samples') or ()
-    person_boxes = [r['box'] for fi in samples for r in ctx.tracks.get(fi, []) if r['id'] == g['tid']]
-    if not person_boxes:
-        person_boxes = [r['box'] for fi in range(ws, we + 1) for r in ctx.tracks.get(fi, []) if r['id'] == g['tid']]
+    person_recs = [r for fi in samples for r in ctx.tracks.get(fi, []) if r['id'] == g['tid']]
+    if not person_recs:
+        person_recs = [r for fi in range(ws, we + 1) for r in ctx.tracks.get(fi, []) if r['id'] == g['tid']]
+    person_boxes = _person_boxes_with_hands(person_recs)
     boxes = art_boxes + person_boxes
     if not boxes:
         sw, sh = ctx.store.size
@@ -283,11 +322,13 @@ def plan_crop(g, ctx):
         art_area = max(0.0, (ab[2] - ab[0]) * Ss) * max(0.0, (ab[3] - ab[1]) * Ss)
         crop_area = max(1.0, (b[2] - b[0]) * (b[3] - b[1]))
         if art_area / crop_area < float(EXPORT.get('small_art_crop_frac', 0.025)):
-            upper_frac = float(EXPORT.get('small_art_upper_body_frac', 0.62))
+            upper_frac = float(EXPORT.get('small_art_upper_body_frac', 0.85))
             upper_boxes = [[pb[0], pb[1], pb[2], pb[1] + upper_frac * (pb[3] - pb[1])] for pb in person_boxes]
             max_ph = max(pb[3] - pb[1] for pb in person_boxes)
+            m_x = max(1.5 * (ab[2] - ab[0]), 0.18 * max_ph)
+            art_margin_box = [ab[0] - m_x, ab[1], ab[2] + m_x, ab[3]]
             if ab[3] <= max(ub[3] for ub in upper_boxes) + 0.05 * max_ph:
-                b2 = _pad_and_clamp(art_boxes + upper_boxes, pad_scale=0.8)
+                b2 = _pad_and_clamp(art_boxes + [art_margin_box] + upper_boxes, pad_scale=1.0)
                 area2 = max(1, (b2[2] - b2[0]) * (b2[3] - b2[1]))
                 if area2 < crop_area:
                     b = b2
@@ -534,7 +575,7 @@ def _exhibit_occluded_by_other(ctx, fi, tid, art_boxes):
 
 
 def _select_peak_samples(ctx, g, ws, we, n_seq=5):
-    """Chọn N frame dàn đều trên khoảng tiếp xúc [c0, c1], ưu tiên frame không bị người khác che hiện vật."""
+    """Chọn N frame dàn đều trên khoảng tiếp xúc [f_pre, f_post], ưu tiên frame không bị người khác che hiện vật."""
     avail = [fi for fi in range(ws, we + 1) if ctx.store.get(fi) is not None]
     if not avail or len(avail) <= max(1, int(n_seq)):
         return avail
@@ -551,14 +592,17 @@ def _select_peak_samples(ctx, g, ws, we, n_seq=5):
     c0, c1 = (min(c_frames), max(c_frames)) if c_frames else (ev_start, ev_end)
     if c_frames:
         f_pre = max(ws, c0 - int(round(0.15 * fps)))
-        f_post = min(we, c1 + int(round(0.35 * fps)))
+        f_post = min(we, c1 + int(round(0.20 * fps)))
     else:
         f_pre = max(ws, ev_start - int(round(0.35 * fps)))
         f_post = min(we, ev_end + int(round(0.60 * fps)))
+    if f_post < f_pre:
+        f_pre, f_post = ws, we
 
-    n_mid = n_seq - 2
-    mid_targets = [int(round(v)) for v in np.linspace(c0, c1, n_mid).tolist()]
-    targets = [f_pre] + mid_targets + [f_post]
+    if c1 > c0:
+        targets = [int(round(v)) for v in np.linspace(f_pre, f_post, n_seq).tolist()]
+    else:
+        targets = [int(round(v)) for v in np.linspace(f_pre, f_post, n_seq).tolist()]
 
     art_by_id = getattr(ctx, 'artifact_by_id', None) or {}
     art_boxes = [art_by_id[a]['box'] for a in (g.get('artifact_ids') or ()) if a in art_by_id and art_by_id[a].get('box') is not None]
@@ -579,7 +623,8 @@ def _select_peak_samples(ctx, g, ws, we, n_seq=5):
         picked.add(best)
         return best
 
-    _pick_nearest(peak, avail, prefer_unocc=True)
+    if c0 < peak < c1 and (c1 - c0) >= 4:
+        _pick_nearest(peak, avail, prefer_unocc=True)
     for t in targets:
         if len(picked) >= n_seq:
             break
@@ -587,8 +632,14 @@ def _select_peak_samples(ctx, g, ws, we, n_seq=5):
 
     focus_pool = [f for f in avail if f_pre <= f <= f_post] or avail
     while len(picked) < n_seq:
-        if _pick_nearest(peak, focus_pool, prefer_unocc=True) is None:
-            if _pick_nearest(peak, avail, prefer_unocc=False) is None:
+        sp = sorted(picked)
+        if len(sp) >= 2:
+            gap_idx = max(range(len(sp) - 1), key=lambda k: sp[k + 1] - sp[k])
+            gap_target = (sp[gap_idx] + sp[gap_idx + 1]) // 2
+        else:
+            gap_target = peak
+        if _pick_nearest(gap_target, focus_pool, prefer_unocc=True) is None:
+            if _pick_nearest(gap_target, avail, prefer_unocc=False) is None:
                 break
     return sorted(picked)[:n_seq]
 

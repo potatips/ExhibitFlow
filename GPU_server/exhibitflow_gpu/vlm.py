@@ -750,10 +750,10 @@ def _short_template(missing=False, early_stop_label=True):
     prefix = tmpl.split('Answer JSON only:')[0]
     if early_stop_label and not missing:
         return (prefix
-                + 'Answer JSON only (reason <= 15 words checking hand gesture & real wall contact):\n'
+                + 'Answer JSON only (reason <= 15 words describing hand position vs blue-outlined exhibit surface):\n'
                 + '{{"reason": "...", "label": "..."}}')
     return (prefix
-            + 'Answer JSON only (reason <= 15 words checking hand gesture & real wall contact):\n'
+            + 'Answer JSON only (reason <= 15 words describing hand position vs blue-outlined exhibit surface):\n'
             + '{{"reason": "...", "label": "...", "confidence": 0.0}}')
 
 

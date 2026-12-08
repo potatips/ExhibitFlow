@@ -287,32 +287,6 @@ def extract_track_embedding(track):
     return None
 
 
-def torso_hsv_histogram(img, box):
-    """Fallback đặc trưng ngoại hình khi tracker không lộ embedding OSNet: histogram màu HSV vùng thân (chuẩn hoá L2)."""
-    if img is None or getattr(img, 'ndim', 0) != 3 or img.shape[2] < 3 or box is None or len(box) < 4:
-        return None
-    x1, y1, x2, y2 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
-    w, h = x2 - x1, y2 - y1
-    if w <= 0.0 or h <= 0.0:
-        return None
-    ih, iw = img.shape[:2]
-    tx1 = max(0, int(round(x1 + 0.20 * w)))
-    tx2 = min(iw, int(round(x2 - 0.20 * w)))
-    ty1 = max(0, int(round(y1 + 0.18 * h)))
-    ty2 = min(ih, int(round(y1 + 0.60 * h)))
-    if tx2 - tx1 < 2 or ty2 - ty1 < 2:
-        tx1, tx2 = max(0, int(round(x1))), min(iw, int(round(x2)))
-        ty1, ty2 = max(0, int(round(y1))), min(ih, int(round(y2)))
-    if tx2 - tx1 < 1 or ty2 - ty1 < 1:
-        return None
-    hsv = cv2.cvtColor(img[ty1:ty2, tx1:tx2], cv2.COLOR_BGR2HSV)
-    hist = cv2.calcHist([hsv], [0, 1, 2], None, [16, 6, 4], [0, 180, 0, 256, 0, 256]).reshape(-1).astype(np.float32)
-    norm = float(np.linalg.norm(hist))
-    if norm <= 1e-6:
-        return None
-    return hist / norm
-
-
 def _box_hsv_hist(img, x1, y1, x2, y2):
     ih, iw = img.shape[:2]
     xa = max(0, int(round(x1)))
@@ -322,9 +296,39 @@ def _box_hsv_hist(img, x1, y1, x2, y2):
     if xb - xa < 2 or yb - ya < 2:
         return None
     hsv = cv2.cvtColor(img[ya:yb, xa:xb], cv2.COLOR_BGR2HSV)
-    hist = cv2.calcHist([hsv], [0, 1, 2], None, [16, 6, 4], [0, 180, 0, 256, 0, 256]).reshape(-1).astype(np.float32)
-    norm = float(np.linalg.norm(hist))
-    return (hist / norm) if norm > 1e-6 else None
+    h_ch, s_ch, v_ch = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    total = float(h_ch.size)
+    if total <= 0.0:
+        return None
+    v_hist = np.histogram(v_ch, bins=8, range=(0, 256))[0].astype(np.float32) / total
+    chroma = (s_ch >= 40) & (v_ch >= 45)
+    hs_hist = np.zeros((8, 3), dtype=np.float32)
+    if chroma.any():
+        h_idx = np.clip((h_ch[chroma].astype(np.int32) * 8) // 180, 0, 7)
+        s_idx = np.clip(((s_ch[chroma].astype(np.int32) - 40) * 3) // 216, 0, 2)
+        np.add.at(hs_hist, (h_idx, s_idx), 1.0)
+    achroma = ~chroma
+    av_hist = np.zeros(6, dtype=np.float32)
+    if achroma.any():
+        av_idx = np.clip((v_ch[achroma].astype(np.int32) * 6) // 256, 0, 5)
+        np.add.at(av_hist, av_idx, 1.0)
+    feat = np.concatenate([hs_hist.reshape(-1) / total, av_hist / total, 0.7 * v_hist]).astype(np.float32)
+    norm = float(np.linalg.norm(feat))
+    return (feat / norm) if norm > 1e-6 else None
+
+
+def torso_hsv_histogram(img, box):
+    """Fallback đặc trưng ngoại hình khi tracker không lộ embedding OSNet: histogram màu HSV vùng thân (chuẩn hoá L2)."""
+    if img is None or getattr(img, 'ndim', 0) != 3 or img.shape[2] < 3 or box is None or len(box) < 4:
+        return None
+    x1, y1, x2, y2 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+    w, h = x2 - x1, y2 - y1
+    if w <= 0.0 or h <= 0.0:
+        return None
+    hist = _box_hsv_hist(img, x1 + 0.20 * w, y1 + 0.18 * h, x2 - 0.20 * w, y1 + 0.60 * h)
+    if hist is None:
+        hist = _box_hsv_hist(img, x1, y1, x2, y2)
+    return hist
 
 
 def body_part_hsv_histograms(img, box):
@@ -754,23 +758,42 @@ class ByteTrackDMALTC:
                     t_hsv = getattr(t, '_ef_hsv_feat', None)
                     t_low = getattr(t, '_ef_lower_hsv_feat', None)
                     t_h = max(float(t.tlwh[3]) if hasattr(t, 'tlwh') else float(t.tlbr[3] - t.tlbr[1]), 1.0)
+                    t_ref_raw = getattr(t, '_ef_ref_h', None)
+                    t_ref_h = max(float(t_ref_raw) if t_ref_raw is not None else t_h, 1.0)
                     for j, d in enumerate(detections):
                         d_up, d_low = det_body_hsvs[j]
+                        d_emb = getattr(d, 'curr_feat', None)
+                        d_h = max(float(d.tlwh[3]) if hasattr(d, 'tlwh') else float(d.tlbr[3] - d.tlbr[1]), 1.0)
+                        osnet_d = (1.0 - cosine_similarity(t_emb, d_emb)) if (t_emb is not None and d_emb is not None) else None
+                        upper_d = (1.0 - cosine_similarity(t_hsv, d_up)) if (t_hsv is not None and d_up is not None) else None
+                        lower_d = (1.0 - cosine_similarity(t_low, d_low)) if (t_low is not None and d_low is not None) else None
+                        if upper_d is not None and upper_d > 0.65:
+                            out[i, j] = 1.0
+                            continue
                         if det_occ_larger[j]:
                             is_best_spatial = float(iou_dists[i, j]) <= best_col_iou_dist[j] + 0.05
-                            d_h = max(float(d.tlwh[3]) if hasattr(d, 'tlwh') else float(d.tlbr[3] - d.tlbr[1]), 1.0)
                             h_ok = 0.60 <= (d_h / t_h) <= 1.50
                             if float(iou_dists[i, j]) <= 0.55 and is_best_spatial and h_ok:
-                                app_d = _combined_app_dist(t_emb, getattr(d, 'curr_feat', None), None, None)
+                                app_d = osnet_d
                                 eff_veto = max(veto, occ_crop_veto)
                             elif is_best_spatial:
-                                app_d = _combined_app_dist(t_emb, getattr(d, 'curr_feat', None), None, None)
+                                app_d = osnet_d
                                 eff_veto = veto
                             else:
-                                app_d = _combined_app_dist(t_emb, getattr(d, 'curr_feat', None), t_hsv, d_up)
+                                app_d = _combined_app_dist(t_emb, d_emb, t_hsv, d_up)
                                 eff_veto = veto
                         else:
-                            app_d = _combined_app_dist(t_emb, getattr(d, 'curr_feat', None), t_hsv, d_up, t_low, d_low)
+                            if t_ref_raw is not None and (d_h / t_ref_h) >= 1.32 and (
+                                (lower_d is not None and lower_d >= 0.45)
+                                or (upper_d is not None and upper_d >= 0.45)
+                                or (osnet_d is not None and osnet_d >= 0.18)
+                            ):
+                                out[i, j] = 1.0
+                                continue
+                            if (is_lost or trk_close or det_close) and lower_d is not None and lower_d >= 0.72 and d_h >= 0.85 * t_ref_h:
+                                out[i, j] = 1.0
+                                continue
+                            app_d = _combined_app_dist(t_emb, d_emb, t_hsv, d_up, t_low, d_low)
                             eff_veto = veto
                         if app_d is not None and app_d > eff_veto:
                             out[i, j] = 1.0
@@ -931,10 +954,10 @@ class ByteTrackDMALTC:
                         nx1, ny1, nx2, ny2 = nt.tlbr
                         ncx, ncy = 0.5 * (nx1 + nx2), 0.5 * (ny1 + ny2)
                         nh = max(float(ny2 - ny1), 1.0)
-                        if trk_occ_map.get(id(nt), False):
-                            nt_hsv, nt_low = None, None
-                        else:
-                            nt_hsv, nt_low = _det_body_hsv(frame, nt.tlbr, crop_scale)
+                        nt_is_occ = trk_occ_map.get(id(nt), False)
+                        nt_hsv, nt_low = _det_body_hsv(frame, nt.tlbr, crop_scale)
+                        if nt_is_occ:
+                            nt_low = None
                         plausible = []
                         for lt in lost_pool:
                             lx1, ly1, lx2, ly2 = lt.tlbr
@@ -945,10 +968,16 @@ class ByteTrackDMALTC:
                                 continue
                             if math.hypot(ncx - lcx, ncy - lcy) > max(2.5 * max(nh, lh), 0.35 * img_w):
                                 continue
+                            lt_hsv = getattr(lt, '_ef_hsv_feat', None)
+                            lt_low = getattr(lt, '_ef_lower_hsv_feat', None)
+                            if lt_hsv is not None and nt_hsv is not None and (1.0 - cosine_similarity(lt_hsv, nt_hsv)) > 0.65:
+                                continue
+                            if not nt_is_occ and lt_low is not None and nt_low is not None and (1.0 - cosine_similarity(lt_low, nt_low)) > 0.72:
+                                continue
                             dist = _combined_app_dist(
                                 lt.smooth_feat, nt.curr_feat,
-                                getattr(lt, '_ef_hsv_feat', None), nt_hsv,
-                                getattr(lt, '_ef_lower_hsv_feat', None), nt_low,
+                                lt_hsv, nt_hsv,
+                                lt_low, nt_low,
                             )
                             if dist is None:
                                 continue
@@ -988,7 +1017,20 @@ class ByteTrackDMALTC:
                 max_ioas = _pairwise_max_ioa(tlbrs)
                 for t, miou, mioa in zip(tr.tracked_stracks, max_ious, max_ioas):
                     tid = int(t.track_id)
-                    if miou >= occ_iou_thr or mioa >= occ_ioa_thr or tid in partial_collapsed_ids:
+                    cur_tlbr = t.tlbr
+                    cur_h = max(float(cur_tlbr[3] - cur_tlbr[1]), 1.0)
+                    old_ref_h = getattr(t, '_ef_ref_h', None)
+                    p_tlbr = prev_tlbr.get(tid)
+                    at_x_border = (float(cur_tlbr[0]) <= 8.0) or (float(cur_tlbr[2]) >= img_w - 8.0)
+                    scale_poisoned = False
+                    if old_ref_h is not None:
+                        ref_f = float(old_ref_h)
+                        scale_poisoned = (
+                            cur_h > (1.18 if at_x_border else 1.25) * ref_f
+                            or cur_h < 0.78 * ref_f
+                            or (p_tlbr is not None and (float(cur_tlbr[3]) - float(p_tlbr[3])) >= 0.12 * ref_f)
+                        )
+                    if miou >= occ_iou_thr or mioa >= occ_ioa_thr or tid in partial_collapsed_ids or scale_poisoned:
                         if tid in prev_smooth:
                             t.smooth_feat = prev_smooth[tid]
                             feats_q = getattr(t, 'features', None)
@@ -1000,8 +1042,6 @@ class ByteTrackDMALTC:
                         if tid in prev_lower_hsv:
                             t._ef_lower_hsv_feat = prev_lower_hsv[tid]
                     else:
-                        cur_h = max(float(t.tlbr[3] - t.tlbr[1]), 1.0)
-                        old_ref_h = getattr(t, '_ef_ref_h', None)
                         t._ef_ref_h = cur_h if old_ref_h is None else (0.9 * float(old_ref_h) + 0.1 * cur_h)
                         if frame is not None:
                             cur_hsv, cur_low = _det_body_hsv(frame, t.tlbr, crop_scale)
