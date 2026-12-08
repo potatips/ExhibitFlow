@@ -72,6 +72,7 @@ def apply(res, tl):
     ids = [e.get('event_id') for e in events]
     alerts = {a.get('event_id'): a for a in res.get('alerts') or []}
     out, changed = [], False
+    downgraded_reasons = {}
     for ev in events:
         if ev.get('decision') != 'ANOMALY' or (ev.get('behavior') or 'touching') != 'touching' or ev.get('track_id') is None:
             out.append(ev)
@@ -92,6 +93,8 @@ def apply(res, tl):
         why = f"{NOTE} {ev.get('vlm_evidence') or ''}".strip()
         if onset is None:
             ev.update(decision='CANDIDATE', behavior='uncertain', vlm_evidence=why, alarm_spans=[])
+            if ev.get('task'):
+                downgraded_reasons[ev['task']] = why
             alerts.pop(ev.get('event_id'), None)
             tl['alerts'] = [a for a in tl['alerts'] if not any(a is m for m in mine)]
             out.append(ev)
@@ -121,6 +124,34 @@ def apply(res, tl):
         return res, tl
     res['events'] = out
     res['alerts'] = [a for a in alerts.values()]
+    if downgraded_reasons and isinstance(res.get('vlm_tasks'), list):
+        still_anomaly_tasks = {e.get('task') for e in out if e.get('decision') == 'ANOMALY' and e.get('task')}
+        for vt in res['vlm_tasks']:
+            tname = vt.get('task')
+            if tname in downgraded_reasons and tname not in still_anomaly_tasks:
+                vt['decision'] = 'CANDIDATE'
+                vt['label'] = 'uncertain'
+                vt['evidence'] = downgraded_reasons[tname]
+        if isinstance(res.get('track_summary'), dict):
+            rank = {'stealing': 4, 'holding': 3, 'touching': 2, 'normal': 1, 'uncertain': 0}
+            by_tid = {}
+            for vt in res['vlm_tasks']:
+                tid_v = vt.get('track_id') if vt.get('track_id') is not None else vt.get('tid')
+                if tid_v is not None:
+                    by_tid.setdefault(int(tid_v), []).append(vt)
+            ts_out = {}
+            for tid_v, items in sorted(by_tid.items()):
+                best, best_r = None, -1
+                for vt in items:
+                    lbl = vt.get('label') or vt.get('behavior')
+                    if not lbl:
+                        continue
+                    norm = str(lbl).strip().lower()
+                    r = rank.get(norm, -1)
+                    if r > best_r:
+                        best, best_r = norm, r
+                ts_out[str(tid_v)] = dict(behavior=best, n_tasks=len(items))
+            res['track_summary'] = ts_out
     s = res.get('summary')
     if isinstance(s, dict):
         by = {}

@@ -177,7 +177,7 @@ def test_per_track_consecutive_same_artifact_suppression_and_unlimited_tasks(tmp
         n=200,
         cur_scene=0,
         last_frame=0,
-        store=types.SimpleNamespace(size=(320, 180), oldest=lambda: 0, get=lambda _f: _painting_frame()),
+        store=types.SimpleNamespace(size=(320, 180), oldest=lambda: 0, get=lambda _f: _painting_frame(has_painting=False)),
         tracks={},
         artifact_by_id={1: {'id': 1, 'box': [50.0, 40.0, 90.0, 100.0]}, 2: {'id': 2, 'box': [150.0, 40.0, 190.0, 100.0]}},
         art=types.SimpleNamespace(contours={1: [], 2: []}),
@@ -298,7 +298,7 @@ def test_single_artifact_per_task_never_merges_distinct_exhibits(tmp_path: Path)
         n=200,
         cur_scene=0,
         last_frame=0,
-        store=types.SimpleNamespace(size=(320, 180), oldest=lambda: 0, get=lambda _f: _painting_frame()),
+        store=types.SimpleNamespace(size=(320, 180), oldest=lambda: 0, get=lambda _f: _painting_frame(has_painting=False)),
         tracks={},
         artifact_by_id={1: {'id': 1, 'box': [50.0, 40.0, 90.0, 100.0]}, 2: {'id': 2, 'box': [150.0, 40.0, 190.0, 100.0]}},
         art=types.SimpleNamespace(contours={1: [], 2: []}),
@@ -367,7 +367,7 @@ def test_two_person_same_artifact_both_reach_vlm_and_head_gate(tmp_path: Path):
         n=200,
         cur_scene=0,
         last_frame=40,
-        store=types.SimpleNamespace(size=(320, 180), oldest=lambda: 0, get=lambda _f: _painting_frame()),
+        store=types.SimpleNamespace(size=(320, 180), oldest=lambda: 0, get=lambda _f: _painting_frame(has_painting=False)),
         tracks={},
         artifact_by_id={0: {'id': 0, 'box': [100.0, 40.0, 160.0, 100.0]}},
         art=types.SimpleNamespace(contours={0: []}),
@@ -704,7 +704,7 @@ def test_stealing_promotion_suppressed_repeat_and_bystander_filter(tmp_path: Pat
         n=1000,
         cur_scene=0,
         last_frame=600,
-        store=types.SimpleNamespace(size=(320, 180), oldest=lambda: 0, get=lambda _f: _painting_frame()),
+        store=types.SimpleNamespace(size=(320, 180), oldest=lambda: 0, get=lambda _f: _painting_frame(has_painting=False)),
         tracks={},
         artifact_by_id={
             8: {'id': 8, 'box': [100.0, 40.0, 140.0, 90.0]},
@@ -1134,4 +1134,256 @@ def test_occlusion_aware_veto_skips_contaminated_hsv():
     )
     # Without active frame, d_small uses OSNet-only (0.46 <= occ_crop_veto 0.55) -> NOT vetoed (0.10)
     assert abs(fused[0, 1] - 0.10) < 1e-5
+
+
+def test_two_way_stealing_verification_and_pending_mask_restore(tmp_path: Path):
+    import exhibitflow_gpu.engine as ee
+    import exhibitflow_gpu.interaction as ei
+
+    ref_img = _painting_frame(has_painting=True)
+    mk = np.zeros((180, 320), dtype=bool)
+    mk[40:100, 100:160] = True
+    submitted = []
+    ctx = types.SimpleNamespace(
+        dir=tmp_path / 'run',
+        exp='exp',
+        key='cam1',
+        Sst=1.0,
+        fps=10.0,
+        n=200,
+        cur_scene=0,
+        last_frame=40,
+        store=types.SimpleNamespace(size=(320, 180), oldest=lambda: 0, get=lambda _f: ref_img),
+        tracks={25: []},
+        artifact_by_id={0: {'id': 0, 'box': [100.0, 40.0, 160.0, 100.0]}},
+        art=types.SimpleNamespace(contours={0: []}),
+        get_ref_frame=lambda _idx: (0, ref_img),
+        board=ee.AlarmBoard(),
+        vlm=types.SimpleNamespace(results={}, async_export=False, is_null=False, submit=lambda t, _cb: submitted.append(t)),
+        on_vlm_result=lambda *a, **k: None,
+        d={'H': 180, 'W': 320},
+        scenes=[{'start': 0, 'ref_idx': 0, 'artifacts': [{'id': 0}], 'masks': {0: mk}, 'union': mk.copy(), 'dist': None}],
+        _scene_mask_lock=__import__('threading').Lock(),
+    )
+    ctx.update_scene_masks = types.MethodType(ee.VideoRun.update_scene_masks, ctx)
+    inter = ei.OnlineInteraction(ctx)
+    inter.set_artifacts([{'id': 0, 'box': [100.0, 40.0, 160.0, 100.0]}], {0: mk}, ref_idx=0, ref_frame=ref_img)
+
+    # 1. MissingArtifactDetector emits suspect_missing, VLM has pending task -> mask stays active until VLM confirms
+    inter.missing_detector.step = lambda *_a, **_k: [
+        {'track_id': 1, 'artifact_id': 0, 'start_frame': 20, 'end_frame': 30, 'peak_frame': 25, 'min_norm_dist': 0.2, 'score': 0.6, 'carry': False}
+    ]
+    inter.missing_detector.consume_mask_updates = lambda: ([0], [])
+    inter._update_missing_detect(30, [], work=ref_img)
+    assert 0 in inter.active_aids
+    inter._emit_ready(40, final=True)
+    assert len(submitted) == 1
+    assert 0 in inter.active_aids
+
+    # VLM returns NORMAL -> mask is restored and stays active
+    dec, beh = inter.on_vlm_decision(submitted[0], {'parsed': {'label': 'normal'}}, 'NORMAL', 'normal')
+    assert dec == 'NORMAL' and beh == 'normal'
+    assert 0 in inter.active_aids and 0 not in inter.removed_aids
+
+    # 2. Contradictory reason ("not touching blue-outlined exhibit") downgrades ANOMALY -> NORMAL
+    g_contra = {'task_id': 'exp/cam1/seg_contra', 'tid': 1, 'artifact_ids': [0], 'start': 10, 'end': 20, 'window': [10, 25], 'samples': [25]}
+    inter.tasks.append(g_contra)
+    rec_c = {'task_id': g_contra['task_id'], 'label': 'stealing', 'parsed': {'label': 'stealing', 'reason': 'Hand lifts paper, not touching blue-outlined exhibit.'}}
+    dec_c, beh_c = inter.on_vlm_decision({'task_id': g_contra['task_id'], 'tid': 1, 'artifact_ids': [0], 'missing': False}, rec_c, 'ANOMALY', 'stealing')
+    assert dec_c == 'NORMAL' and beh_c == 'normal'
+
+    # 3. Non-missing VLM "stealing" when painting is still intact on wall -> downgraded to touching (mask stays active)
+    g_intact = {'task_id': 'exp/cam1/seg_intact', 'tid': 1, 'artifact_ids': [0], 'start': 10, 'end': 20, 'window': [10, 25], 'samples': [25]}
+    inter.tasks.append(g_intact)
+    rec_i = {'task_id': g_intact['task_id'], 'label': 'stealing', 'parsed': {'label': 'stealing', 'reason': 'Hand reaches wall.'}}
+    dec_i, beh_i = inter.on_vlm_decision({'task_id': g_intact['task_id'], 'tid': 1, 'artifact_ids': [0], 'missing': False}, rec_i, 'ANOMALY', 'stealing')
+    assert dec_i == 'ANOMALY' and beh_i == 'touching'
+    assert 0 in inter.active_aids
+
+
+def test_repeat_suppression_cooldown_allows_return_to_steal(tmp_path: Path):
+    import exhibitflow_gpu.engine as ee
+    import exhibitflow_gpu.interaction as ei
+
+    submitted = []
+    ctx = types.SimpleNamespace(
+        dir=tmp_path / 'run',
+        exp='exp',
+        key='cam1',
+        Sst=1.0,
+        fps=10.0,
+        n=500,
+        cur_scene=0,
+        last_frame=0,
+        store=types.SimpleNamespace(size=(320, 180), oldest=lambda: 0, get=lambda _f: _painting_frame(has_painting=False)),
+        tracks={},
+        artifact_by_id={6: {'id': 6, 'box': [50.0, 40.0, 90.0, 100.0]}},
+        art=types.SimpleNamespace(contours={6: []}),
+        get_ref_frame=lambda _idx: (0, _painting_frame()),
+        board=ee.AlarmBoard(),
+        vlm=types.SimpleNamespace(results={}, async_export=False, submit=lambda t, _cb: submitted.append(t)),
+        on_vlm_result=lambda *a, **k: None,
+        d={'H': 180, 'W': 320},
+        scenes=[{'start': 0, 'ref_idx': 0, 'artifacts': [], 'masks': {}}],
+    )
+    inter = ei.OnlineInteraction(ctx)
+    g1 = {'tid': 15, 'events': [], 'artifact_ids': [6], 'start': 10, 'end': 20, 'peak': 15, 'window': [10, 20]}
+    inter._submit(g1)
+    assert len(submitted) == 1
+    inter.on_vlm_decision(submitted[-1], {'parsed': {'confidence': 0.9}}, 'ANOMALY', 'touching')
+
+    # Within 8.0s (80 frames at 10fps) -> suppressed
+    g2 = {'tid': 15, 'events': [], 'artifact_ids': [6], 'start': 50, 'end': 60, 'peak': 55, 'window': [50, 60]}
+    inter._submit(g2)
+    assert len(submitted) == 1 and g2['vlm_status'] == 'suppressed_same_artifact'
+
+    # After 8.0s cooldown (110 - 20 = 90 frames >= 80) -> allowed again!
+    g3 = {'tid': 15, 'events': [], 'artifact_ids': [6], 'start': 110, 'end': 120, 'peak': 115, 'window': [110, 120]}
+    inter._submit(g3)
+    assert len(submitted) == 2
+
+
+def test_body_part_hsv_and_tighter_multi_track_occlusion_veto():
+    from yolox.tracker.basetrack import TrackState
+    from exhibitflow_gpu.perception import ByteTrackDMALTC, body_part_hsv_histograms, cosine_similarity
+
+    # 1. Same black shirt, different pants (black vs light grey) -> lower HSV cleanly separates them
+    img = np.zeros((200, 120, 3), dtype=np.uint8)
+    # Person A: black shirt (top), black pants (bottom)
+    img[20:100, 10:50] = (20, 20, 20)
+    img[100:180, 10:50] = (20, 20, 20)
+    # Person B: black shirt (top), bright light-grey/blue pants (bottom)
+    img[20:100, 70:110] = (20, 20, 20)
+    img[100:180, 70:110] = (210, 200, 190)
+    up_a, low_a = body_part_hsv_histograms(img, [10, 20, 50, 180])
+    up_b, low_b = body_part_hsv_histograms(img, [70, 20, 110, 180])
+    assert cosine_similarity(up_a, up_b) > 0.85
+    assert cosine_similarity(low_a, low_b) < 0.30
+
+    # 2. Non-best-spatial track cannot get relaxed occ_crop_veto on another occluded track's box
+    f_a = np.zeros(16, dtype=np.float32)
+    f_a[0] = 1.0
+    f_occ = np.zeros(16, dtype=np.float32)
+    f_occ[0] = 0.54
+    f_occ[1] = float(np.sqrt(max(0.0, 1.0 - 0.54 * 0.54)))
+
+    class FakeTrack:
+        def __init__(self, tid, tlbr, smooth_feat):
+            self.track_id = tid
+            self.tlbr = np.asarray(tlbr, dtype=np.float32)
+            self.tlwh = np.array([tlbr[0], tlbr[1], tlbr[2] - tlbr[0], tlbr[3] - tlbr[1]], dtype=np.float32)
+            self.smooth_feat = smooth_feat
+            self.features = [smooth_feat]
+            self.state = TrackState.Tracked
+            self.tracklet_len = 10
+
+    class FakeDet:
+        def __init__(self, tlbr, curr_feat):
+            self.tlbr = np.asarray(tlbr, dtype=np.float32)
+            self.tlwh = np.array([tlbr[0], tlbr[1], tlbr[2] - tlbr[0], tlbr[3] - tlbr[1]], dtype=np.float32)
+            self.curr_feat = curr_feat
+
+    class FakeTracker:
+        with_reid = True
+        frame_id = 10
+        args = types.SimpleNamespace(track_thresh=0.5)
+        tracked_stracks = []
+        lost_stracks = []
+
+        def _fuse_reid(self, iou_dists, tracks, detections):
+            return iou_dists.copy()
+
+        def update(self, *a, **k):
+            return []
+
+    obj = object.__new__(ByteTrackDMALTC)
+    obj.tracker = FakeTracker()
+    obj._crop_scale = 1.0
+    obj.reid_occ_iou_thr = 0.30
+    obj.reid_occ_ioa_thr = 0.45
+    obj.reid_hard_veto = 0.50
+    obj.reid_occ_veto = 0.42
+    obj.reid_occ_crop_veto = 0.55
+    obj.reid_step3_veto = 0.42
+    obj.reid_hsv_weight = 0.25
+    obj._wrap_occlusion_reid()
+
+    t_best = FakeTrack(2, [50, 30, 100, 120], f_a)
+    t_other = FakeTrack(6, [60, 30, 110, 120], f_a)
+    d_large = FakeDet([40, 20, 140, 180], f_a)
+    d_small = FakeDet([50, 30, 100, 120], f_occ)
+    fused = obj.tracker._fuse_reid(
+        np.array([[0.90, 0.10], [0.90, 0.35]], dtype=np.float32),
+        [t_best, t_other],
+        [d_large, d_small],
+    )
+    assert abs(fused[0, 1] - 0.10) < 1e-5
+    assert fused[1, 1] == 1.0
+
+
+def test_peak_samples_avoid_occlusion_and_early_tail_followup(tmp_path: Path):
+    import exhibitflow_gpu.engine as ee
+    import exhibitflow_gpu.interaction as ei
+
+    store_frames = {fi: _painting_frame() for fi in range(0, 80)}
+    # Passerby ID 1 occludes exhibit 2 during f=10..20, clear during f=25..45
+    tracks = {}
+    for fi in range(0, 80):
+        lst = [{'id': 3, 'box': [165.0, 20.0, 210.0, 160.0]}]
+        if 10 <= fi <= 20:
+            lst.append({'id': 1, 'box': [95.0, 35.0, 165.0, 165.0]})
+        tracks[fi] = lst
+
+    submitted = []
+    ctx = types.SimpleNamespace(
+        dir=tmp_path / 'run',
+        exp='exp',
+        key='cam1',
+        Sst=1.0,
+        fps=10.0,
+        n=80,
+        cur_scene=0,
+        last_frame=0,
+        store=types.SimpleNamespace(size=(320, 180), oldest=lambda: 0, get=lambda f: store_frames.get(f)),
+        tracks=tracks,
+        artifact_by_id={2: {'id': 2, 'box': [100.0, 40.0, 160.0, 100.0]}},
+        art=types.SimpleNamespace(contours={2: []}),
+        get_ref_frame=lambda _idx: (0, _painting_frame()),
+        board=ee.AlarmBoard(),
+        vlm=types.SimpleNamespace(results={}, async_export=False, submit=lambda t, _cb: submitted.append(t)),
+        on_vlm_result=lambda *a, **k: None,
+        d={'H': 180, 'W': 320},
+        scenes=[{'start': 0, 'ref_idx': 0, 'artifacts': [], 'masks': {}}],
+    )
+    g = {
+        'tid': 3,
+        'artifact_ids': [2],
+        'start': 10,
+        'end': 45,
+        'peak': 15,
+        'window': [5, 55],
+        'events': [{'contact_frames': list(range(10, 46))}],
+        'missing': False,
+    }
+    samples = ei._select_peak_samples(ctx, g, 5, 55, n_seq=5)
+    assert any(f >= 25 for f in samples)
+
+    # Early-submit tail follow-up when early returns NORMAL and contact continues >= 0.7s (7 frames at 10fps)
+    inter = ei.OnlineInteraction(ctx)
+    e = {'track_id': 3, 'artifact_id': 2, 'start_frame': 10, 'end_frame': 30, 'contact_frames': list(range(10, 31)), '_hands': {'right'}, 'min_norm_dist': 0.1, 'peak': 15, 'group': None}
+    g_early = inter._new_group(e)
+    g_early['early'] = True
+    g_early['end'] = 25
+    g_early['window'] = [5, 25]
+    inter._submit(g_early)
+    assert len(submitted) == 1
+    inter.on_vlm_decision(submitted[0], {'parsed': {'label': 'normal'}}, 'NORMAL', 'normal')
+    e['end_frame'] = 45
+    e['contact_frames'] = list(range(10, 46))
+    inter._close(e)
+    assert len(inter.pending) == 1
+    assert inter.pending[0]['start'] == 25 and inter.pending[0]['end'] == 45
+    inter._emit_ready(60, final=True)
+    assert len(submitted) == 2
+
 

@@ -313,6 +313,36 @@ def torso_hsv_histogram(img, box):
     return hist / norm
 
 
+def _box_hsv_hist(img, x1, y1, x2, y2):
+    ih, iw = img.shape[:2]
+    xa = max(0, int(round(x1)))
+    xb = min(iw, int(round(x2)))
+    ya = max(0, int(round(y1)))
+    yb = min(ih, int(round(y2)))
+    if xb - xa < 2 or yb - ya < 2:
+        return None
+    hsv = cv2.cvtColor(img[ya:yb, xa:xb], cv2.COLOR_BGR2HSV)
+    hist = cv2.calcHist([hsv], [0, 1, 2], None, [16, 6, 4], [0, 180, 0, 256, 0, 256]).reshape(-1).astype(np.float32)
+    norm = float(np.linalg.norm(hist))
+    return (hist / norm) if norm > 1e-6 else None
+
+
+def body_part_hsv_histograms(img, box):
+    """Trả (upper_hsv, lower_hsv) chuẩn hoá L2 cho vùng áo trên (0.18..0.56h) và quần dưới (0.58..0.90h)."""
+    if img is None or getattr(img, 'ndim', 0) != 3 or img.shape[2] < 3 or box is None or len(box) < 4:
+        return None, None
+    x1, y1, x2, y2 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+    w, h = x2 - x1, y2 - y1
+    if w <= 0.0 or h <= 0.0:
+        return None, None
+    ux1, ux2 = x1 + 0.20 * w, x2 - 0.20 * w
+    upper = _box_hsv_hist(img, ux1, y1 + 0.18 * h, ux2, y1 + 0.56 * h)
+    if upper is None:
+        upper = torso_hsv_histogram(img, box)
+    lower = _box_hsv_hist(img, ux1, y1 + 0.58 * h, ux2, y1 + 0.90 * h)
+    return upper, lower
+
+
 def cosine_similarity(a, b):
     """Cosine similarity giữa hai vector đặc trưng 1D (trả 0.0 nếu rỗng hoặc khác kích thước)."""
     if a is None or b is None:
@@ -676,11 +706,25 @@ class ByteTrackDMALTC:
                 box = box * crop_scale
             return torso_hsv_histogram(frame, box)
 
-        def _combined_app_dist(track_emb, det_emb, track_hsv, det_hsv):
+        def _det_body_hsv(frame, tlbr, crop_scale):
+            if frame is None or tlbr is None:
+                return None, None
+            box = np.asarray(tlbr, np.float32)
+            if crop_scale != 1.0:
+                box = box * crop_scale
+            return body_part_hsv_histograms(frame, box)
+
+        def _combined_app_dist(track_emb, det_emb, track_hsv, det_hsv, track_lower=None, det_lower=None):
             osnet_d = (1.0 - cosine_similarity(track_emb, det_emb)) if (track_emb is not None and det_emb is not None) else None
-            hsv_d = (1.0 - cosine_similarity(track_hsv, det_hsv)) if (track_hsv is not None and det_hsv is not None) else None
+            upper_d = (1.0 - cosine_similarity(track_hsv, det_hsv)) if (track_hsv is not None and det_hsv is not None) else None
+            lower_d = (1.0 - cosine_similarity(track_lower, det_lower)) if (track_lower is not None and det_lower is not None) else None
+            if upper_d is not None and lower_d is not None:
+                hsv_d = 0.55 * upper_d + 0.45 * lower_d
+            else:
+                hsv_d = upper_d if upper_d is not None else lower_d
             if osnet_d is not None and hsv_d is not None:
-                return (1.0 - w_hsv) * osnet_d + w_hsv * hsv_d
+                eff_w = max(w_hsv, 0.35) if (lower_d is not None and upper_d is not None and lower_d >= 0.55) else w_hsv
+                return (1.0 - eff_w) * osnet_d + eff_w * hsv_d
             return osnet_d if osnet_d is not None else hsv_d
 
         orig_fuse_reid = getattr(tr, '_fuse_reid', None)
@@ -694,8 +738,9 @@ class ByteTrackDMALTC:
                 det_close = _has_close_boxes([d.tlbr for d in detections], pad_frac=0.10)
                 det_occ_larger = _occluded_by_larger_mask([d.tlbr for d in detections], ioa_thr=occ_ioa_thr, min_area_ratio=1.15)
                 fr = active_frame[0]
-                det_hsvs = [_det_hsv(fr, d.tlbr, crop_scale) for d in detections] if fr is not None else [None] * len(detections)
+                det_body_hsvs = [_det_body_hsv(fr, d.tlbr, crop_scale) for d in detections] if fr is not None else [(None, None)] * len(detections)
                 out = fused.copy()
+                best_col_iou_dist = [float(iou_dists[:, j].min()) for j in range(len(detections))]
                 for i, t in enumerate(tracks):
                     is_lost = getattr(t, 'state', None) != TrackState.Tracked
                     tlen = int(getattr(t, 'tracklet_len', 0) or 0)
@@ -707,12 +752,25 @@ class ByteTrackDMALTC:
                         continue
                     t_emb = getattr(t, 'smooth_feat', None)
                     t_hsv = getattr(t, '_ef_hsv_feat', None)
+                    t_low = getattr(t, '_ef_lower_hsv_feat', None)
+                    t_h = max(float(t.tlwh[3]) if hasattr(t, 'tlwh') else float(t.tlbr[3] - t.tlbr[1]), 1.0)
                     for j, d in enumerate(detections):
+                        d_up, d_low = det_body_hsvs[j]
                         if det_occ_larger[j]:
-                            app_d = _combined_app_dist(t_emb, getattr(d, 'curr_feat', None), None, None)
-                            eff_veto = max(veto, occ_crop_veto) if float(iou_dists[i, j]) <= 0.55 else veto
+                            is_best_spatial = float(iou_dists[i, j]) <= best_col_iou_dist[j] + 0.05
+                            d_h = max(float(d.tlwh[3]) if hasattr(d, 'tlwh') else float(d.tlbr[3] - d.tlbr[1]), 1.0)
+                            h_ok = 0.60 <= (d_h / t_h) <= 1.50
+                            if float(iou_dists[i, j]) <= 0.55 and is_best_spatial and h_ok:
+                                app_d = _combined_app_dist(t_emb, getattr(d, 'curr_feat', None), None, None)
+                                eff_veto = max(veto, occ_crop_veto)
+                            elif is_best_spatial:
+                                app_d = _combined_app_dist(t_emb, getattr(d, 'curr_feat', None), None, None)
+                                eff_veto = veto
+                            else:
+                                app_d = _combined_app_dist(t_emb, getattr(d, 'curr_feat', None), t_hsv, d_up)
+                                eff_veto = veto
                         else:
-                            app_d = _combined_app_dist(t_emb, getattr(d, 'curr_feat', None), t_hsv, det_hsvs[j])
+                            app_d = _combined_app_dist(t_emb, getattr(d, 'curr_feat', None), t_hsv, d_up, t_low, d_low)
                             eff_veto = veto
                         if app_d is not None and app_d > eff_veto:
                             out[i, j] = 1.0
@@ -725,6 +783,7 @@ class ByteTrackDMALTC:
             prev_smooth = {}
             prev_feat_len = {}
             prev_hsv = {}
+            prev_lower_hsv = {}
             prev_mean = {}
             prev_tlbr = {}
             prev_state = {}
@@ -744,6 +803,9 @@ class ByteTrackDMALTC:
                 hf = getattr(t, '_ef_hsv_feat', None)
                 if hf is not None:
                     prev_hsv[tid] = np.array(hf, dtype=np.float32, copy=True)
+                lhf = getattr(t, '_ef_lower_hsv_feat', None)
+                if lhf is not None:
+                    prev_lower_hsv[tid] = np.array(lhf, dtype=np.float32, copy=True)
 
             for t in getattr(tr, 'lost_stracks', ()):
                 m = getattr(t, 'mean', None)
@@ -869,7 +931,10 @@ class ByteTrackDMALTC:
                         nx1, ny1, nx2, ny2 = nt.tlbr
                         ncx, ncy = 0.5 * (nx1 + nx2), 0.5 * (ny1 + ny2)
                         nh = max(float(ny2 - ny1), 1.0)
-                        nt_hsv = None if trk_occ_map.get(id(nt), False) else _det_hsv(frame, nt.tlbr, crop_scale)
+                        if trk_occ_map.get(id(nt), False):
+                            nt_hsv, nt_low = None, None
+                        else:
+                            nt_hsv, nt_low = _det_body_hsv(frame, nt.tlbr, crop_scale)
                         plausible = []
                         for lt in lost_pool:
                             lx1, ly1, lx2, ly2 = lt.tlbr
@@ -880,7 +945,11 @@ class ByteTrackDMALTC:
                                 continue
                             if math.hypot(ncx - lcx, ncy - lcy) > max(2.5 * max(nh, lh), 0.35 * img_w):
                                 continue
-                            dist = _combined_app_dist(lt.smooth_feat, nt.curr_feat, getattr(lt, '_ef_hsv_feat', None), nt_hsv)
+                            dist = _combined_app_dist(
+                                lt.smooth_feat, nt.curr_feat,
+                                getattr(lt, '_ef_hsv_feat', None), nt_hsv,
+                                getattr(lt, '_ef_lower_hsv_feat', None), nt_low,
+                            )
                             if dist is None:
                                 continue
                             plausible.append((dist, lt))
@@ -928,12 +997,14 @@ class ByteTrackDMALTC:
                                     feats_q.pop()
                         if tid in prev_hsv:
                             t._ef_hsv_feat = prev_hsv[tid]
+                        if tid in prev_lower_hsv:
+                            t._ef_lower_hsv_feat = prev_lower_hsv[tid]
                     else:
                         cur_h = max(float(t.tlbr[3] - t.tlbr[1]), 1.0)
                         old_ref_h = getattr(t, '_ef_ref_h', None)
                         t._ef_ref_h = cur_h if old_ref_h is None else (0.9 * float(old_ref_h) + 0.1 * cur_h)
                         if frame is not None:
-                            cur_hsv = _det_hsv(frame, t.tlbr, crop_scale)
+                            cur_hsv, cur_low = _det_body_hsv(frame, t.tlbr, crop_scale)
                             if cur_hsv is not None:
                                 old_hsv = getattr(t, '_ef_hsv_feat', None)
                                 if old_hsv is None:
@@ -943,6 +1014,15 @@ class ByteTrackDMALTC:
                                     bn = float(np.linalg.norm(blended))
                                     if bn > 1e-6:
                                         t._ef_hsv_feat = blended / bn
+                            if cur_low is not None:
+                                old_low = getattr(t, '_ef_lower_hsv_feat', None)
+                                if old_low is None:
+                                    t._ef_lower_hsv_feat = cur_low
+                                else:
+                                    blended_l = 0.85 * old_low + 0.15 * cur_low
+                                    bn_l = float(np.linalg.norm(blended_l))
+                                    if bn_l > 1e-6:
+                                        t._ef_lower_hsv_feat = blended_l / bn_l
 
             return online
 

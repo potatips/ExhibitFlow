@@ -499,8 +499,42 @@ def _select_missing_samples(ctx, g, ws, we, n_seq=3):
     return sorted(picked)[:n_seq]
 
 
+_NEGATE_TARGET_RE = re.compile(
+    r'\b(?:not|no|without)\s+(?:touching|contact(?:ing)?|lifting|removing|holding)\s+(?:the\s+)?blue[- ]outlined\b'
+    r'|\bnot\s+(?:the\s+)?blue[- ]outlined\b',
+    re.I,
+)
+
+
+def _reason_negates_target(rec):
+    parsed = rec.get('parsed') or {}
+    txt = str(parsed.get('evidence') or parsed.get('reason') or rec.get('evidence') or rec.get('raw') or '')
+    return bool(txt and _NEGATE_TARGET_RE.search(txt))
+
+
+def _exhibit_occluded_by_other(ctx, fi, tid, art_boxes):
+    """True nếu có người khác (id != tid) che >= 35% diện tích một hiện vật mục tiêu tại frame fi."""
+    if not art_boxes or tid is None:
+        return False
+    recs = (getattr(ctx, 'tracks', None) or {}).get(fi) or ()
+    for r in recs:
+        if int(r.get('id', -1)) == int(tid):
+            continue
+        pb = r.get('box')
+        if pb is None or len(pb) < 4:
+            continue
+        px1, py1, px2, py2 = float(pb[0]), float(pb[1]), float(pb[2]), float(pb[3])
+        for ab in art_boxes:
+            ax1, ay1, ax2, ay2 = float(ab[0]), float(ab[1]), float(ab[2]), float(ab[3])
+            area_a = max(1e-6, (ax2 - ax1) * (ay2 - ay1))
+            inter = max(0.0, min(px2, ax2) - max(px1, ax1)) * max(0.0, min(py2, ay2) - max(py1, ay1))
+            if inter / area_a >= 0.35:
+                return True
+    return False
+
+
 def _select_peak_samples(ctx, g, ws, we, n_seq=5):
-    """Chọn N frame tập trung quanh đỉnh tương tác (peak) thay vì dàn đều cả đoạn đi vào/ra."""
+    """Chọn N frame dàn đều trên khoảng tiếp xúc [c0, c1], ưu tiên frame không bị người khác che hiện vật."""
     avail = [fi for fi in range(ws, we + 1) if ctx.store.get(fi) is not None]
     if not avail or len(avail) <= max(1, int(n_seq)):
         return avail
@@ -521,36 +555,40 @@ def _select_peak_samples(ctx, g, ws, we, n_seq=5):
     else:
         f_pre = max(ws, ev_start - int(round(0.35 * fps)))
         f_post = min(we, ev_end + int(round(0.60 * fps)))
-    half_peak = int(round(0.60 * fps))
-    p0 = max(c0, peak - half_peak)
-    p1 = min(c1, peak + half_peak)
-    if p1 < p0:
-        p0, p1 = c0, c1
 
     n_mid = n_seq - 2
-    mid_targets = [int(round(v)) for v in np.linspace(p0, p1, n_mid).tolist()]
+    mid_targets = [int(round(v)) for v in np.linspace(c0, c1, n_mid).tolist()]
     targets = [f_pre] + mid_targets + [f_post]
 
+    art_by_id = getattr(ctx, 'artifact_by_id', None) or {}
+    art_boxes = [art_by_id[a]['box'] for a in (g.get('artifact_ids') or ()) if a in art_by_id and art_by_id[a].get('box') is not None]
+    tid = g.get('tid')
     picked = set()
 
-    def _pick_nearest(target, pool):
+    def _pick_nearest(target, pool, prefer_unocc=True):
         unused = [f for f in pool if f not in picked]
         if not unused:
             return None
+        if prefer_unocc and art_boxes and tid is not None:
+            near_unocc = [f for f in unused if abs(f - target) <= 3 and not _exhibit_occluded_by_other(ctx, f, tid, art_boxes)]
+            if near_unocc:
+                best = min(near_unocc, key=lambda f: (abs(f - target), f))
+                picked.add(best)
+                return best
         best = min(unused, key=lambda f: (abs(f - target), f))
         picked.add(best)
         return best
 
-    _pick_nearest(peak, avail)
+    _pick_nearest(peak, avail, prefer_unocc=True)
     for t in targets:
         if len(picked) >= n_seq:
             break
-        _pick_nearest(t, avail)
+        _pick_nearest(t, avail, prefer_unocc=True)
 
     focus_pool = [f for f in avail if f_pre <= f <= f_post] or avail
     while len(picked) < n_seq:
-        if _pick_nearest(peak, focus_pool) is None:
-            if _pick_nearest(peak, avail) is None:
+        if _pick_nearest(peak, focus_pool, prefer_unocc=True) is None:
+            if _pick_nearest(peak, avail, prefer_unocc=False) is None:
                 break
     return sorted(picked)[:n_seq]
 
@@ -796,6 +834,8 @@ class MissingArtifactDetector:
         self.carry_tracks = {}
         self.removed_aids = set()
         self.restore_streaks = {}
+        self.last_scores = {}
+        self.last_unoccluded = {}
         self._newly_removed = []
         self._newly_restored = []
         if ref_frame is not None:
@@ -812,6 +852,48 @@ class MissingArtifactDetector:
         self.removed_aids.add(aid)
         self.streaks.pop(aid, None)
         self.restore_streaks.pop(aid, None)
+
+    def mark_restored(self, aid):
+        aid = int(aid)
+        self.removed_aids.discard(aid)
+        self.streaks.pop(aid, None)
+        self.restore_streaks.pop(aid, None)
+        self.last_emit_aid.pop(aid, None)
+
+    def check_artifact_intact(self, aid, frame_img, recs=None, cfg=None):
+        """Kiểm tra nhanh hiện vật còn nguyên trên tường hay đã đổi/bị che tại frame_img."""
+        aid = int(aid)
+        if aid not in self.art_refs or aid not in self.small_masks or frame_img is None:
+            return 'occluded', None
+        cfg = _missing_detect_cfg() if cfg is None else cfg
+        small, sx, sy = _resize_small(frame_img, max_side=int(cfg.get('max_side', 160)))
+        sh, sw = small.shape[:2]
+        if self.small_shape != (sh, sw, sx, sy):
+            self._init_small_masks(sh, sw, sx, sy)
+        feats = _frame_features_small(small)
+        person_mask = self._person_mask_small(recs or (), sh, sw, sx, sy)
+        mk_s, mk_edge = self.small_masks[aid]
+        max_occ = float(cfg.get('max_person_occlude', 0.25))
+        occ = float((mk_s & person_mask).sum()) / max(int(mk_s.sum()), 1)
+        if occ > max_occ:
+            return 'occluded', None
+        bg = (~self.union_small) & (~person_mask)
+        if int(bg.sum()) < max(16, int(0.1 * sh * sw)):
+            bg = ~person_mask
+        if int(bg.sum()) < 8:
+            bg = np.ones((sh, sw), bool)
+        luma_shift_ref = float(feats['gray'][bg].mean() - self.ref_feats['gray'][bg].mean()) if self.ref_feats is not None else 0.0
+        cur_bgr_comp = feats['bgr'] - luma_shift_ref
+        m = mk_s & (~person_mask)
+        me = mk_edge & (~person_mask)
+        if not m.any():
+            m = mk_s
+        if not me.any():
+            me = mk_edge
+        art_ref = self.art_refs[aid]
+        score = _patch_change_score(cur_bgr_comp, feats['grad'], art_ref['bgr'], art_ref['grad'], cfg, mask=m, edge_mask=me)
+        change_thr = float(cfg.get('change_thr', 0.35))
+        return ('intact', float(score)) if score < change_thr * 0.75 else ('changed', float(score))
 
     def _init_small_masks(self, sh, sw, sx, sy):
         self.small_shape = (sh, sw, sx, sy)
@@ -878,7 +960,11 @@ class MissingArtifactDetector:
                 else:
                     hx, hy = None, None
                 if hx is not None:
-                    cv2.circle(pm_u8, (hx, hy), max(2, int(round(0.11 * bh_s))), 1, -1)
+                    hr = max(3, int(round(0.15 * bh_s)))
+                    cv2.circle(pm_u8, (hx, hy), hr, 1, -1)
+                    hy_top = max(0, int(round(y1 * sy + 0.08 * bh_s)))
+                    if hy_top < hy:
+                        cv2.circle(pm_u8, (hx, hy_top), hr, 1, -1)
                 torso_pts = [pts[k] for k in (5, 6, 12, 11) if k in pts]
                 if len(torso_pts) >= 3:
                     cv2.fillConvexPoly(pm_u8, np.asarray(torso_pts, dtype=np.int32), 1)
@@ -1113,6 +1199,8 @@ class MissingArtifactDetector:
             if not me.any():
                 me = mk_edge
             score = _patch_change_score(cur_bgr_comp, feats['grad'], art_ref['bgr'], art_ref['grad'], cfg, mask=m, edge_mask=me)
+            self.last_scores[aid] = float(score)
+            self.last_unoccluded[aid] = (int(frame_idx), float(score))
             if aid in self.removed_aids:
                 if score <= restore_thr:
                     rst = self.restore_streaks.get(aid)
@@ -1257,6 +1345,7 @@ class OnlineInteraction:
         self._all_dist_maps = {}
         self.active_aids = set()
         self.removed_aids = set()
+        self._pending_missing_aids = {}
         self._track_suppressed_aid = {}
         self._track_stealing_aids = defaultdict(set)
         self._track_contact_aids = {}
@@ -1413,9 +1502,18 @@ class OnlineInteraction:
         tid = int(task['tid'])
         aids = [int(a) for a in (task.get('artifact_ids') or []) if int(a) >= 0]
         deact_aid = None
+        promote_aid = None
+        restore_aid = None
         is_missing = bool(task.get('missing'))
         with self._state_lock:
             g = next((t for t in self.tasks if t.get('task_id') == task.get('task_id')), None)
+            if decision == 'ANOMALY' and _reason_negates_target(rec):
+                decision = 'NORMAL'
+                behavior = 'normal'
+                rec['label'] = 'normal'
+                rec['negated_reason_downgrade'] = True
+                if isinstance(rec.get('parsed'), dict):
+                    rec['parsed']['label'] = 'normal'
             if is_missing and decision == 'ANOMALY' and behavior == 'touching' and len(aids) == 1:
                 aid = aids[0]
                 other_stealing = any(
@@ -1433,6 +1531,46 @@ class OnlineInteraction:
                     rec['label'] = 'normal'
                     if isinstance(rec.get('parsed'), dict):
                         rec['parsed']['label'] = 'normal'
+            if not is_missing and decision == 'ANOMALY' and behavior == 'stealing' and len(aids) == 1:
+                aid = aids[0]
+                md = self.missing_detector
+                wall_changed = (
+                    aid in self.removed_aids
+                    or aid in md.removed_aids
+                    or aid in md.streaks
+                )
+                if not wall_changed and aid in md.art_refs:
+                    check_fi = None
+                    if g is not None:
+                        samples = g.get('samples') or ()
+                        if samples:
+                            check_fi = int(samples[-1])
+                        elif g.get('window'):
+                            check_fi = int(g['window'][1])
+                    if check_fi is None:
+                        check_fi = int(getattr(self.ctx, 'last_frame', 0) or 0)
+                    store = getattr(self.ctx, 'store', None)
+                    check_img = store.get(check_fi) if store is not None else None
+                    check_recs = (getattr(self.ctx, 'tracks', None) or {}).get(check_fi) or []
+                    status, _ = md.check_artifact_intact(aid, check_img, check_recs)
+                    if status == 'occluded' and aid in md.last_unoccluded:
+                        last_f, last_s = md.last_unoccluded[aid]
+                        fps_v = max(float(self.fps or 25.0), 1e-3)
+                        if abs(check_fi - last_f) <= int(round(1.5 * fps_v)):
+                            thr = float(_missing_detect_cfg().get('change_thr', 0.35))
+                            status = 'intact' if last_s < thr * 0.75 else 'changed'
+                    if status == 'intact':
+                        behavior = 'touching'
+                        rec['label'] = 'touching'
+                        rec['stealing_downgraded'] = 'artifact_intact'
+                        if isinstance(rec.get('parsed'), dict):
+                            rec['parsed']['label'] = 'touching'
+                    elif status == 'occluded':
+                        behavior = 'holding'
+                        rec['label'] = 'holding'
+                        rec['stealing_downgraded'] = 'artifact_occluded'
+                        if isinstance(rec.get('parsed'), dict):
+                            rec['parsed']['label'] = 'holding'
             if decision == 'ANOMALY' and behavior in ('touching', 'holding') and any(a in self.removed_aids for a in aids):
                 behavior = 'stealing'
                 rec['label'] = 'stealing'
@@ -1445,16 +1583,35 @@ class OnlineInteraction:
                 g['vlm_decision'] = decision
                 g['vlm_behavior'] = behavior
                 g['vlm_conf'] = (rec.get('parsed') or {}).get('confidence')
+            if is_missing and len(aids) == 1:
+                aid = aids[0]
+                pend = self._pending_missing_aids.get(aid)
+                if pend is not None:
+                    pend.discard(task.get('task_id'))
+                    if decision == 'ANOMALY' and behavior == 'stealing':
+                        self._pending_missing_aids.pop(aid, None)
+                        promote_aid = aid
+                    elif decision == 'NORMAL' and not pend:
+                        self._pending_missing_aids.pop(aid, None)
+                        restore_aid = aid
             if decision == 'ANOMALY' and behavior == 'stealing':
                 for a in aids:
                     self._track_stealing_aids[tid].add(a)
                 if len(aids) == 1 and aids[0] in self.active_aids:
                     deact_aid = aids[0]
             if decision == 'ANOMALY' and len(aids) == 1:
-                self._track_suppressed_aid[tid] = aids[0]
+                ref_f = int((g or {}).get('end', getattr(self.ctx, 'last_frame', 0) or 0))
+                self._track_suppressed_aid[tid] = (aids[0], ref_f)
         if deact_aid is not None:
             self.missing_detector.mark_removed(deact_aid)
             self.deactivate_artifact(deact_aid, force_flush_others=True, exclude_tid=tid)
+            if promote_aid is not None:
+                self._promote_existing_to_stealing(
+                    promote_aid, frame_idx=max(0, int(getattr(self.ctx, 'last_frame', 0) or 0))
+                )
+        elif restore_aid is not None:
+            self.missing_detector.mark_restored(restore_aid)
+            self.reactivate_artifact(restore_aid)
         return decision, behavior
 
     def frame_states(self, i, recs):
@@ -1574,21 +1731,17 @@ class OnlineInteraction:
         """Đường dự phòng stealing: hiện vật biến mất khỏi mask hoặc người mang vật đi -> tạo event suspect_missing gửi VLM."""
         hits = self.missing_detector.step(i, recs, work=work, dist_maps=self.dist_maps)
         newly_removed, newly_restored = self.missing_detector.consume_mask_updates()
-        for aid in newly_removed:
-            self.deactivate_artifact(aid)
-            self._promote_existing_to_stealing(aid, frame_idx=i)
         for aid in newly_restored:
+            self._pending_missing_aids.pop(int(aid), None)
             self.reactivate_artifact(aid)
-        if not hits:
-            return
         fps = max(float(self.fps or 25.0), 1e-3)
         lookback = max(1, int(round(15.0 * fps)))
         hits_by_aid = defaultdict(list)
-        for h in hits:
+        for h in hits or ():
             if not h.get('carry') and int(h['artifact_id']) >= 0:
                 hits_by_aid[int(h['artifact_id'])].append(h)
         filtered_hits = []
-        for h in hits:
+        for h in hits or ():
             tid = int(h['track_id'])
             aid = int(h['artifact_id'])
             if not h.get('carry') and aid >= 0:
@@ -1609,6 +1762,19 @@ class OnlineInteraction:
                 if has_real_suspect and not self_recent_aid and self_far and self_other_aid:
                     continue
             filtered_hits.append(h)
+
+        vlm_is_null = bool(getattr(getattr(self.ctx, 'vlm', None), 'is_null', False))
+        emitted_aids = {
+            int(h['artifact_id']) for h in filtered_hits
+            if not h.get('carry') and int(h['artifact_id']) >= 0
+        }
+        for aid in newly_removed:
+            aid_int = int(aid)
+            if vlm_is_null or aid_int not in emitted_aids:
+                self.deactivate_artifact(aid_int)
+                self._promote_existing_to_stealing(aid_int, frame_idx=i)
+            else:
+                self._pending_missing_aids.setdefault(aid_int, set())
         if not filtered_hits:
             return
         max_win_frames = max(1, int(EXPORT['max_window_sec'] * fps))
@@ -1825,6 +1991,29 @@ class OnlineInteraction:
         e['eid'] = len(self.events)
         self.events.append(e)
         if e['group'] is not None:
+            g0 = e['group']
+            if g0.get('early') and g0.get('vlm_decision') != 'ANOMALY':
+                fps_v = max(float(self.fps or 25.0), 1e-3)
+                tail_start = int(g0['end'])
+                tail_frames = int(e['end_frame']) - tail_start
+                min_tail = max(6, int(round(0.7 * fps_v)))
+                if tail_frames >= min_tail:
+                    tail_c = [f for f in e['contact_frames'] if f >= tail_start] or [int(e['end_frame'])]
+                    tail_peak = int(e['peak']) if int(e['peak']) >= tail_start else tail_c[len(tail_c) // 2]
+                    g_tail = dict(
+                        tid=e['track_id'],
+                        events=[e],
+                        artifact_ids=[e['artifact_id']],
+                        start=tail_start,
+                        end=int(e['end_frame']),
+                        peak=tail_peak,
+                        _main=e,
+                        early=False,
+                        _early_parent=g0,
+                    )
+                    self._set_window(g_tail)
+                    g_tail['window'][0] = max(0, tail_start - int(round(0.5 * fps_v)))
+                    self.pending.append(g_tail)
             return
         for g in self.pending:   # chỉ gộp event cùng người và cùng 1 hiện vật
             if (g['tid'] == e['track_id'] and g['artifact_ids'] == [e['artifact_id']]
@@ -1863,16 +2052,34 @@ class OnlineInteraction:
             self._submit(g)
 
     def _submit(self, g):
+        parent = g.get('_early_parent')
+        if parent is not None and parent.get('vlm_decision') == 'ANOMALY':
+            g['vlm_status'] = 'skipped_early_already_anomaly'
+            return
         tid = int(g['tid'])
         aids = [int(a) for a in (g.get('artifact_ids') or []) if int(a) >= 0]
         is_missing = bool(g.get('missing'))
+        fps_v = max(float(self.fps or 25.0), 1e-3)
+        suppress_cooldown = max(1, int(round(8.0 * fps_v)))
         with self._state_lock:
-            sup = self._track_suppressed_aid.get(tid)
+            sup_raw = self._track_suppressed_aid.get(tid)
+            if isinstance(sup_raw, (tuple, list)):
+                sup, sup_frame = int(sup_raw[0]), int(sup_raw[1])
+            elif sup_raw is not None:
+                sup, sup_frame = int(sup_raw), None
+            else:
+                sup, sup_frame = None, None
             steal_aids = self._track_stealing_aids.get(tid, set())
             if is_missing:
-                suppress = bool(aids) and all(a in steal_aids for a in aids)
+                suppress = bool(aids) and all((a in steal_aids and a in self.removed_aids) for a in aids)
             else:
-                suppress = (sup is not None) and bool(aids) and (set(aids) == {sup})
+                same_sup = (sup is not None) and bool(aids) and (set(aids) == {sup})
+                if same_sup:
+                    in_cooldown = (sup_frame is None) or (int(g['start']) - sup_frame < suppress_cooldown)
+                    perm_stolen = (sup in steal_aids) and (sup in self.removed_aids)
+                    suppress = in_cooldown or perm_stolen
+                else:
+                    suppress = False
                 if not suppress and sup is not None and aids and any(a != sup for a in aids):
                     self._track_suppressed_aid.pop(tid, None)
         if suppress:
@@ -1889,6 +2096,8 @@ class OnlineInteraction:
             self._reject(g['start'], g['tid'], 'skipped_max_tasks')
             return
         task = prepare_task_for_vlm(self.ctx, g, async_export=bool(getattr(self.ctx.vlm, 'async_export', False)))
+        if is_missing and len(aids) == 1 and aids[0] in self._pending_missing_aids:
+            self._pending_missing_aids[aids[0]].add(task['task_id'])
         g['t_emit'] = task['t_emit']
         g['emit_frame'] = self.ctx.last_frame
         self.ctx.vlm.submit(task, self.ctx.on_vlm_result)

@@ -47,3 +47,25 @@ def test_standing_still_and_other_behaviours_are_unchanged():
 def test_missing_track_data_keeps_the_engine_decision():
     res, tl = data(WALK_THEN_STAND, [(2, 27)])
     assert sg.apply(res, dict(tl, frames={}))[0]['events'] == res['events']
+
+
+def test_syncs_vlm_tasks_and_track_summary_on_full_downgrade():
+    res, tl = data(WALK_THEN_STAND, [(2, 27)])
+    res['events'][0]['task'] = 'seg_000_id3_ex1_f2-27'
+    res['vlm_tasks'] = [{'task': 'seg_000_id3_ex1_f2-27', 'track_id': 3, 'decision': 'ANOMALY', 'label': 'touching', 'evidence': 'orig'}]
+    res['track_summary'] = {'3': {'behavior': 'touching', 'n_tasks': 1}}
+    new, _ = sg.apply(res, tl)
+    assert new['vlm_tasks'][0]['decision'] == 'CANDIDATE'
+    assert new['vlm_tasks'][0]['label'] == 'uncertain'
+    assert sg.NOTE in new['vlm_tasks'][0]['evidence']
+    assert new['track_summary']['3']['behavior'] == 'uncertain'
+
+    # Split event (CANDIDATE head + ANOMALY tail) keeps vlm_tasks as touching
+    res2, tl2 = data(WALK_THEN_STAND, [(10, 70)])
+    res2['events'][0]['task'] = 'seg_000_id3_ex1_f10-70'
+    res2['vlm_tasks'] = [{'task': 'seg_000_id3_ex1_f10-70', 'track_id': 3, 'decision': 'ANOMALY', 'label': 'touching', 'evidence': 'orig'}]
+    res2['track_summary'] = {'3': {'behavior': 'touching', 'n_tasks': 1}}
+    new2, _ = sg.apply(res2, tl2)
+    assert new2['vlm_tasks'][0]['decision'] == 'ANOMALY'
+    assert new2['vlm_tasks'][0]['label'] == 'touching'
+    assert new2['track_summary']['3']['behavior'] == 'touching'
