@@ -246,24 +246,51 @@ class PairState:
 def plan_crop(g, ctx):
     Ss = ctx.Sst   # px ring buffer / px ảnh làm việc
     ws, we = g['window']
-    boxes = [ctx.artifact_by_id[a]['box'] for a in g['artifact_ids'] if a in ctx.artifact_by_id]
-    boxes += [r['box'] for fi in range(ws, we + 1) for r in ctx.tracks.get(fi, []) if r['id'] == g['tid']]
+    art_boxes = [ctx.artifact_by_id[a]['box'] for a in g['artifact_ids'] if a in ctx.artifact_by_id]
+    samples = g.get('samples') or ()
+    person_boxes = [r['box'] for fi in samples for r in ctx.tracks.get(fi, []) if r['id'] == g['tid']]
+    if not person_boxes:
+        person_boxes = [r['box'] for fi in range(ws, we + 1) for r in ctx.tracks.get(fi, []) if r['id'] == g['tid']]
+    boxes = art_boxes + person_boxes
     if not boxes:
         sw, sh = ctx.store.size
         b = [0, 0, sw, sh]
         return b, EXPORT['crop_out_long'] / max(sw, sh, 1)
-    b = [min(x[0] for x in boxes) * Ss, min(x[1] for x in boxes) * Ss, max(x[2] for x in boxes) * Ss, max(x[3] for x in boxes) * Ss]
-    px, py = (b[2] - b[0]) * EXPORT['crop_pad'] / 2, (b[3] - b[1]) * EXPORT['crop_pad'] / 2
-    b = [b[0] - px, b[1] - py, b[2] + px, b[3] + py]
-    bw, bh = b[2] - b[0], b[3] - b[1]
-    if bw < 0.6 * bh:
-        e = (0.6 * bh - bw) / 2
-        b = [b[0] - e, b[1], b[2] + e, b[3]]
-    elif bh < 0.6 * bw:
-        e = (0.6 * bw - bh) / 2
-        b = [b[0], b[1] - e, b[2], b[3] + e]
-    sw, sh = ctx.store.size
-    b = [int(max(0, b[0])), int(max(0, b[1])), int(min(sw, b[2])), int(min(sh, b[3]))]
+
+    def _pad_and_clamp(box_list, pad_scale=1.0):
+        bx = [
+            min(x[0] for x in box_list) * Ss,
+            min(x[1] for x in box_list) * Ss,
+            max(x[2] for x in box_list) * Ss,
+            max(x[3] for x in box_list) * Ss,
+        ]
+        pad = float(EXPORT['crop_pad']) * pad_scale
+        px, py = (bx[2] - bx[0]) * pad / 2, (bx[3] - bx[1]) * pad / 2
+        bx = [bx[0] - px, bx[1] - py, bx[2] + px, bx[3] + py]
+        bw, bh = bx[2] - bx[0], bx[3] - bx[1]
+        if bw < 0.6 * bh:
+            e = (0.6 * bh - bw) / 2
+            bx = [bx[0] - e, bx[1], bx[2] + e, bx[3]]
+        elif bh < 0.6 * bw:
+            e = (0.6 * bw - bh) / 2
+            bx = [bx[0], bx[1] - e, bx[2], bx[3] + e]
+        sw, sh = ctx.store.size
+        return [int(max(0, bx[0])), int(max(0, bx[1])), int(min(sw, bx[2])), int(min(sh, bx[3]))]
+
+    b = _pad_and_clamp(boxes, pad_scale=1.0)
+    if not g.get('missing') and len(art_boxes) == 1 and person_boxes:
+        ab = art_boxes[0]
+        art_area = max(0.0, (ab[2] - ab[0]) * Ss) * max(0.0, (ab[3] - ab[1]) * Ss)
+        crop_area = max(1.0, (b[2] - b[0]) * (b[3] - b[1]))
+        if art_area / crop_area < float(EXPORT.get('small_art_crop_frac', 0.025)):
+            upper_frac = float(EXPORT.get('small_art_upper_body_frac', 0.62))
+            upper_boxes = [[pb[0], pb[1], pb[2], pb[1] + upper_frac * (pb[3] - pb[1])] for pb in person_boxes]
+            max_ph = max(pb[3] - pb[1] for pb in person_boxes)
+            if ab[3] <= max(ub[3] for ub in upper_boxes) + 0.05 * max_ph:
+                b2 = _pad_and_clamp(art_boxes + upper_boxes, pad_scale=0.8)
+                area2 = max(1, (b2[2] - b2[0]) * (b2[3] - b2[1]))
+                if area2 < crop_area:
+                    b = b2
     return b, EXPORT['crop_out_long'] / max(b[2] - b[0], b[3] - b[1], 1)
 
 
@@ -488,8 +515,12 @@ def _select_peak_samples(ctx, g, ws, we, n_seq=5):
         for f in (ev.get('contact_frames') or ())
     ]
     c0, c1 = (min(c_frames), max(c_frames)) if c_frames else (ev_start, ev_end)
-    f_pre = max(ws, ev_start - int(round(0.35 * fps)))
-    f_post = min(we, ev_end + int(round(0.60 * fps)))
+    if c_frames:
+        f_pre = max(ws, c0 - int(round(0.15 * fps)))
+        f_post = min(we, c1 + int(round(0.35 * fps)))
+    else:
+        f_pre = max(ws, ev_start - int(round(0.35 * fps)))
+        f_post = min(we, ev_end + int(round(0.60 * fps)))
     half_peak = int(round(0.60 * fps))
     p0 = max(c0, peak - half_peak)
     p1 = min(c1, peak + half_peak)
@@ -819,14 +850,51 @@ class MissingArtifactDetector:
     @staticmethod
     def _person_mask_small(recs, sh, sw, sx, sy):
         pm = np.zeros((sh, sw), bool)
+        thr = float(CFG.get('pose_conf_thr', 0.30))
+        dil_kernel = np.ones((3, 3), np.uint8)
+        limb_pairs = ((5, 7), (7, 9), (6, 8), (8, 10), (11, 13), (13, 15), (12, 14), (14, 16), (5, 6), (11, 12))
         for rec in recs or ():
+            kp, kc = rec.get('kp'), rec.get('kc')
             x1, y1, x2, y2 = rec['box']
-            xa = max(0, int(math.floor(x1 * sx)))
-            ya = max(0, int(math.floor(y1 * sy)))
-            xb = min(sw, int(math.ceil(x2 * sx)))
-            yb = min(sh, int(math.ceil(y2 * sy)))
-            if xb > xa and yb > ya:
-                pm[ya:yb, xa:xb] = True
+            pts = {}
+            if kp is not None and kc is not None:
+                n_kpt = min(len(kp), len(kc), 17)
+                for k in range(n_kpt):
+                    if float(kc[k]) >= thr:
+                        px = max(0, min(sw - 1, int(round(float(kp[k][0]) * sx))))
+                        py = max(0, min(sh - 1, int(round(float(kp[k][1]) * sy))))
+                        pts[k] = (px, py)
+            if len(pts) >= 4:
+                pm_u8 = np.zeros((sh, sw), np.uint8)
+                bh_s = max(float(y2 - y1) * sy, 1.0)
+                head_pts = [pts[k] for k in (0, 1, 2, 3, 4) if k in pts]
+                if head_pts:
+                    hx = int(round(sum(p[0] for p in head_pts) / len(head_pts)))
+                    hy = int(round(sum(p[1] for p in head_pts) / len(head_pts)))
+                elif 5 in pts or 6 in pts:
+                    sh_pts = [pts[k] for k in (5, 6) if k in pts]
+                    hx = int(round(sum(p[0] for p in sh_pts) / len(sh_pts)))
+                    hy = max(0, int(round(sum(p[1] for p in sh_pts) / len(sh_pts) - 0.12 * bh_s)))
+                else:
+                    hx, hy = None, None
+                if hx is not None:
+                    cv2.circle(pm_u8, (hx, hy), max(2, int(round(0.11 * bh_s))), 1, -1)
+                torso_pts = [pts[k] for k in (5, 6, 12, 11) if k in pts]
+                if len(torso_pts) >= 3:
+                    cv2.fillConvexPoly(pm_u8, np.asarray(torso_pts, dtype=np.int32), 1)
+                thick = max(2, int(round(0.06 * bh_s)))
+                for a, b in limb_pairs:
+                    if a in pts and b in pts:
+                        cv2.line(pm_u8, pts[a], pts[b], 1, thick)
+                pm_u8 = cv2.dilate(pm_u8, dil_kernel, iterations=1)
+                pm |= (pm_u8 > 0)
+            else:
+                xa = max(0, int(math.floor(x1 * sx)))
+                ya = max(0, int(math.floor(y1 * sy)))
+                xb = min(sw, int(math.ceil(x2 * sx)))
+                yb = min(sh, int(math.ceil(y2 * sy)))
+                if xb > xa and yb > ya:
+                    pm[ya:yb, xa:xb] = True
         return pm
 
     @staticmethod
@@ -1191,6 +1259,7 @@ class OnlineInteraction:
         self.removed_aids = set()
         self._track_suppressed_aid = {}
         self._track_stealing_aids = defaultdict(set)
+        self._track_contact_aids = {}
 
     def _scene_id(self, frame_idx=None):
         if frame_idx is not None and hasattr(self.ctx, 'scene_index'):
@@ -1316,12 +1385,16 @@ class OnlineInteraction:
         with self._state_lock:
             for g in self.tasks:
                 aids = [int(a) for a in (g.get('artifact_ids') or []) if int(a) >= 0]
-                if aid not in aids or (frame_idx - int(g.get('end', 0))) > lookback:
+                tid = int(g['tid'])
+                last_contact = self._track_contact_aids.get((tid, aid), -10**9)
+                if aid not in aids or (
+                    (frame_idx - int(g.get('end', 0))) > lookback
+                    and (frame_idx - last_contact) > lookback
+                ):
                     continue
                 if g.get('vlm_decision') == 'ANOMALY' and g.get('vlm_behavior') in ('touching', 'holding'):
                     g['promoted_behavior'] = 'stealing'
                     g['vlm_behavior'] = 'stealing'
-                    tid = int(g['tid'])
                     self._track_stealing_aids[tid].add(aid)
                     if isinstance(vlm_results, dict) and g.get('task_id') in vlm_results:
                         r = vlm_results[g['task_id']]
@@ -1340,8 +1413,26 @@ class OnlineInteraction:
         tid = int(task['tid'])
         aids = [int(a) for a in (task.get('artifact_ids') or []) if int(a) >= 0]
         deact_aid = None
+        is_missing = bool(task.get('missing'))
         with self._state_lock:
             g = next((t for t in self.tasks if t.get('task_id') == task.get('task_id')), None)
+            if is_missing and decision == 'ANOMALY' and behavior == 'touching' and len(aids) == 1:
+                aid = aids[0]
+                other_stealing = any(
+                    ot != tid and aid in sa
+                    for ot, sa in self._track_stealing_aids.items()
+                )
+                has_self_contact = (tid, aid) in self._track_contact_aids
+                has_other_contact = any(
+                    t_id == tid and a_id != aid
+                    for t_id, a_id in self._track_contact_aids
+                )
+                if other_stealing and not has_self_contact and has_other_contact:
+                    decision = 'NORMAL'
+                    behavior = 'normal'
+                    rec['label'] = 'normal'
+                    if isinstance(rec.get('parsed'), dict):
+                        rec['parsed']['label'] = 'normal'
             if decision == 'ANOMALY' and behavior in ('touching', 'holding') and any(a in self.removed_aids for a in aids):
                 behavior = 'stealing'
                 rec['label'] = 'stealing'
@@ -1491,10 +1582,39 @@ class OnlineInteraction:
         if not hits:
             return
         fps = max(float(self.fps or 25.0), 1e-3)
+        lookback = max(1, int(round(15.0 * fps)))
+        hits_by_aid = defaultdict(list)
+        for h in hits:
+            if not h.get('carry') and int(h['artifact_id']) >= 0:
+                hits_by_aid[int(h['artifact_id'])].append(h)
+        filtered_hits = []
+        for h in hits:
+            tid = int(h['track_id'])
+            aid = int(h['artifact_id'])
+            if not h.get('carry') and aid >= 0:
+                aid_hits = hits_by_aid[aid]
+                has_real_suspect = any(
+                    aid in sa for sa in self._track_stealing_aids.values()
+                ) or any(
+                    (i - self._track_contact_aids.get((int(ah['track_id']), aid), -10**9)) <= lookback
+                    or (ah.get('min_norm_dist') is not None and float(ah['min_norm_dist']) <= 0.35)
+                    for ah in aid_hits
+                )
+                self_recent_aid = (i - self._track_contact_aids.get((tid, aid), -10**9)) <= lookback
+                self_far = (h.get('min_norm_dist') is None or float(h['min_norm_dist']) > 0.35)
+                self_other_aid = any(
+                    t_id == tid and a_id != aid and (i - lf) <= lookback
+                    for (t_id, a_id), lf in self._track_contact_aids.items()
+                )
+                if has_real_suspect and not self_recent_aid and self_far and self_other_aid:
+                    continue
+            filtered_hits.append(h)
+        if not filtered_hits:
+            return
         max_win_frames = max(1, int(EXPORT['max_window_sec'] * fps))
         pre_frames = int(EXPORT['pre_sec'] * fps)
         art_by_id = getattr(self.ctx, 'artifact_by_id', None) or {}
-        for h in hits:
+        for h in filtered_hits:
             tid = int(h['track_id'])
             aid = int(h['artifact_id'])
             e = dict(
@@ -1666,6 +1786,9 @@ class OnlineInteraction:
             if s['state'] == 'CONTACT_LIKE':
                 per_pair[(s['track_id'], s['artifact_id'])].append(s)
         for pair, ss in per_pair.items():
+            self._track_contact_aids[(int(pair[0]), int(pair[1]))] = max(
+                self._track_contact_aids.get((int(pair[0]), int(pair[1])), -1), int(i)
+            )
             e = self.open_ev.get(pair)
             if e is None:
                 start = i    # CONTACT_LIKE bật sau state_hold_seconds -> lùi về chuỗi NEAR liền trước
@@ -1692,6 +1815,10 @@ class OnlineInteraction:
 
     def _close(self, e, force=False):
         e['hand'] = '+'.join(sorted(e.pop('_hands')))
+        self._track_contact_aids[(int(e['track_id']), int(e['artifact_id']))] = max(
+            self._track_contact_aids.get((int(e['track_id']), int(e['artifact_id'])), -1),
+            int(e['end_frame']),
+        )
         if not force and e['group'] is None and e['end_frame'] - e['start_frame'] + 1 < effective_event_min_frames():
             self._reject(e['start_frame'], e['track_id'], 'event_too_short')
             return

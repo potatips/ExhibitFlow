@@ -47,11 +47,15 @@ GPU_B = 'cuda:1' if N_GPU >= 2 else GPU_A              # riêng VLM; chỉ 1 GPU
 # ---------------- Model ----------------
 MODELS = dict(
     detector=dict(backend='yolox', device=GPU_A, conf=0.01, nms=0.7, fp16=True, fuse=True, gpu_preproc=True,
-                  exp=None, depth=0.33, width=0.5, num_classes=1, test_size=(608, 1088), ckpt='best_ckpt.pth',
+                  exp=None, depth=0.33, width=0.5, num_classes=1, test_size=(608, 1088), ckpt='best_ckpt_new.pth',
                   low_light_boost=dict(enabled=True, luma_thr=75.0, clip_limit=2.0, tile_grid=8)),
     tracker=dict(backend='bytetrack_dma_ltc', device=GPU_A, with_reid=True,
                  track_thresh=0.5, track_buffer=150, match_thresh=0.9,
-                 reid_model='osnet_x0_25', reid_ckpt='osnet_x0_25.pth', reid_weight=0.5, reid_thresh=0.6,
+                 # Đổi ReID mạnh hơn: chép weight MSMT17 vào GPU_server/weights/ rồi đổi 2 dòng dưới
+                 # (vd: reid_model='osnet_ain_x1_0', reid_ckpt='osnet_ain_x1_0_msmt17.pth' hoặc 'osnet_x1_0_msmt17.pth').
+                 # Không đặt reid_ckpt=None với osnet_x1_0 vì sẽ tải bản ImageNet yếu hơn bản MSMT17.
+                 reid_model='osnet_x0_25', reid_ckpt='osnet_x0_25.pth', reid_weight=0.5, reid_thresh=0.60,
+                 reid_hard_veto=0.50, reid_occ_veto=0.42, reid_step3_veto=0.42, reid_hsv_weight=0.25,
                  reid_occ_iou_thr=0.30, reid_recover_thresh=0.35, reid_recover_margin=0.06,
                  ltc_ckpt='ltc_motion_mot17.pth', ltc_min_history=10,
                  dma_ckpt='dma_gbm_mot17.gbm', min_box_area=100, max_aspect=1.6,
@@ -84,7 +88,7 @@ RT = dict(
         predicted_min_score=0.05,
         min_hits=3,
         min_box_area=600,
-        aspect_range=(0.2, 1.0),
+        aspect_range=(0.12, 1.0),
         min_valid_kpts=5,
         pose_min_valid_frac=0.5,
         pose_window=10,
@@ -132,8 +136,8 @@ RT = dict(
     ),
     missing_detect=dict(
         enabled=True,
-        check_sec=0.5,
-        sustain_sec=0.7,
+        check_sec=0.25,
+        sustain_sec=0.45,
         max_side=160,
         change_thr=0.35,
         edge_weight=0.5,
@@ -146,7 +150,7 @@ RT = dict(
         cooldown_sec=4.0,
         carry_detect=True,
         carry_change_thr=0.42,
-        carry_sustain_sec=0.8,
+        carry_sustain_sec=0.5,
         restore_thr=0.22,
         restore_sustain_sec=1.0,
         max_suspect_tids=3,
@@ -219,12 +223,13 @@ MANUAL_ARTIFACTS = {}
 SEG_REF_FRAMES = {}
 
 EXPORT = dict(pre_sec=1.0, post_sec=1.5, max_window_sec=10.0, n_sample_frames=5, missing_n_images=3, crop_pad=0.4, crop_out_long=768,
-              before_ref=True)
+              before_ref=True, small_art_crop_frac=0.025, small_art_upper_body_frac=0.62)
 MASK_REGIONS = [[0.855, 0.925, 0.995, 0.990]]
 VLM_IMAGE_SET = 'marked'
 
 BEFORE_NOTE = ('Image 1 is a reference taken BEFORE (exhibit intact). '
-               'If the exhibit visible in Image 1 is missing, moved or carried away in the later frames, answer stealing.\n')
+               'If the exhibit visible in Image 1 is missing, moved, tilted/peeled off the wall, '
+               'or carried away in the later frames, answer stealing (or holding if still being lifted off).\n')
 
 
 class _PromptTemplate(str):
@@ -244,9 +249,9 @@ A thin BLUE outline marks the ONE target exhibit to evaluate.
 3. Answer "touching" ONLY when ID {tid} is close enough to reach the wall and their hand/fingers clearly make physical contact with the blue-outlined exhibit (including leaning/reaching in to press on it). If unsure whether the hand touches the wall or is only gesturing in mid-air, prefer "normal" or "uncertain".
 Classify ONLY the red-box person's behavior toward the blue-outlined exhibit:
 - "normal": looking, walking, pointing, open-palm gesturing in mid-air, standing close without contact, or touching a different un-outlined painting
-- "touching": hand clearly makes physical contact with the blue-outlined exhibit, exhibit stays in place
-- "holding": person lifts / holds / moves the blue-outlined exhibit
-- "stealing": person takes the blue-outlined exhibit away, hides it (bag/clothes), or the exhibit is missing afterwards
+- "touching": hand clearly makes physical contact with the blue-outlined exhibit, exhibit stays flat and in place
+- "holding": person lifts, tilts, peels off the wall, holds, or moves the blue-outlined exhibit
+- "stealing": person detaches/removes the blue-outlined exhibit from the wall, carries it away, hides it (bag/clothes), or the exhibit is missing afterwards
 - "uncertain": view is occluded or too small to decide
 Answer JSON only:
 {{"label": "...", "confidence": 0.0, "contact_frames": [], "evidence": "<one sentence>"}}

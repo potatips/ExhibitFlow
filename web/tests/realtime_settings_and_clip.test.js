@@ -37,6 +37,7 @@ test("app.js wires realtime GPU preview, CLI-dependent VLM mode, and popup alert
   assert.match(js, /async wsUrl\(/);
   assert.match(js, /async function connectLiveWebSocket\(/);
   assert.match(js, /async function runRealtimePreview\(/);
+  assert.match(js, /\/api\/realtime\/preview\/jobs/);
   assert.match(js, /\/api\/realtime\/preview\/ws\?source=/);
   assert.match(js, /\/api\/realtime\/preview\/stream\?source=/);
   assert.match(js, /async function openAlertClipModal\(/);

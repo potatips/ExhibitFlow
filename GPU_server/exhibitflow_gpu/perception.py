@@ -436,13 +436,93 @@ def _pairwise_max_iou(tlbrs):
     return iou.max(axis=1).tolist()
 
 
+def _pairwise_max_ioa(tlbrs):
+    """Với mỗi box i, trả về tỷ lệ giao lớn nhất với box j != i chia cho diện tích của chính box i."""
+    a = np.asarray(tlbrs, np.float32).reshape(-1, 4)
+    n = len(a)
+    if n <= 1:
+        return [0.0] * n
+    x1 = np.maximum(a[:, 0:1], a[None, :, 0])
+    y1 = np.maximum(a[:, 1:2], a[None, :, 1])
+    x2 = np.minimum(a[:, 2:3], a[None, :, 2])
+    y2 = np.minimum(a[:, 3:4], a[None, :, 3])
+    inter = np.maximum(0.0, x2 - x1) * np.maximum(0.0, y2 - y1)
+    areas = np.maximum(1e-6, np.maximum(0.0, a[:, 2] - a[:, 0]) * np.maximum(0.0, a[:, 3] - a[:, 1]))
+    ioa = inter / areas[:, None]
+    np.fill_diagonal(ioa, 0.0)
+    return ioa.max(axis=1).tolist()
+
+
+def _suppress_nested_partial_dets(
+    arr,
+    high_thresh=0.5,
+    min_ioa=0.85,
+    min_x_iou=0.75,
+    max_top_diff_frac=0.12,
+    min_h_ratio=1.25,
+    score_margin=0.15,
+):
+    """Loại bỏ sub-box nửa thân trên nằm gọn trong box toàn thân cùng cột X và cùng đỉnh đầu."""
+    a = np.asarray(arr, np.float32).reshape(-1, 5)
+    n = len(a)
+    if n <= 1:
+        return a
+    x1, y1, x2, y2, sc = a[:, 0], a[:, 1], a[:, 2], a[:, 3], a[:, 4]
+    w = np.maximum(0.0, x2 - x1)
+    h = np.maximum(0.0, y2 - y1)
+    areas = np.maximum(1e-6, w * h)
+
+    ix1 = np.maximum(x1[:, None], x1[None, :])
+    iy1 = np.maximum(y1[:, None], y1[None, :])
+    ix2 = np.minimum(x2[:, None], x2[None, :])
+    iy2 = np.minimum(y2[:, None], y2[None, :])
+    inter_x = np.maximum(0.0, ix2 - ix1)
+    inter_y = np.maximum(0.0, iy2 - iy1)
+    inter = inter_x * inter_y
+
+    ioa = inter / areas[:, None]
+    union_x = np.maximum(1e-6, w[:, None] + w[None, :] - inter_x)
+    x_iou = inter_x / union_x
+    top_aligned = np.abs(y1[:, None] - y1[None, :]) <= (max_top_diff_frac * np.maximum(h[None, :], 1.0))
+    taller = h[None, :] >= (min_h_ratio * h[:, None])
+    confident_outer = (sc[None, :] >= high_thresh) & (sc[:, None] <= sc[None, :] + score_margin)
+
+    suppressed = taller & confident_outer & (ioa >= min_ioa) & (x_iou >= min_x_iou) & top_aligned
+    np.fill_diagonal(suppressed, False)
+    keep = ~suppressed.any(axis=1)
+    return a[keep]
+
+
+def _occluded_by_larger_mask(tlbrs, ioa_thr=0.45, min_area_ratio=1.15):
+    """True cho box i nếu có box j != i lớn hơn (>= min_area_ratio) che phủ >= ioa_thr diện tích box i."""
+    a = np.asarray(tlbrs, np.float32).reshape(-1, 4)
+    n = len(a)
+    if n <= 1:
+        return [False] * n
+    x1 = np.maximum(a[:, 0:1], a[None, :, 0])
+    y1 = np.maximum(a[:, 1:2], a[None, :, 1])
+    x2 = np.minimum(a[:, 2:3], a[None, :, 2])
+    y2 = np.minimum(a[:, 3:4], a[None, :, 3])
+    inter = np.maximum(0.0, x2 - x1) * np.maximum(0.0, y2 - y1)
+    areas = np.maximum(1e-6, np.maximum(0.0, a[:, 2] - a[:, 0]) * np.maximum(0.0, a[:, 3] - a[:, 1]))
+    ioa = inter / areas[:, None]
+    larger = areas[None, :] >= (min_area_ratio * areas[:, None])
+    hit = larger & (ioa >= ioa_thr)
+    np.fill_diagonal(hit, False)
+    return hit.any(axis=1).tolist()
+
+
 @register('tracker', 'bytetrack_dma_ltc')
 class ByteTrackDMALTC:
     """Tham số mặc định = `make track-video-full-torch` (tools/track_video_bench.py), tinh chỉnh giảm ID switch và giữ track dự đoán."""
 
     def __init__(self, device=GPU_A, with_reid=True, track_thresh=0.5, track_buffer=150, match_thresh=0.9,
-                 reid_model='osnet_x0_25', reid_ckpt='osnet_x0_25.pth', reid_weight=0.5, reid_thresh=0.6,
-                 reid_occ_iou_thr=0.30, reid_recover_thresh=0.35, reid_recover_margin=0.06,
+                 reid_model='osnet_x0_25', reid_ckpt='osnet_x0_25.pth', reid_weight=0.5, reid_thresh=0.45,
+                 reid_hard_veto=0.50, reid_occ_veto=0.42, reid_occ_crop_veto=0.55, reid_step3_veto=0.42,
+                 reid_hsv_weight=0.25, reid_occ_iou_thr=0.30, reid_occ_ioa_thr=0.45,
+                 reid_recover_thresh=0.35, reid_recover_margin=0.06,
+                 lost_vx_decay=0.80, lost_vy_decay=0.40,
+                 suppress_nested_partial=True, partial_crop_protect=True,
                  ltc_ckpt='ltc_motion_mot17.pth', ltc_min_history=10, dma_ckpt='dma_gbm_mot17.gbm',
                  min_box_area=100, max_aspect=1.6, keep_predicted_frames=8,
                  attach_min_iou=0.30, attach_stable_min_iou=0.15, attach_stable_frames=10,
@@ -467,6 +547,7 @@ class ByteTrackDMALTC:
             with_reid=with_reid, reid_device=device, reid_weight=reid_weight, reid_thresh=reid_thresh, reid_alpha=.9,
             reid_backend='deep', reid_model=reid_model,
             reid_model_path=str(reid_path) if with_reid and reid_path else '',
+            occ_freeze_iou=float(reid_occ_iou_thr), occ_freeze_ioa=float(reid_occ_ioa_thr),
             ml='gbm', ml_weights=str(resolve_weight(dma_ckpt, required=True)), dma_device=device,
             **(extra_args or {}))
         self.min_box_area, self.max_aspect = min_box_area, max_aspect
@@ -478,9 +559,19 @@ class ByteTrackDMALTC:
         self._track_state = {}
         self.tracker = None
         self.reid_stride = max(1, int(reid_stride))
+        self.reid_hard_veto = float(reid_hard_veto)
+        self.reid_occ_veto = float(reid_occ_veto)
+        self.reid_occ_crop_veto = float(reid_occ_crop_veto)
+        self.reid_step3_veto = float(reid_step3_veto)
+        self.reid_hsv_weight = float(reid_hsv_weight)
         self.reid_occ_iou_thr = float(reid_occ_iou_thr)
+        self.reid_occ_ioa_thr = float(reid_occ_ioa_thr)
         self.reid_recover_thresh = float(reid_recover_thresh)
         self.reid_recover_margin = float(reid_recover_margin)
+        self.lost_vx_decay = float(lost_vx_decay)
+        self.lost_vy_decay = float(lost_vy_decay)
+        self.suppress_nested_partial = bool(suppress_nested_partial)
+        self.partial_crop_protect = bool(partial_crop_protect)
         self._crop_scale = 1.0
         print(f"    ByteTrack-DMA-LTC | ReID {reid_model if with_reid else 'off'} ({self.args.reid_model_path or '-'}) | "
               f"DMA {self.args.ml_weights} | LTC min_history={ltc_min_history} | "
@@ -504,12 +595,13 @@ class ByteTrackDMALTC:
                 print(f'    CẢNH BÁO: {name} không được nạp trong BYTETracker')
 
     def _wrap_reid(self):
-        """Bỏ lần ReID thứ 2 (box điểm thấp, không dùng để ghép) và ReID ở frame 'yên tĩnh' (không mất track / người mới / chồng box)."""
+        """Bỏ ReID ở frame 'yên tĩnh' (không mất track / người mới / chồng box) nhưng giữ ReID cho Step 3 khi có track mất hoặc box gần nhau."""
         tr = self.tracker
         if not getattr(tr, 'with_reid', False) or getattr(tr, 'reid_extractor', None) is None:
             return
         orig = tr._extract_reid_features
         seen = [-1]
+        last_close = [False]
 
         def extract(frame, tlbrs):
             n = len(tlbrs)
@@ -517,11 +609,18 @@ class ByteTrackDMALTC:
                 return [None] * n
             fid = tr.frame_id
             if fid == seen[0]:
+                # Lần gọi thứ 2 trong cùng frame (dets_second cho Step 3): trích ReID khi có lost track hoặc box gần nhau
+                if bool(tr.lost_stracks) or last_close[0]:
+                    if self._crop_scale != 1.0:
+                        tlbrs = np.asarray(tlbrs, np.float32) * self._crop_scale
+                    return orig(frame, tlbrs)
                 return [None] * n
             seen[0] = fid
+            close_now = _has_close_boxes(tlbrs)
+            last_close[0] = bool(close_now)
             if self.reid_stride > 1:
                 n_active = sum(1 for t in tr.tracked_stracks if getattr(t, 'is_activated', False))
-                full = (fid % self.reid_stride == 1) or bool(tr.lost_stracks) or n != n_active or _has_close_boxes(tlbrs)
+                full = (fid % self.reid_stride == 1) or bool(tr.lost_stracks) or n != n_active or close_now
                 if not full:
                     return [None] * n
             if self._crop_scale != 1.0:
@@ -530,53 +629,260 @@ class ByteTrackDMALTC:
         tr._extract_reid_features = extract
 
     def _wrap_occlusion_reid(self):
-        """Đóng băng smooth_feat khi 2 người chồng box và khôi phục ID cũ cho track mất qua ReID."""
+        """Đóng băng smooth_feat + HSV khi chồng box, siết hard ReID/HSV veto Step 2 & Step 3, và khôi phục ID cũ cho track mất."""
         tr = self.tracker
         if tr is None or not getattr(tr, 'with_reid', False):
             return
         from yolox.tracker.basetrack import TrackState
+        try:
+            import yolox.tracker.byte_tracker as _bt_mod
+        except Exception:                               # noqa: BLE001
+            _bt_mod = None
 
         orig_update = tr.update
         occ_iou_thr = float(getattr(self, 'reid_occ_iou_thr', 0.30))
+        occ_ioa_thr = float(getattr(self, 'reid_occ_ioa_thr', 0.45))
         rec_thresh = float(getattr(self, 'reid_recover_thresh', 0.35))
         rec_margin = float(getattr(self, 'reid_recover_margin', 0.06))
+        hard_veto = float(getattr(self, 'reid_hard_veto', 0.50))
+        occ_veto = float(getattr(self, 'reid_occ_veto', 0.42))
+        occ_crop_veto = float(getattr(self, 'reid_occ_crop_veto', 0.55))
+        step3_veto = float(getattr(self, 'reid_step3_veto', 0.42))
+        w_hsv = float(getattr(self, 'reid_hsv_weight', 0.25))
+        vx_decay = float(getattr(self, 'lost_vx_decay', 0.80))
+        vy_decay = float(getattr(self, 'lost_vy_decay', 0.40))
+        active_frame = [None]
+
+        mp = getattr(tr, 'motion_predictor', None)
+        orig_refine = getattr(mp, 'refine', None)
+        if callable(orig_refine) and not getattr(orig_refine, '_ef_lost_damp', False):
+            def damped_refine(stracks, means, covariances):
+                kf_means = np.array(means, copy=True)
+                out_means, out_covs = orig_refine(stracks, means, covariances)
+                for i, st in enumerate(stracks):
+                    if getattr(st, 'state', None) != TrackState.Tracked:
+                        miss = int(getattr(st, 'missing_count', 0) or 0)
+                        scale = 0.0 if miss >= 4 else (0.5 ** max(1, miss))
+                        out_means[i, :4] = kf_means[i, :4] + scale * (out_means[i, :4] - kf_means[i, :4])
+                return out_means, out_covs
+            damped_refine._ef_lost_damp = True
+            mp.refine = damped_refine
+
+        def _det_hsv(frame, tlbr, crop_scale):
+            if frame is None or tlbr is None:
+                return None
+            box = np.asarray(tlbr, np.float32)
+            if crop_scale != 1.0:
+                box = box * crop_scale
+            return torso_hsv_histogram(frame, box)
+
+        def _combined_app_dist(track_emb, det_emb, track_hsv, det_hsv):
+            osnet_d = (1.0 - cosine_similarity(track_emb, det_emb)) if (track_emb is not None and det_emb is not None) else None
+            hsv_d = (1.0 - cosine_similarity(track_hsv, det_hsv)) if (track_hsv is not None and det_hsv is not None) else None
+            if osnet_d is not None and hsv_d is not None:
+                return (1.0 - w_hsv) * osnet_d + w_hsv * hsv_d
+            return osnet_d if osnet_d is not None else hsv_d
+
+        orig_fuse_reid = getattr(tr, '_fuse_reid', None)
+        if callable(orig_fuse_reid):
+            def wrapped_fuse_reid(iou_dists, tracks, detections):
+                fused = orig_fuse_reid(iou_dists, tracks, detections)
+                if fused is None or getattr(fused, 'size', 0) == 0 or not tracks or not detections:
+                    return fused
+                crop_scale = float(getattr(self, '_crop_scale', 1.0))
+                trk_close = _has_close_boxes([t.tlbr for t in tracks], pad_frac=0.10)
+                det_close = _has_close_boxes([d.tlbr for d in detections], pad_frac=0.10)
+                det_occ_larger = _occluded_by_larger_mask([d.tlbr for d in detections], ioa_thr=occ_ioa_thr, min_area_ratio=1.15)
+                fr = active_frame[0]
+                det_hsvs = [_det_hsv(fr, d.tlbr, crop_scale) for d in detections] if fr is not None else [None] * len(detections)
+                out = fused.copy()
+                for i, t in enumerate(tracks):
+                    is_lost = getattr(t, 'state', None) != TrackState.Tracked
+                    tlen = int(getattr(t, 'tracklet_len', 0) or 0)
+                    if is_lost or trk_close or det_close:
+                        veto = occ_veto
+                    elif tlen >= 3:
+                        veto = hard_veto
+                    else:
+                        continue
+                    t_emb = getattr(t, 'smooth_feat', None)
+                    t_hsv = getattr(t, '_ef_hsv_feat', None)
+                    for j, d in enumerate(detections):
+                        if det_occ_larger[j]:
+                            app_d = _combined_app_dist(t_emb, getattr(d, 'curr_feat', None), None, None)
+                            eff_veto = max(veto, occ_crop_veto) if float(iou_dists[i, j]) <= 0.55 else veto
+                        else:
+                            app_d = _combined_app_dist(t_emb, getattr(d, 'curr_feat', None), t_hsv, det_hsvs[j])
+                            eff_veto = veto
+                        if app_d is not None and app_d > eff_veto:
+                            out[i, j] = 1.0
+                return out
+            tr._fuse_reid = wrapped_fuse_reid
 
         def wrapped_update(output_results, img_info, img_size, frame=None):
+            active_frame[0] = frame
+            crop_scale = float(getattr(self, '_crop_scale', 1.0))
             prev_smooth = {}
             prev_feat_len = {}
+            prev_hsv = {}
+            prev_mean = {}
+            prev_tlbr = {}
+            prev_state = {}
             for t in list(getattr(tr, 'tracked_stracks', ())) + list(getattr(tr, 'lost_stracks', ())):
+                tid = int(t.track_id)
+                prev_state[tid] = getattr(t, 'state', None)
+                t_tlbr = getattr(t, 'tlbr', None)
+                if t_tlbr is not None:
+                    prev_tlbr[tid] = np.array(t_tlbr, dtype=np.float32, copy=True)
+                t_mean = getattr(t, 'mean', None)
+                if t_mean is not None:
+                    prev_mean[tid] = np.array(t_mean, dtype=np.float64, copy=True)
                 sf = getattr(t, 'smooth_feat', None)
                 if sf is not None:
-                    prev_smooth[int(t.track_id)] = np.array(sf, dtype=np.float32, copy=True)
-                    prev_feat_len[int(t.track_id)] = len(getattr(t, 'features', ()))
+                    prev_smooth[tid] = np.array(sf, dtype=np.float32, copy=True)
+                    prev_feat_len[tid] = len(getattr(t, 'features', ()))
+                hf = getattr(t, '_ef_hsv_feat', None)
+                if hf is not None:
+                    prev_hsv[tid] = np.array(hf, dtype=np.float32, copy=True)
 
-            online = orig_update(output_results, img_info, img_size, frame=frame)
+            for t in getattr(tr, 'lost_stracks', ()):
+                m = getattr(t, 'mean', None)
+                if m is not None and len(m) >= 8:
+                    m[4] *= vx_decay
+                    m[5] *= vy_decay
+                    m[6] = 0.0
+                    m[7] = 0.0
+
+            use_step3_gate = (
+                _bt_mod is not None
+                and hasattr(_bt_mod, 'matching')
+                and hasattr(_bt_mod.matching, 'iou_distance')
+                and getattr(tr, 'args', None) is not None
+            )
+            if use_step3_gate:
+                orig_iou = _bt_mod.matching.iou_distance
+                t_thresh = float(getattr(tr.args, 'track_thresh', 0.5))
+
+                def gated_iou_distance(a, b):
+                    dists = orig_iou(a, b)
+                    if len(a) > 0 and len(b) > 0 and all(
+                        getattr(d, 'track_id', 0) == 0 and float(getattr(d, 'score', 1.0)) < t_thresh
+                        for d in b
+                    ):
+                        fr = active_frame[0]
+                        det_hsvs = [_det_hsv(fr, d.tlbr, crop_scale) for d in b] if fr is not None else [None] * len(b)
+                        for i, t in enumerate(a):
+                            t_emb = getattr(t, 'smooth_feat', None)
+                            t_hsv = getattr(t, '_ef_hsv_feat', None)
+                            h_trk = max(float(t.tlwh[3]), 1e-6)
+                            for j, d in enumerate(b):
+                                h_ratio = float(d.tlwh[3]) / h_trk
+                                if h_ratio > 1.35 or h_ratio < 0.55:
+                                    dists[i, j] = 1.0
+                                    continue
+                                app_d = _combined_app_dist(t_emb, getattr(d, 'curr_feat', None), t_hsv, det_hsvs[j])
+                                if app_d is not None and app_d > step3_veto:
+                                    dists[i, j] = 1.0
+                    return dists
+
+                _bt_mod.matching.iou_distance = gated_iou_distance
+                try:
+                    online = orig_update(output_results, img_info, img_size, frame=frame)
+                finally:
+                    _bt_mod.matching.iou_distance = orig_iou
+            else:
+                online = orig_update(output_results, img_info, img_size, frame=frame)
+
             img_w = float(img_info[1]) if img_info is not None and len(img_info) >= 2 else 960.0
             fid = int(getattr(tr, 'frame_id', 0))
+
+            partial_collapsed_ids = set()
+            if getattr(self, 'partial_crop_protect', True) and tr.tracked_stracks:
+                n_trk = len(tr.tracked_stracks)
+                is_nearby = [False] * n_trk
+                if n_trk > 1:
+                    tb_arr = np.asarray([t.tlbr for t in tr.tracked_stracks], dtype=np.float32).reshape(-1, 4)
+                    tw = tb_arr[:, 2] - tb_arr[:, 0]
+                    th = tb_arr[:, 3] - tb_arr[:, 1]
+                    px1, py1 = tb_arr[:, 0] - 0.25 * tw, tb_arr[:, 1] - 0.25 * th
+                    px2, py2 = tb_arr[:, 2] + 0.25 * tw, tb_arr[:, 3] + 0.25 * th
+                    ox = np.minimum(px2[:, None], px2[None, :]) - np.maximum(px1[:, None], px1[None, :])
+                    oy = np.minimum(py2[:, None], py2[None, :]) - np.maximum(py1[:, None], py1[None, :])
+                    hit = (ox > 0) & (oy > 0)
+                    np.fill_diagonal(hit, False)
+                    is_nearby = hit.any(axis=1).tolist()
+                for idx_t, t in enumerate(tr.tracked_stracks):
+                    tid = int(t.track_id)
+                    m = getattr(t, 'mean', None)
+                    if m is None or getattr(t, 'frame_id', None) != fid or tid not in prev_mean:
+                        continue
+                    ref_h = getattr(t, '_ef_ref_h', None)
+                    p_tlbr = prev_tlbr[tid]
+                    p_y1, p_y2 = float(p_tlbr[1]), float(p_tlbr[3])
+                    p_h = max(p_y2 - p_y1, 1.0)
+                    c_tlbr = t.tlbr
+                    c_y1, c_y2 = float(c_tlbr[1]), float(c_tlbr[3])
+                    c_h = max(c_y2 - c_y1, 1.0)
+                    c_cx = 0.5 * (float(c_tlbr[0]) + float(c_tlbr[2]))
+                    if (
+                        ref_h is not None
+                        and (prev_state.get(tid) == TrackState.Lost or is_nearby[idx_t])
+                        and c_h < 0.72 * ref_h
+                        and abs(c_y1 - p_y1) <= 0.15 * ref_h
+                        and (p_y2 - c_y2) >= 0.20 * ref_h
+                    ):
+                        keep_h = max(c_h, 0.95 * p_h)
+                        m[0] = c_cx
+                        m[1] = c_y1 + 0.5 * keep_h
+                        m[2] = float(prev_mean[tid][2])
+                        m[3] = keep_h
+                        m[4] = 0.5 * float(prev_mean[tid][4]) + 0.5 * (c_cx - float(prev_mean[tid][0]))
+                        m[5] = 0.0
+                        m[6] = 0.0
+                        m[7] = 0.0
+                        partial_collapsed_ids.add(tid)
+                        mh = getattr(t, 'motion_history', None)
+                        if mh:
+                            mh[-1][:8] = m[:8]
+                    elif prev_state.get(tid) == TrackState.Lost:
+                        m[5] = float(np.clip(m[5], -0.05 * c_h, 0.05 * c_h))
+                        m[7] = float(np.clip(m[7], -0.05 * c_h, 0.05 * c_h))
 
             if fid > 1:
                 new_tracks = [
                     t for t in tr.tracked_stracks
-                    if getattr(t, 'start_frame', None) == fid and getattr(t, 'curr_feat', None) is not None
+                    if 0 <= (fid - int(getattr(t, 'start_frame', -999) or -999)) <= 2
+                    and getattr(t, 'curr_feat', None) is not None
                 ]
                 lost_pool = [lt for lt in tr.lost_stracks if getattr(lt, 'smooth_feat', None) is not None]
                 if new_tracks and lost_pool:
+                    trk_occ_map = {}
+                    if tr.tracked_stracks:
+                        occ_flags = _occluded_by_larger_mask(
+                            [t.tlbr for t in tr.tracked_stracks],
+                            ioa_thr=occ_ioa_thr,
+                            min_area_ratio=1.15,
+                        )
+                        trk_occ_map = {id(t): flag for t, flag in zip(tr.tracked_stracks, occ_flags)}
                     cands = []
                     for nt in new_tracks:
                         nx1, ny1, nx2, ny2 = nt.tlbr
                         ncx, ncy = 0.5 * (nx1 + nx2), 0.5 * (ny1 + ny2)
                         nh = max(float(ny2 - ny1), 1.0)
+                        nt_hsv = None if trk_occ_map.get(id(nt), False) else _det_hsv(frame, nt.tlbr, crop_scale)
                         plausible = []
                         for lt in lost_pool:
                             lx1, ly1, lx2, ly2 = lt.tlbr
                             lcx, lcy = 0.5 * (lx1 + lx2), 0.5 * (ly1 + ly2)
-                            lh = max(float(ly2 - ly1), 1.0)
+                            lh = max(float(ly2 - ly1), float(getattr(lt, '_ef_ref_h', 0.0) or 0.0), 1.0)
                             ratio = nh / lh
                             if ratio < 0.5 or ratio > 2.0:
                                 continue
                             if math.hypot(ncx - lcx, ncy - lcy) > max(2.5 * max(nh, lh), 0.35 * img_w):
                                 continue
-                            dist = 1.0 - cosine_similarity(lt.smooth_feat, nt.curr_feat)
+                            dist = _combined_app_dist(lt.smooth_feat, nt.curr_feat, getattr(lt, '_ef_hsv_feat', None), nt_hsv)
+                            if dist is None:
+                                continue
                             plausible.append((dist, lt))
                         if not plausible:
                             continue
@@ -608,15 +914,35 @@ class ByteTrackDMALTC:
                         online = [t for t in online if t is not nt] + [lt]
 
             if tr.tracked_stracks:
-                max_ious = _pairwise_max_iou([t.tlbr for t in tr.tracked_stracks])
-                for t, miou in zip(tr.tracked_stracks, max_ious):
+                tlbrs = [t.tlbr for t in tr.tracked_stracks]
+                max_ious = _pairwise_max_iou(tlbrs)
+                max_ioas = _pairwise_max_ioa(tlbrs)
+                for t, miou, mioa in zip(tr.tracked_stracks, max_ious, max_ioas):
                     tid = int(t.track_id)
-                    if miou >= occ_iou_thr and tid in prev_smooth:
-                        t.smooth_feat = prev_smooth[tid]
-                        feats_q = getattr(t, 'features', None)
-                        if feats_q is not None and tid in prev_feat_len:
-                            while len(feats_q) > prev_feat_len[tid]:
-                                feats_q.pop()
+                    if miou >= occ_iou_thr or mioa >= occ_ioa_thr or tid in partial_collapsed_ids:
+                        if tid in prev_smooth:
+                            t.smooth_feat = prev_smooth[tid]
+                            feats_q = getattr(t, 'features', None)
+                            if feats_q is not None and tid in prev_feat_len:
+                                while len(feats_q) > prev_feat_len[tid]:
+                                    feats_q.pop()
+                        if tid in prev_hsv:
+                            t._ef_hsv_feat = prev_hsv[tid]
+                    else:
+                        cur_h = max(float(t.tlbr[3] - t.tlbr[1]), 1.0)
+                        old_ref_h = getattr(t, '_ef_ref_h', None)
+                        t._ef_ref_h = cur_h if old_ref_h is None else (0.9 * float(old_ref_h) + 0.1 * cur_h)
+                        if frame is not None:
+                            cur_hsv = _det_hsv(frame, t.tlbr, crop_scale)
+                            if cur_hsv is not None:
+                                old_hsv = getattr(t, '_ef_hsv_feat', None)
+                                if old_hsv is None:
+                                    t._ef_hsv_feat = cur_hsv
+                                else:
+                                    blended = 0.85 * old_hsv + 0.15 * cur_hsv
+                                    bn = float(np.linalg.norm(blended))
+                                    if bn > 1e-6:
+                                        t._ef_hsv_feat = blended / bn
 
             return online
 
@@ -640,6 +966,8 @@ class ByteTrackDMALTC:
         self._crop_scale = img.shape[1] / float(fw)
         arr = np.array(dets, np.float32).reshape(-1, 5) if dets else np.empty((0, 5), np.float32)
         arr[:, :4] *= s
+        if getattr(self, 'suppress_nested_partial', True) and len(arr) > 1:
+            arr = _suppress_nested_partial_dets(arr, high_thresh=float(getattr(self.args, 'track_thresh', 0.5)))
         with _span('track.update'):                       # ReID + LTC + DMA + gán ID
             online = self.tracker.update(arr, (fh, fw), (fh, fw), frame=img)
         keep_pred = int(getattr(self, 'keep_predicted_frames', MODELS['tracker'].get('keep_predicted_frames', 8)))

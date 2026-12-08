@@ -642,3 +642,496 @@ def test_group1_and_group2_vlm_latency_optimizations(tmp_path: Path, monkeypatch
     assert seen_reqs[1]['max_tokens'] == 6
     assert ev.parse_response(txt_m)['label'] == 'stealing'
     assert smi_calls['n'] == 1
+
+
+def test_missing_detector_pose_tight_mask_avoids_bbox_corner_occlusion():
+    import exhibitflow_gpu.interaction as ei
+
+    sh, sw = 90, 160
+    sx, sy = 160 / 960.0, 90 / 540.0
+    # Painting at small coords (16, 15) -> (28, 30) (work coords: x=96..168, y=90..180)
+    mk_art = np.zeros((sh, sw), dtype=bool)
+    mk_art[15:30, 16:28] = True
+
+    # Person bbox covers x=90..360, y=60..480 (so bbox top-left corner overlaps painting!),
+    # while actual pose skeleton stands to the right (x=240..330)
+    kp = np.zeros((17, 2), dtype=np.float32)
+    kc = np.full(17, 0.9, dtype=np.float32)
+    kp[0] = [285, 95]
+    kp[5], kp[6] = [265, 145], [305, 145]
+    kp[7], kp[8] = [260, 210], [310, 210]
+    kp[9], kp[10] = [260, 260], [310, 260]
+    kp[11], kp[12] = [270, 275], [300, 275]
+    kp[13], kp[14] = [270, 365], [300, 365]
+    kp[15], kp[16] = [270, 455], [300, 455]
+
+    pm_pose = ei.MissingArtifactDetector._person_mask_small(
+        [{'id': 1, 'box': [90.0, 60.0, 360.0, 480.0], 'kp': kp, 'kc': kc}],
+        sh, sw, sx, sy,
+    )
+    occ_pose = float((mk_art & pm_pose).sum()) / float(mk_art.sum())
+    assert occ_pose == 0.0
+
+    # When pose torso directly overlaps painting -> occ > 0.25
+    kp_overlap = kp.copy()
+    kp_overlap[:, 0] -= 155.0
+    pm_overlap = ei.MissingArtifactDetector._person_mask_small(
+        [{'id': 1, 'box': [90.0, 60.0, 360.0, 480.0], 'kp': kp_overlap, 'kc': kc}],
+        sh, sw, sx, sy,
+    )
+    occ_overlap = float((mk_art & pm_overlap).sum()) / float(mk_art.sum())
+    assert occ_overlap > 0.25
+
+    # Missing pose -> falls back to full bbox rectangle
+    pm_nopose = ei.MissingArtifactDetector._person_mask_small(
+        [{'id': 1, 'box': [90.0, 60.0, 360.0, 480.0], 'kp': None, 'kc': None}],
+        sh, sw, sx, sy,
+    )
+    assert float((mk_art & pm_nopose).sum()) / float(mk_art.sum()) == 1.0
+
+
+def test_stealing_promotion_suppressed_repeat_and_bystander_filter(tmp_path: Path):
+    import exhibitflow_gpu.engine as ee
+    import exhibitflow_gpu.interaction as ei
+
+    submitted = []
+    ctx = types.SimpleNamespace(
+        dir=tmp_path / 'run',
+        exp='exp',
+        key='cam1',
+        Sst=1.0,
+        fps=10.0,
+        n=1000,
+        cur_scene=0,
+        last_frame=600,
+        store=types.SimpleNamespace(size=(320, 180), oldest=lambda: 0, get=lambda _f: _painting_frame()),
+        tracks={},
+        artifact_by_id={
+            8: {'id': 8, 'box': [100.0, 40.0, 140.0, 90.0]},
+            3: {'id': 3, 'box': [220.0, 40.0, 260.0, 90.0]},
+        },
+        art=types.SimpleNamespace(contours={8: [], 3: []}),
+        get_ref_frame=lambda _idx: (0, _painting_frame()),
+        board=ee.AlarmBoard(),
+        vlm=types.SimpleNamespace(results={}, async_export=False, submit=lambda t, _cb: submitted.append(t)),
+        on_vlm_result=lambda *a, **k: None,
+        d={'H': 180, 'W': 320},
+        scenes=[{'start': 0, 'ref_idx': 0, 'artifacts': [], 'masks': {}}],
+    )
+    inter = ei.OnlineInteraction(ctx)
+    inter.set_artifacts(
+        [
+            {'id': 8, 'box': [100.0, 40.0, 140.0, 90.0]},
+            {'id': 3, 'box': [220.0, 40.0, 260.0, 90.0]},
+        ],
+        {8: np.ones((180, 320), bool), 3: np.ones((180, 320), bool)},
+        ref_idx=0,
+        ref_frame=_painting_frame(),
+    )
+
+    # 1. Suppressed repeat-toucher (ID 13) whose first task ended >15s ago (frame 200 vs 600),
+    #    but whose _track_contact_aids shows ongoing contact at frame 580 -> still promotes to stealing!
+    g13 = {
+        'name': 'seg_000_id13_ex8_f180-200',
+        'task_id': 'exp/cam1/seg_000_id13_ex8_f180-200',
+        'tid': 13,
+        'artifact_ids': [8],
+        'start': 180,
+        'end': 200,
+        'peak': 190,
+        'window': [170, 215],
+        'missing': False,
+        'vlm_decision': 'ANOMALY',
+        'vlm_behavior': 'touching',
+        'vlm_conf': 0.9,
+    }
+    inter.tasks.append(g13)
+    inter._track_contact_aids[(13, 8)] = 580
+    inter._track_contact_aids[(10, 3)] = 590  # Bystander ID 10 is interacting with ex3
+
+    inter._promote_existing_to_stealing(8, frame_idx=600)
+    assert g13['promoted_behavior'] == 'stealing'
+    assert 8 in inter._track_stealing_aids[13]
+    assert ctx.board.flagged[13]['behavior'] == 'stealing'
+
+    # 2. Bystander ID 10 (interacting with ex3, far from ex8) is filtered out when missing_detector emits for ex8
+    inter.missing_detector.step = lambda *_a, **_k: [
+        {'track_id': 13, 'artifact_id': 8, 'start_frame': 590, 'end_frame': 600, 'peak_frame': 598, 'min_norm_dist': 0.2, 'score': 0.6, 'carry': False},
+        {'track_id': 10, 'artifact_id': 8, 'start_frame': 590, 'end_frame': 600, 'peak_frame': 598, 'min_norm_dist': 0.9, 'score': 0.6, 'carry': False},
+    ]
+    inter.missing_detector.consume_mask_updates = lambda: ([], [])
+    inter._update_missing_detect(600, [], work=_painting_frame())
+    assert [(h['tid'], h['artifact_ids']) for h in inter.pending] == [(13, [8])]
+
+    # 3. Even if a bystander missing task for ID 10 on ex8 reaches on_vlm_decision as 'touching', it is downgraded to 'normal'
+    g10_miss = {'task_id': 'exp/cam1/seg_miss_id10_ex8', 'tid': 10, 'artifact_ids': [8], 'missing': True}
+    inter.tasks.append(g10_miss)
+    rec10 = {'task_id': g10_miss['task_id'], 'label': 'touching', 'parsed': {'label': 'touching', 'confidence': 0.8}}
+    dec, beh = inter.on_vlm_decision({'task_id': g10_miss['task_id'], 'tid': 10, 'artifact_ids': [8], 'missing': True}, rec10, 'ANOMALY', 'touching')
+    assert dec == 'NORMAL' and beh == 'normal' and rec10['label'] == 'normal'
+
+
+def test_peak_samples_and_small_exhibit_upper_body_crop(tmp_path: Path):
+    import exhibitflow_gpu.interaction as ei
+
+    # 1. _select_peak_samples places >= 4/5 frames at/inside [c0, f_post]
+    store_frames = {fi: _painting_frame() for fi in range(0, 60)}
+    tracks = {
+        fi: [{'id': 1, 'box': [600.0, 200.0, 740.0, 620.0]}]
+        for fi in range(0, 60)
+    }
+    ctx = types.SimpleNamespace(
+        Sst=1.0,
+        fps=15.0,
+        store=types.SimpleNamespace(size=(1280, 720), oldest=lambda: 0, get=lambda f: store_frames.get(f)),
+        tracks=tracks,
+        artifact_by_id={
+            13: {'id': 13, 'box': [520.0, 210.0, 540.0, 250.0]},   # small wall painting
+            99: {'id': 99, 'box': [500.0, 520.0, 550.0, 590.0]},   # low floor/pedestal exhibit
+        },
+    )
+    g = {
+        'tid': 1,
+        'artifact_ids': [13],
+        'start': 10,
+        'end': 40,
+        'peak': 32,
+        'window': [5, 50],
+        'events': [{'contact_frames': [26, 28, 30, 32, 34, 36]}],
+        'missing': False,
+    }
+    samples = ei._select_peak_samples(ctx, g, 5, 50, n_seq=5)
+    assert len(samples) == 5
+    assert sum(1 for f in samples if f >= 26) >= 4
+
+    # 2. plan_crop zooms into upper body when small exhibit (<2.5% of full crop)
+    g['samples'] = samples
+    crop_zoom, _ = ei.plan_crop(g, ctx)
+    g_miss = dict(g, missing=True)
+    crop_full, _ = ei.plan_crop(g_miss, ctx)
+    assert (crop_zoom[2] - crop_zoom[0]) * (crop_zoom[3] - crop_zoom[1]) < (crop_full[2] - crop_full[0]) * (crop_full[3] - crop_full[1])
+    assert crop_zoom[3] < crop_full[3]
+
+    # Floor/pedestal exhibit below upper-body cutoff is NOT clipped
+    g_floor = dict(g, artifact_ids=[99], missing=False)
+    crop_floor, _ = ei.plan_crop(g_floor, ctx)
+    crop_floor_miss, _ = ei.plan_crop(dict(g_floor, missing=True), ctx)
+    assert crop_floor == crop_floor_miss
+
+
+def test_tracker_hard_reid_hsv_veto_step2_and_step3():
+    from yolox.tracker.basetrack import TrackState
+    import exhibitflow_gpu.perception as ep
+    from exhibitflow_gpu.perception import ByteTrackDMALTC
+
+    def _unit(idx, dim=16):
+        v = np.zeros(dim, dtype=np.float32)
+        v[idx] = 1.0
+        return v
+
+    f_a = _unit(0)
+    f_b = _unit(1)
+
+    class FakeTrack:
+        def __init__(self, tid, tlbr, smooth_feat, state=TrackState.Tracked, tlen=10):
+            self.track_id = tid
+            self.tlbr = np.asarray(tlbr, dtype=np.float32)
+            self.tlwh = np.array([tlbr[0], tlbr[1], tlbr[2] - tlbr[0], tlbr[3] - tlbr[1]], dtype=np.float32)
+            self.smooth_feat = smooth_feat
+            self.features = [smooth_feat]
+            self.state = state
+            self.tracklet_len = tlen
+            self.is_activated = True
+            self.start_frame = 1
+            self.frame_id = 10
+            self.score = 0.9
+
+    class FakeDet:
+        def __init__(self, tlbr, curr_feat, score=0.9):
+            self.track_id = 0
+            self.tlbr = np.asarray(tlbr, dtype=np.float32)
+            self.tlwh = np.array([tlbr[0], tlbr[1], tlbr[2] - tlbr[0], tlbr[3] - tlbr[1]], dtype=np.float32)
+            self.curr_feat = curr_feat
+            self.score = score
+
+    class FakeTracker:
+        def __init__(self):
+            self.with_reid = True
+            self.frame_id = 10
+            self.args = types.SimpleNamespace(track_thresh=0.5)
+            self.tracked_stracks = []
+            self.lost_stracks = []
+            self.step3_dists = None
+
+        def _fuse_reid(self, iou_dists, tracks, detections):
+            return iou_dists.copy()
+
+        def update(self, output_results, img_info, img_size, frame=None):
+            import yolox.tracker.byte_tracker as bt_mod
+            t_good = FakeTrack(1, [10, 10, 60, 160], f_a)
+            d_bad_low = FakeDet([10, 10, 60, 160], f_b, score=0.25)
+            d_good_low = FakeDet([10, 10, 60, 160], f_a, score=0.25)
+            self.step3_dists = bt_mod.matching.iou_distance([t_good], [d_bad_low, d_good_low])
+            return [t_good]
+
+    obj = object.__new__(ByteTrackDMALTC)
+    obj.tracker = FakeTracker()
+    obj._crop_scale = 1.0
+    obj.reid_occ_iou_thr = 0.30
+    obj.reid_recover_thresh = 0.35
+    obj.reid_recover_margin = 0.06
+    obj.reid_hard_veto = 0.50
+    obj.reid_occ_veto = 0.42
+    obj.reid_step3_veto = 0.42
+    obj.reid_hsv_weight = 0.25
+    obj._wrap_occlusion_reid()
+
+    # Step 2 _fuse_reid: high IoU (dist=0.05) with wrong appearance -> vetoed to 1.0; matching -> kept 0.05
+    t1 = FakeTrack(1, [10, 10, 60, 160], f_a)
+    d_bad = FakeDet([10, 10, 60, 160], f_b, score=0.9)
+    d_good = FakeDet([10, 10, 60, 160], f_a, score=0.9)
+    fused = obj.tracker._fuse_reid(np.array([[0.05, 0.05]], dtype=np.float32), [t1], [d_bad, d_good])
+    assert fused[0, 0] == 1.0
+    assert abs(fused[0, 1] - 0.05) < 1e-5
+
+    # Step 3 low-score iou_distance: wrong appearance -> vetoed to 1.0; matching -> kept < 0.1
+    obj.tracker.update(np.empty((0, 5)), (540, 960), (540, 960), frame=None)
+    assert obj.tracker.step3_dists[0, 0] == 1.0
+    assert obj.tracker.step3_dists[0, 1] < 0.1
+
+
+def test_suppress_nested_partial_dets():
+    from exhibitflow_gpu.perception import _suppress_nested_partial_dets
+
+    # Full-body box + nested upper-body sub-box (same X-span, aligned top edge) -> sub-box suppressed
+    dets = np.array([
+        [100.0, 120.0, 180.0, 411.0, 0.73],
+        [101.0, 121.0, 179.0, 286.0, 0.57],
+    ], dtype=np.float32)
+    kept = _suppress_nested_partial_dets(dets)
+    assert len(kept) == 1 and abs(kept[0, 3] - 411.0) < 1e-4
+
+    # Distinct overlapping people (different X-span and different head y1) -> both preserved
+    dets_two = np.array([
+        [100.0, 100.0, 220.0, 450.0, 0.90],
+        [140.0, 180.0, 210.0, 390.0, 0.75],
+    ], dtype=np.float32)
+    assert len(_suppress_nested_partial_dets(dets_two)) == 2
+
+    # High-confidence inner box inside weak outer box -> both preserved
+    dets_weak_outer = np.array([
+        [100.0, 120.0, 180.0, 411.0, 0.35],
+        [101.0, 121.0, 179.0, 286.0, 0.85],
+    ], dtype=np.float32)
+    assert len(_suppress_nested_partial_dets(dets_weak_outer)) == 2
+
+
+def test_lost_track_velocity_and_ltc_damping():
+    from yolox.tracker.basetrack import TrackState
+    from exhibitflow_gpu.perception import ByteTrackDMALTC
+
+    class FakeTrack:
+        def __init__(self, tid, tlbr, mean, state=TrackState.Lost, miss=5):
+            self.track_id = tid
+            self.tlbr = np.asarray(tlbr, dtype=np.float32)
+            self.tlwh = np.array([tlbr[0], tlbr[1], tlbr[2] - tlbr[0], tlbr[3] - tlbr[1]], dtype=np.float32)
+            self.mean = np.asarray(mean, dtype=np.float64)
+            self.state = state
+            self.missing_count = miss
+            self.smooth_feat = None
+            self.features = []
+            self._ef_hsv_feat = None
+            self.frame_id = 10
+            self.start_frame = 1
+
+    class FakeMotionPredictor:
+        def refine(self, stracks, means, covariances):
+            out = means.copy()
+            out[:, :4] += 10.0
+            return out, covariances
+
+    class FakeTracker:
+        def __init__(self, lt):
+            self.with_reid = True
+            self.frame_id = 10
+            self.args = types.SimpleNamespace(track_thresh=0.5)
+            self.tracked_stracks = []
+            self.lost_stracks = [lt]
+            self.motion_predictor = FakeMotionPredictor()
+
+        def _fuse_reid(self, iou_dists, tracks, detections):
+            return iou_dists.copy()
+
+        def update(self, output_results, img_info, img_size, frame=None):
+            self.frame_id += 1
+            return []
+
+    lt = FakeTrack(7, [100, 120, 160, 240], [130.0, 180.0, 0.5, 120.0, 2.0, -16.0, 0.01, -5.0],
+                   state=TrackState.Lost, miss=5)
+    obj = object.__new__(ByteTrackDMALTC)
+    obj.tracker = FakeTracker(lt)
+    obj._crop_scale = 1.0
+    obj.lost_vx_decay = 0.80
+    obj.lost_vy_decay = 0.40
+    obj._wrap_occlusion_reid()
+
+    obj.tracker.update(np.empty((0, 5)), (540, 960), (540, 960), frame=None)
+    assert abs(lt.mean[4] - 1.6) < 1e-6
+    assert abs(lt.mean[5] - (-6.4)) < 1e-6
+    assert lt.mean[6] == 0.0 and lt.mean[7] == 0.0
+
+    # LTC residual is zeroed for lost tracks with missing_count >= 4, and kept for Tracked
+    tr_ok = FakeTrack(8, [10, 10, 50, 110], [30.0, 60.0, 0.4, 100.0, 0.0, 0.0, 0.0, 0.0],
+                      state=TrackState.Tracked, miss=0)
+    means = np.stack([lt.mean[:8], tr_ok.mean[:8]])
+    covs = np.zeros((2, 8, 8), dtype=np.float64)
+    out_m, _ = obj.tracker.motion_predictor.refine([lt, tr_ok], means, covs)
+    assert np.allclose(out_m[0, :4], means[0, :4])
+    assert np.allclose(out_m[1, :4], means[1, :4] + 10.0)
+
+
+def test_partial_crop_height_collapse_protection():
+    from yolox.tracker.basetrack import TrackState
+    from exhibitflow_gpu.perception import ByteTrackDMALTC
+
+    class FakeTrack:
+        def __init__(self, tid, tlbr, mean, ref_h, state=TrackState.Tracked):
+            self.track_id = tid
+            self.tlbr = np.asarray(tlbr, dtype=np.float32)
+            self.tlwh = np.array([tlbr[0], tlbr[1], tlbr[2] - tlbr[0], tlbr[3] - tlbr[1]], dtype=np.float32)
+            self.mean = np.asarray(mean, dtype=np.float64)
+            self._ef_ref_h = ref_h
+            self.state = state
+            self.smooth_feat = None
+            self.features = []
+            self._ef_hsv_feat = None
+            self.motion_history = [self.mean.tolist() + [1.0, 0.0, 0.0, 0.9]]
+            self.frame_id = 10
+            self.start_frame = 1
+
+    class FakeTracker:
+        def __init__(self, tracks, next_state_fn):
+            self.with_reid = True
+            self.frame_id = 10
+            self.args = types.SimpleNamespace(track_thresh=0.5)
+            self.tracked_stracks = list(tracks)
+            self.lost_stracks = []
+            self._next_state_fn = next_state_fn
+
+        def _fuse_reid(self, iou_dists, tracks, detections):
+            return iou_dists.copy()
+
+        def update(self, output_results, img_info, img_size, frame=None):
+            self.frame_id += 1
+            self._next_state_fn(self.frame_id)
+            return self.tracked_stracks
+
+    # 1. Bottom-truncated head crop during occlusion -> height preserved, vy=0, vh=0
+    t_occ = FakeTrack(7, [100, 120, 200, 520], [150.0, 320.0, 0.25, 400.0, 1.0, 0.0, 0.0, 0.0], ref_h=400.0)
+    t_other = FakeTrack(9, [110, 130, 230, 550], [170.0, 340.0, 0.28, 420.0, 0.0, 0.0, 0.0, 0.0], ref_h=420.0)
+
+    def collapse_step(fid):
+        t_occ.frame_id = fid
+        t_occ.tlbr = np.array([102.0, 122.0, 182.0, 282.0], dtype=np.float32)
+        t_occ.mean = np.array([142.0, 202.0, 0.50, 160.0, -1.0, -15.0, 0.02, -25.0], dtype=np.float64)
+        t_occ.motion_history[-1][:8] = t_occ.mean[:8]
+
+    obj = object.__new__(ByteTrackDMALTC)
+    obj.tracker = FakeTracker([t_occ, t_other], collapse_step)
+    obj._crop_scale = 1.0
+    obj.partial_crop_protect = True
+    obj._wrap_occlusion_reid()
+    obj.tracker.update(np.empty((0, 5)), (540, 960), (540, 960), frame=None)
+    assert t_occ.mean[3] >= 380.0
+    assert t_occ.mean[5] == 0.0 and t_occ.mean[7] == 0.0
+
+    # 2. Crouching person (y1 drops, y2 stays fixed) -> NOT altered
+    t_crouch = FakeTrack(8, [100, 120, 200, 520], [150.0, 320.0, 0.25, 400.0, 0.0, 0.0, 0.0, 0.0], ref_h=400.0)
+    t_far = FakeTrack(10, [110, 130, 230, 550], [170.0, 340.0, 0.28, 420.0, 0.0, 0.0, 0.0, 0.0], ref_h=420.0)
+
+    def crouch_step(fid):
+        t_crouch.frame_id = fid
+        t_crouch.tlbr = np.array([100.0, 300.0, 200.0, 520.0], dtype=np.float32)
+        t_crouch.mean = np.array([150.0, 410.0, 0.45, 220.0, 0.0, 12.0, 0.0, -10.0], dtype=np.float64)
+
+    obj2 = object.__new__(ByteTrackDMALTC)
+    obj2.tracker = FakeTracker([t_crouch, t_far], crouch_step)
+    obj2._crop_scale = 1.0
+    obj2.partial_crop_protect = True
+    obj2._wrap_occlusion_reid()
+    obj2.tracker.update(np.empty((0, 5)), (540, 960), (540, 960), frame=None)
+    assert abs(t_crouch.mean[3] - 220.0) < 1e-6
+
+
+def test_occlusion_aware_veto_skips_contaminated_hsv():
+    from yolox.tracker.basetrack import TrackState
+    from exhibitflow_gpu.perception import ByteTrackDMALTC
+
+    f_a = np.zeros(16, dtype=np.float32)
+    f_a[0] = 1.0
+    # Slight OSNet drift under occlusion: cosine dist = 0.46 (> occ_veto 0.42, < occ_crop_veto 0.55)
+    f_occ = np.zeros(16, dtype=np.float32)
+    f_occ[0] = 0.54
+    f_occ[1] = float(np.sqrt(max(0.0, 1.0 - 0.54 * 0.54)))
+
+    class FakeTrack:
+        def __init__(self, tid, tlbr, smooth_feat, hsv):
+            self.track_id = tid
+            self.tlbr = np.asarray(tlbr, dtype=np.float32)
+            self.tlwh = np.array([tlbr[0], tlbr[1], tlbr[2] - tlbr[0], tlbr[3] - tlbr[1]], dtype=np.float32)
+            self.smooth_feat = smooth_feat
+            self._ef_hsv_feat = hsv
+            self.features = [smooth_feat]
+            self.state = TrackState.Tracked
+            self.tracklet_len = 10
+
+    class FakeDet:
+        def __init__(self, tlbr, curr_feat):
+            self.tlbr = np.asarray(tlbr, dtype=np.float32)
+            self.curr_feat = curr_feat
+
+    class FakeTracker:
+        with_reid = True
+        frame_id = 10
+        args = types.SimpleNamespace(track_thresh=0.5)
+        tracked_stracks = []
+        lost_stracks = []
+
+        def _fuse_reid(self, iou_dists, tracks, detections):
+            return iou_dists.copy()
+
+        def update(self, *a, **k):
+            return []
+
+    obj = object.__new__(ByteTrackDMALTC)
+    obj.tracker = FakeTracker()
+    obj._crop_scale = 1.0
+    obj.reid_occ_iou_thr = 0.30
+    obj.reid_occ_ioa_thr = 0.45
+    obj.reid_hard_veto = 0.50
+    obj.reid_occ_veto = 0.42
+    obj.reid_occ_crop_veto = 0.55
+    obj.reid_step3_veto = 0.42
+    obj.reid_hsv_weight = 0.25
+    obj._wrap_occlusion_reid()
+
+    # Build a synthetic frame where foreground box is bright blue and background box is black,
+    # except background box is mostly covered by foreground box -> contaminated HSV!
+    frame = np.zeros((200, 200, 3), dtype=np.uint8)
+    frame[20:180, 40:140] = (220, 40, 40)
+
+    # Track 7 (black clothes HSV) vs occluded detection d_small (inside d_large) with IoU >= 0.45
+    t7_hsv = np.zeros(16 * 6 * 4, dtype=np.float32)
+    t7_hsv[0] = 1.0
+    t7 = FakeTrack(7, [50, 30, 100, 120], f_a, t7_hsv)
+    d_large = FakeDet([40, 20, 140, 180], f_a)
+    d_small = FakeDet([50, 30, 100, 120], f_occ)
+
+    fused = obj.tracker._fuse_reid(
+        np.array([[0.90, 0.10]], dtype=np.float32),
+        [t7],
+        [d_large, d_small],
+    )
+    # Without active frame, d_small uses OSNet-only (0.46 <= occ_crop_veto 0.55) -> NOT vetoed (0.10)
+    assert abs(fused[0, 1] - 0.10) < 1e-5
+

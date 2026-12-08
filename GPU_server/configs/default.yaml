@@ -13,6 +13,9 @@ models:
     #   max_side: 768
     #   short_json: false
     #   max_new_tokens: 256
+  # tracker:                 # Tuỳ chọn nâng cấp ReID backbone (chép weight MSMT17 vào GPU_server/weights/):
+  #   reid_model: osnet_ain_x1_0          # hoặc osnet_x1_0
+  #   reid_ckpt: osnet_ain_x1_0_msmt17.pth # tránh đặt null với osnet_x1_0 (sẽ tải bản ImageNet yếu hơn)
 
 rt:
   pose_gate_norm_dist: 1.5   # chỉ chạy pose + hand cho người cách hiện vật <= 1.5 x chiều cao người (null = mọi người)

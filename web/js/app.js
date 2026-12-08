@@ -880,7 +880,7 @@ function drawRealMap(c,t){
   drawScenePeople(b.x,EFPlay.sceneAt(m.tracks,m.events,m.t),b.X,b.Y,'#111214',true)}
 const mapOnHold=()=>S.running&&((!LIVE&&S.mode==='batch'&&!camMode())||(LIVE&&!LIVE.hasFrame)||(LIVE&&LIVE.preview));
 function drawMapHold(c){const {x,w,h}=fit(c);if(w<30||h<30)return false;x.clearRect(0,0,w,h);x.fillStyle='#F7F8F6';x.fillRect(0,0,w,h);
-  drawCanvasNotice(x,w,h,(LIVE&&LIVE.preview)?'GPU Off — connection preview only':'Processing video…');MAP.shown=0;MAP.unit='people';setMapInfo('');return false}
+  drawCanvasNotice(x,w,h,(LIVE&&LIVE.preview)?'GPU Off — recording camera video (no AI analysis)':'Processing video…');MAP.shown=0;MAP.unit='people';setMapInfo('');return false}
 function drawMapPanel(t,c=$('#map')){   // true nếu đã vẽ map thật; false thì vẽ khung giữ chỗ như cũ
   if(mapOnHold())return drawMapHold(c);
   if(typeof SITEDATA!=='undefined'&&SITEDATA){drawSiteMap(c,t);return true}
@@ -1259,23 +1259,38 @@ async function streamMjpegViaFetch(url,img,isAlive,onFrame,signal){
 }
 async function runRealtimePreview(src,cam){
   const name=cam?camChoice().name:src;
-  prepareLiveView(name);
-  LIVE={id:'preview',preview:true,after:0,meta:null,banner:{text:'● PREVIEW · GPU OFF',cls:'grn',until:Infinity},hasFrame:false};
-  const mine=LIVE;
   resetMap();
-  setStatus('Preview: connecting');
-  logLine('Realtime preview (GPU Off): connecting to stream to check stability…');
+  setStatus('Camera: starting');
+  logLine('Realtime (GPU Off): connecting to camera and starting video recording…');
+  const startRes=await(await API.f('/api/realtime/preview/jobs',{
+    method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({source:src,name})
+  })).json();
+  const id=startRes.job_id;
+  S.jobId=id;
+  if(S.cancel){await API.cancel(id);hideLive();return stopped()}
+  if(typeof loadJobs==='function')loadJobs();
+
+  prepareLiveView(name);
+  LIVE={id,preview:true,after:0,meta:null,banner:{text:'● REC · GPU OFF',cls:'grn',until:Infinity},hasFrame:false};
+  const mine=LIVE;
   const img=$('#liveimg');
-  let gotFrame=false,streamErr=false,errDetail='',fallbackActive=false;
+  let gotFrame=false,firstFrameAt=0,streamErr=false,errDetail='',fallbackActive=false;
   const ac=new AbortController();
   const markConnected=()=>{
     if(LIVE!==mine)return;
-    if(!gotFrame)logLine('Camera stream connected (GPU Off — connection check only).');
+    if(!gotFrame){
+      firstFrameAt=Date.now();
+      logLine('Camera stream connected (GPU Off — recording video without GPU).');
+    }
     gotFrame=true;mine.hasFrame=true;
-    setStatus('Preview · LIVE (GPU Off)');
+    setStatus('Recording · LIVE (GPU Off)');
   };
-  const previewUrl=await API.mediaUrl(`/api/realtime/preview/stream?source=${encodeURIComponent(src)}`);
-  if(S.cancel||LIVE!==mine){hideLive();return stopped()}
+  const previewUrl=await API.mediaUrl(`/api/realtime/preview/stream?source=${encodeURIComponent(src)}&job_id=${encodeURIComponent(id)}`);
+  if(S.cancel||LIVE!==mine){
+    await API.cancel(id);hideLive();return stopped();
+  }
   const startMjpegFallback=()=>{
     if(S.cancel||LIVE!==mine||fallbackActive)return;
     fallbackActive=true;
@@ -1297,7 +1312,7 @@ async function runRealtimePreview(src,cam){
     };
     img.src=previewUrl;
   };
-  const wsCloser=await connectLiveWebSocket(`/api/realtime/preview/ws?source=${encodeURIComponent(src)}`,img,{
+  const wsCloser=await connectLiveWebSocket(`/api/realtime/preview/ws?source=${encodeURIComponent(src)}&job_id=${encodeURIComponent(id)}`,img,{
     isAlive:()=>!S.cancel&&LIVE===mine,
     onFrame:markConnected,
     onServerError:(msg)=>{if(!S.cancel&&LIVE===mine){errDetail='Camera preview failed: '+msg;streamErr=true}},
@@ -1305,32 +1320,83 @@ async function runRealtimePreview(src,cam){
     onDisconnect:()=>{if(!S.cancel&&LIVE===mine){errDetail='Camera preview stream disconnected.';streamErr=true}}
   });
   if(wsCloser)mine._wsClose=wsCloser;
-  if(S.cancel||LIVE!==mine){if(wsCloser)wsCloser();hideLive();return stopped()}
+  if(S.cancel||LIVE!==mine){if(wsCloser)wsCloser();await API.cancel(id);hideLive();return stopped()}
   const startedAt=Date.now();
+  let finalized=false;
   try{
     while(!S.cancel&&!streamErr&&LIVE===mine){
-      if(!gotFrame&&!fallbackActive&&Date.now()-startedAt>30000){
+      if(gotFrame&&firstFrameAt){
+        S.t=(Date.now()-firstFrameAt)/1000;
+        if(S.t>D)D=Math.ceil(S.t);
+      }else if(!gotFrame&&!fallbackActive&&Date.now()-startedAt>30000){
         errDetail='Timed out waiting for camera preview frames. Check RTSP URL and camera reachability.';
         streamErr=true;break;
       }
       await sleep(200);
     }
-    if(S.cancel){ac.abort();if(mine._wsClose)mine._wsClose();hideLive();return stopped()}
-    if(streamErr){throw EFErr.userError(errDetail||(gotFrame?'Camera preview stream disconnected.':'Could not open camera preview stream. Check the RTSP URL and camera reachability.'))}
+    if(mine._wsClose){mine._wsClose();mine._wsClose=null}
+    ac.abort();
+
+    if(S.cancel||(streamErr&&gotFrame)){
+      const wasDisconnect=streamErr&&gotFrame&&!S.cancel;
+      S.cancel=false;
+      setStatus('Finalizing…');
+      logLine(wasDisconnect?'Camera stream disconnected; saving recorded video…':'Stopping camera and saving recorded video…');
+      await API.finish(id);
+      let j=null;
+      for(;;){
+        if(S.cancel){
+          await API.cancel(id);
+          hideLive();
+          if(typeof loadJobs==='function')loadJobs();
+          return stopped();
+        }
+        try{j=await API.job(id)}catch{}
+        if(j&&(j.status==='done'||j.status==='error'||j.status==='cancelled'))break;
+        await sleep(300);
+      }
+      if(j.status==='error')throw new Error(j.error||'Failed to save recorded video');
+      if(j.status==='cancelled'){hideLive();if(typeof loadJobs==='function')loadJobs();return stopped()}
+      const res=await API.result(id);
+      const videoURL=await API.mediaUrl(`/api/jobs/${id}/video`);
+      S.progress=100;
+      const dataObj=fromResult(res);
+      dataObj.isRealtime=true;
+      loadData(dataObj,videoURL,{liveVideo:false,name});
+      setStatus('Completed');
+      logLine('Recording saved (GPU Off). Ready to replay.');
+      finalized=true;
+      if(typeof loadJobs==='function')loadJobs();
+      return;
+    }
+
+    if(streamErr){
+      await API.cancel(id);
+      throw EFErr.userError(errDetail||'Could not open camera preview stream. Check the RTSP URL and camera reachability.');
+    }
   }finally{
     if(mine._wsClose)mine._wsClose();
     ac.abort();
-    if(LIVE===mine)hideLive();
+    if(!finalized&&LIVE===mine)hideLive();
   }
 }
 async function runDemoPreview(cam){
   const name=cam?camChoice().name:'Camera Preview';
   prepareLiveView(name);
-  LIVE={id:'preview-demo',preview:true,after:0,meta:null,banner:{text:'● PREVIEW · GPU OFF',cls:'grn',until:Infinity},hasFrame:true};
-  setStatus('Preview · LIVE (GPU Off)');
-  logLine('Demo preview (GPU Off): showing simulated camera feed without GPU processing.');
+  LIVE={id:'preview-demo',preview:true,after:0,meta:null,banner:{text:'● REC · GPU OFF',cls:'grn',until:Infinity},hasFrame:true};
+  setStatus('Recording · LIVE (GPU Off)');
+  logLine('Demo recording (GPU Off): showing simulated camera feed without GPU processing.');
   const c=document.createElement('canvas');c.width=640;c.height=360;
   const ctx=c.getContext('2d');
+  let recorder=null;const chunks=[];
+  if(typeof c.captureStream==='function'&&typeof MediaRecorder!=='undefined'){
+    try{
+      recorder=new MediaRecorder(c.captureStream(5));
+      recorder.ondataavailable=e=>{if(e.data&&e.data.size)chunks.push(e.data)};
+      recorder.start(250);
+    }catch{recorder=null}
+  }
+  const startedAt=Date.now();
   let f=0;
   try{
     while(!S.cancel){
@@ -1338,12 +1404,30 @@ async function runDemoPreview(cam){
       ctx.fillStyle='#2b3440';ctx.fillRect(0,220,640,140);
       ctx.fillStyle='#3b82f6';ctx.fillRect(150,140,70,110);ctx.fillRect(360,150,70,100);
       ctx.fillStyle='#e5e7eb';ctx.font='600 14px '+UI_FONT;
-      ctx.fillText(`RTSP PREVIEW (GPU OFF) · ${name} · #${++f}`,18,28);
+      ctx.fillText(`CAMERA RECORD (GPU OFF) · ${name} · #${++f}`,18,28);
       $('#liveimg').src=c.toDataURL('image/jpeg',0.75);
+      S.t=(Date.now()-startedAt)/1000;
       await sleep(200);
     }
+    if(recorder&&recorder.state!=='inactive'){
+      const blob=await new Promise(resolve=>{
+        recorder.onstop=()=>resolve(new Blob(chunks,{type:recorder.mimeType||'video/webm'}));
+        recorder.stop();
+      });
+      if(blob.size>0){
+        const dur=Math.max(1,(Date.now()-startedAt)/1000);
+        const blobUrl=URL.createObjectURL(blob);
+        loadData({real:true,raw:null,meta:{sequence_id:'demo-rec',camera_id:name,duration:dur,fps:5,width:640,height:360,nw:640},arts:[],tracks:[],events:[]},blobUrl,{liveVideo:false,name});
+        setStatus('Completed (demo recording)');
+        logLine('Demo recording saved in browser memory for replay.');
+        return;
+      }
+    }
     return stopped();
-  }finally{hideLive()}
+  }finally{
+    if(recorder&&recorder.state!=='inactive'){try{recorder.stop()}catch{}}
+    if(LIVE&&LIVE.id==='preview-demo')hideLive();
+  }
 }
 async function runRealtime(src,cam){
   const pipelineMode=effectiveRealtimeMode();
@@ -2573,7 +2657,7 @@ function renderRealtimeSettingsUI(){
   }
   if(tag){
     const cli=API._gpuCliMode||'full';
-    if(!S.rtGpu)tag.textContent='Preview only (GPU Off)';
+    if(!S.rtGpu)tag.textContent='Record only (GPU Off)';
     else if(S.rtVlm)tag.textContent='full (Tracking + Seg + VLM)';
     else tag.textContent=cli==='tracking'?'tracking (CLI: tracking)':`tracking_seg (CLI: ${cli})`;
   }
@@ -2583,7 +2667,7 @@ if($('#rtGpuBtn'))$('#rtGpuBtn').onclick=()=>{
   try{localStorage.setItem('ef_rt_gpu',S.rtGpu?'1':'0')}catch{}
   renderRealtimeSettingsUI();
   applySourceUI();
-  logLine('Realtime GPU processing: '+(S.rtGpu?'On':'Off (preview only)'));
+  logLine('Realtime GPU processing: '+(S.rtGpu?'On':'Off (record only)'));
 };
 if($('#rtVlmBtn'))$('#rtVlmBtn').onclick=()=>{
   S.rtVlm=!S.rtVlm;
@@ -2627,8 +2711,8 @@ function renderCams(){
 function applySourceUI(){
   const rt=S.mode==='rt',cam=camMode();
   $('#srcFile').hidden=cam;$('#srcCam').hidden=!cam;$('#camUrl').hidden=!(cam&&$('#camSel').value==='__url');
-  $('#runBtn').textContent=rt?(S.rtGpu?'Start':'Preview'):'Analyze';
-  $('#vtitle').textContent=cam?`Live camera: ${camChoice().name}${S.rtGpu?'':' (Preview · GPU Off)'}`:'Analysis'}
+  $('#runBtn').textContent=rt?(S.rtGpu?'Start':'Record'):'Analyze';
+  $('#vtitle').textContent=cam?`Live camera: ${camChoice().name}${S.rtGpu?'':' (Record · GPU Off)'}`:'Analysis'}
 $('#camSel').onchange=applySourceUI;
 $('#camAdd').onclick=()=>{const name=$('#camName').value.trim(),url=$('#camAddUrl').value.trim();if(!name)return;CAMS.push({name,url});saveCams();$('#camName').value='';$('#camAddUrl').value='';renderCams()};
 $('#camList').onclick=e=>{const b=e.target.closest('[data-del]');if(!b)return;CAMS.splice(+b.dataset.del,1);saveCams();renderCams()};
