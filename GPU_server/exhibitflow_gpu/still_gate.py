@@ -36,29 +36,73 @@ def _track(tl, tid):
     return out
 
 
-def still_from(tl, tid, f0, f1, speed=None):
-    """Khung đầu tiên trong [f0, f1] bắt đầu một đoạn đứng yên đủ lâu. None: không lúc nào đứng yên. -1: thiếu dữ liệu để kết luận."""
-    fps = float(tl.get('fps') or 25.0)
-    tr = _track(tl, tid)
+def _track_from_tracks(tracks_by_frame, tid):
+    """{khung: (x chân, y chân, chiều cao)} theo điểm ảnh từ ctx.tracks."""
+    out = {}
+    for f, recs in (tracks_by_frame or {}).items():
+        for rec in recs or ():
+            if int(rec['id']) == tid and rec.get('box') is not None:
+                x1, y1, x2, y2 = rec['box']
+                out[int(f)] = ((float(x1) + float(x2)) / 2.0, float(y2), max(float(y2) - float(y1), 1.0))
+                break
+    return out
+
+
+def _still_from_series(tr, fps, f0, f1, speed=None):
+    """Khung đầu tiên trong [f0, f1] bắt đầu một đoạn đứng yên đủ lâu. None: không đứng yên. -1: thiếu dữ liệu."""
+    fps = float(fps or 25.0)
     half, need = int(WINDOW_S * fps / 2), max(1, int(MIN_STILL_S * fps))
     speed = max_speed() if speed is None else speed
-    run, known = None, 0
-    for f in range(f0, f1 + 1):
+
+    def _is_still_at(f):
         near = [k for k in range(f - half, f + half + 1) if k in tr]
         if len(near) <= half:
-            run = None
-            continue
-        known += 1
+            return None
         a, b = near[0], near[-1]
         h = sorted(tr[k][2] for k in near)[len(near) // 2] or 1.0
         v = ((tr[b][0] - tr[a][0]) ** 2 + (tr[b][1] - tr[a][1]) ** 2) ** .5 / h / (max(1, b - a) / fps)
-        if v > speed:
+        return v <= speed
+
+    run, known = None, 0
+    for f in range(f0, f1 + 1):
+        ok = _is_still_at(f)
+        if ok is None:
+            run = None
+            continue
+        known += 1
+        if not ok:
             run = None
             continue
         run = f if run is None else run
         if f - run + 1 >= need:
             return run
+
+    if (f1 - f0 + 1) < need:
+        if known == 0:
+            return -1
+        run2 = None
+        for f in range(f0 - need + 1, f1 + need):
+            ok = _is_still_at(f)
+            if ok is not True:
+                run2 = None
+                continue
+            run2 = f if run2 is None else run2
+            if f - run2 + 1 >= need and run2 <= f1 and f >= f0:
+                return max(f0, run2)
+        return None if known >= max(1, (f1 - f0 + 1) // 2) else -1
+
     return None if known >= need else -1
+
+
+def still_from(tl, tid, f0, f1, speed=None):
+    """Khung đầu tiên trong [f0, f1] bắt đầu một đoạn đứng yên đủ lâu. None: không lúc nào đứng yên. -1: thiếu dữ liệu để kết luận."""
+    fps = float(tl.get('fps') or 25.0)
+    return _still_from_series(_track(tl, tid), fps, f0, f1, speed=speed)
+
+
+def still_from_tracks(tracks_by_frame, fps, tid, f0, f1, speed=None):
+    """Phiên bản chạy trực tiếp trên ctx.tracks (toạ độ điểm ảnh) cho luồng live."""
+    return _still_from_series(_track_from_tracks(tracks_by_frame, int(tid)), fps, f0, f1, speed=speed)
 
 
 def apply(res, tl):

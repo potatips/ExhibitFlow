@@ -69,3 +69,70 @@ def test_syncs_vlm_tasks_and_track_summary_on_full_downgrade():
     assert new2['vlm_tasks'][0]['decision'] == 'ANOMALY'
     assert new2['vlm_tasks'][0]['label'] == 'touching'
     assert new2['track_summary']['3']['behavior'] == 'touching'
+
+
+def test_short_span_walking_downgrades_and_short_span_standing_still_keeps_anomaly():
+    # Short 5-frame span while walking (WALK_THEN_STAND) must NOT be skipped (-1); must downgrade to CANDIDATE
+    res_walk, tl_walk = data(WALK_THEN_STAND, [(10, 14)])
+    new_walk, ntl_walk = sg.apply(res_walk, tl_walk)
+    assert [e['decision'] for e in new_walk['events']] == ['CANDIDATE']
+    assert new_walk['alerts'] == [] and ntl_walk['alerts'] == []
+
+    # Short 5-frame span while genuinely standing still inside a longer still window must stay ANOMALY
+    res_still, tl_still = data([500] * 60, [(20, 24)])
+    new_still, ntl_still = sg.apply(res_still, tl_still)
+    assert [e['decision'] for e in new_still['events']] == ['ANOMALY']
+    assert len(new_still['alerts']) == 1 and len(ntl_still['alerts']) == 1
+
+    # still_from_tracks on pixel-space ctx.tracks must match still_from behavior
+    tracks_walk = {f: [{'id': 3, 'box': [x - 20.0, 100.0, x + 20.0, 200.0]}] for f, x in enumerate(WALK_THEN_STAND)}
+    assert sg.still_from_tracks(tracks_walk, FPS, 3, 10, 14) is None
+    tracks_still = {f: [{'id': 3, 'box': [480.0, 100.0, 520.0, 200.0]}] for f in range(60)}
+    assert sg.still_from_tracks(tracks_still, FPS, 3, 20, 24) == 20
+
+
+def test_online_still_gate_prevents_live_board_alarm_when_walking():
+    import threading
+    from types import SimpleNamespace
+    from exhibitflow_gpu.engine import VideoRun
+
+    class DummyBoard:
+        def __init__(self):
+            self.alarms = []
+
+        def add(self, item):
+            self.alarms.append(item)
+
+    def make_vr(xs):
+        vr = VideoRun.__new__(VideoRun)
+        vr.fps = FPS
+        vr.last_frame = len(xs) - 1
+        vr.tracks = {f: [{'id': 3, 'box': [x - 20.0, 100.0, x + 20.0, 200.0]}] for f, x in enumerate(xs)}
+        vr.pending_clips = {}
+        vr.pending_clips_lock = threading.Lock()
+        vr.board = DummyBoard()
+        vr.rt = {}
+        vr.inter = SimpleNamespace(
+            tasks=[{
+                'task_id': 't1',
+                'tid': 3,
+                'artifact_ids': [1],
+                'window': [5, 25],
+                'samples': [10, 12, 14],
+                'events': [{'start_frame': 10, 'end_frame': 16, 'contact_frames': [10, 12, 14]}],
+            }]
+        )
+        return vr
+
+    task = {'task_id': 't1', 'tid': 3, 'segment': 'seg_000'}
+    rec_walk = {'status': 'ok', 'label': 'touching', 'parsed': {'label': 'touching', 'confidence': 0.9, 'contact_frames': [1, 2, 3]}, 't_done': 1.0}
+    vr_walk = make_vr(WALK_THEN_STAND)
+    VideoRun.on_vlm_result(vr_walk, task, rec_walk)
+    assert rec_walk['decision'] == 'CANDIDATE'
+    assert vr_walk.board.alarms == []
+
+    rec_still = {'status': 'ok', 'label': 'touching', 'parsed': {'label': 'touching', 'confidence': 0.9, 'contact_frames': [1, 2, 3]}, 't_done': 1.0}
+    vr_still = make_vr([500] * 60)
+    VideoRun.on_vlm_result(vr_still, task, rec_still)
+    assert rec_still['decision'] == 'ANOMALY'
+    assert len(vr_still.board.alarms) == 1

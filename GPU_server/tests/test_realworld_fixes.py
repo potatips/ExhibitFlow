@@ -1571,4 +1571,84 @@ def test_plan_crop_includes_outstretched_hands_and_peak_samples_spread(tmp_path:
     assert sum(1 for f in samples if f >= 20) >= 3
 
 
+def test_occluded_head_shoulders_recovery_and_suppress_predicted_overlap():
+    import numpy as np
+    from exhibitflow_gpu import perception as ep
+    from yolox.tracker.basetrack import TrackState
+
+    # 1. _suppress_overlapping_predicted hides overlapping predicted ghost boxes while keeping non-overlapping ones
+    recs = [
+        {'id': 1, 'box': [100.0, 50.0, 300.0, 450.0], 'predicted': False},
+        {'id': 2, 'box': [120.0, 60.0, 280.0, 430.0], 'predicted': True},   # overlaps ID 1 -> hidden
+        {'id': 9, 'box': [600.0, 50.0, 720.0, 400.0], 'predicted': True},   # no overlap -> kept
+    ]
+    filtered = ep._suppress_overlapping_predicted(recs)
+    assert [r['id'] for r in filtered] == [1, 9]
+
+    # 2. Occluded head+shoulders lost-track recovery (poisoned tlbr h=608 vs _ef_ref_h=322, shirt in lower crop)
+    img = np.zeros((720, 1280, 3), dtype=np.uint8)
+    # Shirt patch: dark black in upper & lower area of ID 2 before occlusion, and in lower half (56%-86%) of nt head+shoulders box
+    img[160:320, 530:665] = (15, 15, 15)
+    img[180:300, 625:745] = (18, 18, 18)  # lower half of nt [625, 90, 745, 320]
+    img[90:180, 625:745] = (230, 230, 230)  # bright wall/face in upper half of nt
+
+    lt_up, lt_low = ep.body_part_hsv_histograms(img, [530, 67, 665, 389])
+    lt_emb = np.zeros(128, dtype=np.float32)
+    lt_emb[0] = 1.0
+    # nt_emb with cosine_similarity ~ 0.55 (osnet_d ~ 0.45), within 0.48 when single spatially-gated partial occ with matching shirt
+    nt_emb = np.zeros(128, dtype=np.float32)
+    nt_emb[0] = 0.55
+    nt_emb[1] = float(np.sqrt(1.0 - 0.55 ** 2))
+
+    class FakeTrack:
+        def __init__(self, tid, tlbr, state, start_frame, emb, ref_h=None, hsv=None, low_hsv=None):
+            self.track_id = tid
+            self.tlbr = np.asarray(tlbr, dtype=np.float32)
+            self.tlwh = np.array([tlbr[0], tlbr[1], tlbr[2] - tlbr[0], tlbr[3] - tlbr[1]], dtype=np.float32)
+            self.state = state
+            self.is_activated = True
+            self.frame_id = 638
+            self.start_frame = start_frame
+            self.score = 0.85
+            self.tracklet_len = 0
+            self.smooth_feat = emb
+            self.curr_feat = emb
+            self._ef_ref_h = ref_h
+            self._ef_hsv_feat = hsv
+            self._ef_lower_hsv_feat = low_hsv
+            self.mean = np.array([(tlbr[0] + tlbr[2]) / 2, (tlbr[1] + tlbr[3]) / 2, (tlbr[2] - tlbr[0]) / max(tlbr[3] - tlbr[1], 1.0), tlbr[3] - tlbr[1], 0, 0, 0, 0], dtype=np.float64)
+            self.covariance = np.eye(8, dtype=np.float64)
+
+        def tlwh_to_xyah(self, tlwh):
+            return np.array([tlwh[0] + tlwh[2] / 2, tlwh[1] + tlwh[3] / 2, tlwh[2] / max(tlwh[3], 1.0), tlwh[3]], dtype=np.float64)
+
+    class FakeKF:
+        def initiate(self, xyah):
+            return np.concatenate([xyah, np.zeros(4)]), np.eye(8)
+
+    # Larger foreground track overlapping nt
+    fg = FakeTrack(15, [600, 65, 760, 535], TrackState.Tracked, 485, np.ones(128, dtype=np.float32) / np.sqrt(128))
+    nt = FakeTrack(25, [625, 90, 745, 320], TrackState.Tracked, 632, nt_emb)  # age = 6 frames (<= 10)
+    lt = FakeTrack(2, [530, 67, 665, 675], TrackState.Lost, 10, lt_emb, ref_h=322.0, hsv=lt_up, low_hsv=lt_low)
+
+    fake_tr = type('FakeTracker', (), {})()
+    fake_tr.with_reid = True
+    fake_tr.frame_id = 638
+    fake_tr.tracked_stracks = [fg, nt]
+    fake_tr.lost_stracks = [lt]
+    fake_tr.kalman_filter = FakeKF()
+    fake_tr.args = type('Args', (), {'track_thresh': 0.5})()
+    fake_tr.update = lambda *a, **kw: [fg, nt]
+
+    inst = ep.ByteTrackDMALTC.__new__(ep.ByteTrackDMALTC)
+    inst.tracker = fake_tr
+    inst._crop_scale = 1.0
+    inst.partial_crop_protect = False
+    inst._wrap_occlusion_reid()
+
+    out_tracks = fake_tr.update(np.empty((0, 5), dtype=np.float32), (720, 1280), (720, 1280), frame=img)
+    assert any(t.track_id == 2 for t in out_tracks)
+    assert all(t.track_id != 25 for t in out_tracks)
+
+
 

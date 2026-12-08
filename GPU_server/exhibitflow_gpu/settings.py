@@ -245,8 +245,8 @@ PROMPT_TEMPLATE = _PromptTemplate('''You are a museum security analyst. The {n} 
 A thin BLUE outline marks the ONE target exhibit to evaluate.
 {before_note}Important rules:
 1. Judge ONLY the single exhibit outlined in BLUE. If ID {tid} touches a DIFFERENT painting without a blue outline, answer "normal".
-2. Beware 2D perspective overlap: if ID {tid} stands back from the wall and points, gestures in mid-air, or swings/reaches their hands PAST the exhibit into open space without resting on the wall, answer "normal".
-3. Answer "touching" when ID {tid} is close enough to reach the wall and their hand or fingers clearly reach and rest on, press, or contact the surface or edge of the blue-outlined exhibit in one or more frames (even when reaching sideways from beside the painting).
+2. Beware 2D perspective overlap: check where ID {tid}'s feet/body are relative to the wall baseboard — if ID {tid} stands back on the floor away from the wall and raises/stretches arms or swings hands past a distant exhibit into open air, OR stands with their back to the camera briefly pointing a finger toward an exhibit while walking/shifting without pressing their hand flat/steady on the surface, answer "normal".
+3. Answer "touching" when ID {tid} stands close to the wall (feet near the wall baseboard) and their hand or fingers clearly reach and rest on, press, or contact the surface or edge of the blue-outlined exhibit in one or more frames (even when reaching sideways from beside the painting).
 Classify ONLY the red-box person's behavior toward the blue-outlined exhibit:
 - "normal": looking, walking, pointing, open-palm gesturing in mid-air, standing close without contact, or touching a different un-outlined painting
 - "touching": hand clearly makes physical contact with the blue-outlined exhibit, exhibit stays flat and in place
@@ -271,9 +271,10 @@ Answer JSON only:
 {{"label": "...", "confidence": 0.0, "contact_frames": [], "evidence": "<one sentence>"}}
 "contact_frames" = the Frame numbers (1..{n}) in which the red-box person's hand is VISIBLY touching/holding/taking the exhibit (empty list if never).''')
 SYSTEM_PROMPT = ('You are a careful CCTV analyst for a museum. Judge only what is visible in the frames for the ONE '
-                 'blue-outlined exhibit. Watch out for 2D perspective: pointing, gesturing in mid-air, or reaching '
-                 'past the exhibit into open space while standing away from the wall is normal. Touching means the '
-                 'hand or fingers clearly reach and rest on, press, or contact the surface or edge of the '
+                 'blue-outlined exhibit. Watch out for 2D perspective: check floor/baseboard depth — standing away '
+                 'from the wall while raising or reaching arms past a distant exhibit into open air, or briefly '
+                 'pointing from behind while walking/shifting, is normal. Touching means standing close to the wall '
+                 'with hand or fingers clearly resting on, pressing, or contacting the surface or edge of the '
                  'blue-outlined exhibit or its pedestal. Always answer with a single JSON object and nothing else.')
 
 DEFAULT_PROMPT_TEMPLATE, DEFAULT_SYSTEM_PROMPT = PROMPT_TEMPLATE, SYSTEM_PROMPT

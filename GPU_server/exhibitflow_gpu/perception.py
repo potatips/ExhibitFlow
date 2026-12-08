@@ -270,6 +270,40 @@ def _attach_scores(
     return out
 
 
+def _suppress_overlapping_predicted(records, iou_thr=0.25, ioa_thr=0.45):
+    """Hide predicted ghost boxes that significantly overlap an active non-predicted track."""
+    if not records:
+        return records
+    active = [r for r in records if not r.get('predicted') and r.get('box') is not None]
+    if not active:
+        return records
+    kept = []
+    for r in records:
+        if not r.get('predicted') or r.get('box') is None:
+            kept.append(r)
+            continue
+        rb = r['box']
+        rx1, ry1, rx2, ry2 = float(rb[0]), float(rb[1]), float(rb[2]), float(rb[3])
+        r_area = max((rx2 - rx1) * (ry2 - ry1), 1e-6)
+        hide = False
+        for a in active:
+            if box_iou(rb, a['box']) >= iou_thr:
+                hide = True
+                break
+            ab = a['box']
+            ix1 = max(rx1, float(ab[0]))
+            iy1 = max(ry1, float(ab[1]))
+            ix2 = min(rx2, float(ab[2]))
+            iy2 = min(ry2, float(ab[3]))
+            if ix2 > ix1 and iy2 > iy1:
+                if ((ix2 - ix1) * (iy2 - iy1)) / r_area >= ioa_thr:
+                    hide = True
+                    break
+        if not hide:
+            kept.append(r)
+    return kept
+
+
 def extract_track_embedding(track):
     """Lấy vector embedding ReID (ưu tiên smooth_feat, sau đó curr_feat/reid_feat/embedding) và chuẩn hoá L2."""
     if track is None:
@@ -767,7 +801,11 @@ class ByteTrackDMALTC:
                         osnet_d = (1.0 - cosine_similarity(t_emb, d_emb)) if (t_emb is not None and d_emb is not None) else None
                         upper_d = (1.0 - cosine_similarity(t_hsv, d_up)) if (t_hsv is not None and d_up is not None) else None
                         lower_d = (1.0 - cosine_similarity(t_low, d_low)) if (t_low is not None and d_low is not None) else None
-                        if upper_d is not None and upper_d > 0.65:
+                        eff_upper_d = upper_d
+                        if det_occ_larger[j] and t_ref_raw is not None and d_h < 0.75 * t_ref_h and t_hsv is not None and d_low is not None:
+                            shoulder_d = 1.0 - cosine_similarity(t_hsv, d_low)
+                            eff_upper_d = min(upper_d, shoulder_d) if upper_d is not None else shoulder_d
+                        if eff_upper_d is not None and eff_upper_d > 0.65:
                             out[i, j] = 1.0
                             continue
                         if det_occ_larger[j]:
@@ -936,8 +974,8 @@ class ByteTrackDMALTC:
             if fid > 1:
                 new_tracks = [
                     t for t in tr.tracked_stracks
-                    if 0 <= (fid - int(getattr(t, 'start_frame', -999) or -999)) <= 2
-                    and getattr(t, 'curr_feat', None) is not None
+                    if 0 <= (fid - int(getattr(t, 'start_frame', -999) or -999)) <= 10
+                    and (getattr(t, 'curr_feat', None) is not None or getattr(t, 'smooth_feat', None) is not None)
                 ]
                 lost_pool = [lt for lt in tr.lost_stracks if getattr(lt, 'smooth_feat', None) is not None]
                 if new_tracks and lost_pool:
@@ -955,38 +993,64 @@ class ByteTrackDMALTC:
                         ncx, ncy = 0.5 * (nx1 + nx2), 0.5 * (ny1 + ny2)
                         nh = max(float(ny2 - ny1), 1.0)
                         nt_is_occ = trk_occ_map.get(id(nt), False)
-                        nt_hsv, nt_low = _det_body_hsv(frame, nt.tlbr, crop_scale)
-                        if nt_is_occ:
-                            nt_low = None
+                        nt_up_raw, nt_low_raw = _det_body_hsv(frame, nt.tlbr, crop_scale)
+                        nt_hsv = nt_up_raw
+                        nt_low = None if nt_is_occ else nt_low_raw
+                        nt_emb = getattr(nt, 'curr_feat', None)
+                        if nt_emb is None:
+                            nt_emb = getattr(nt, 'smooth_feat', None)
                         plausible = []
                         for lt in lost_pool:
                             lx1, ly1, lx2, ly2 = lt.tlbr
                             lcx, lcy = 0.5 * (lx1 + lx2), 0.5 * (ly1 + ly2)
-                            lh = max(float(ly2 - ly1), float(getattr(lt, '_ef_ref_h', 0.0) or 0.0), 1.0)
+                            lt_ref_raw = getattr(lt, '_ef_ref_h', None)
+                            lh = max(float(lt_ref_raw), 1.0) if lt_ref_raw is not None else max(float(ly2 - ly1), 1.0)
                             ratio = nh / lh
-                            if ratio < 0.5 or ratio > 2.0:
-                                continue
-                            if math.hypot(ncx - lcx, ncy - lcy) > max(2.5 * max(nh, lh), 0.35 * img_w):
-                                continue
+                            is_partial_occ = bool(nt_is_occ) and (nh < 0.78 * lh)
+                            if is_partial_occ:
+                                if ratio < 0.25 or ratio > 2.0:
+                                    continue
+                                if abs(float(ny1) - float(ly1)) > max(0.06 * lh, 25.0):
+                                    continue
+                                if abs(ncx - lcx) > max(1.0 * lh, 0.22 * img_w):
+                                    continue
+                            else:
+                                if ratio < 0.5 or ratio > 2.0:
+                                    continue
+                                if math.hypot(ncx - lcx, ncy - lcy) > max(2.5 * max(nh, lh), 0.35 * img_w):
+                                    continue
                             lt_hsv = getattr(lt, '_ef_hsv_feat', None)
                             lt_low = getattr(lt, '_ef_lower_hsv_feat', None)
-                            if lt_hsv is not None and nt_hsv is not None and (1.0 - cosine_similarity(lt_hsv, nt_hsv)) > 0.65:
-                                continue
-                            if not nt_is_occ and lt_low is not None and nt_low is not None and (1.0 - cosine_similarity(lt_low, nt_low)) > 0.72:
-                                continue
-                            dist = _combined_app_dist(
-                                lt.smooth_feat, nt.curr_feat,
-                                lt_hsv, nt_hsv,
-                                lt_low, nt_low,
-                            )
+                            shirt_d = None
+                            if is_partial_occ and lt_hsv is not None:
+                                s_cands = [1.0 - cosine_similarity(lt_hsv, h) for h in (nt_up_raw, nt_low_raw) if h is not None]
+                                if s_cands:
+                                    shirt_d = min(s_cands)
+                                    if shirt_d > 0.65:
+                                        continue
+                                osnet_d = 1.0 - cosine_similarity(lt.smooth_feat, nt_emb)
+                                dist = ((1.0 - w_hsv) * osnet_d + w_hsv * shirt_d) if shirt_d is not None else osnet_d
+                            else:
+                                if lt_hsv is not None and nt_hsv is not None and (1.0 - cosine_similarity(lt_hsv, nt_hsv)) > 0.65:
+                                    continue
+                                if not nt_is_occ and lt_low is not None and nt_low is not None and (1.0 - cosine_similarity(lt_low, nt_low)) > 0.72:
+                                    continue
+                                dist = _combined_app_dist(
+                                    lt.smooth_feat, nt_emb,
+                                    lt_hsv, nt_hsv,
+                                    lt_low, nt_low,
+                                )
                             if dist is None:
                                 continue
-                            plausible.append((dist, lt))
+                            plausible.append((dist, lt, is_partial_occ, shirt_d))
                         if not plausible:
                             continue
                         plausible.sort(key=lambda x: x[0])
-                        best_d, best_lt = plausible[0]
-                        if best_d > rec_thresh:
+                        best_d, best_lt, best_partial, best_shirt_d = plausible[0]
+                        eff_rec_thresh = rec_thresh
+                        if len(plausible) == 1 and best_partial and best_shirt_d is not None and best_shirt_d <= 0.20:
+                            eff_rec_thresh = max(rec_thresh, 0.48)
+                        if best_d > eff_rec_thresh:
                             continue
                         if len(plausible) >= 2 and (plausible[1][0] - best_d) < rec_margin:
                             continue
@@ -1145,6 +1209,7 @@ class ByteTrackDMALTC:
             score_decay=getattr(self, 'predicted_score_decay', MODELS['tracker'].get('predicted_score_decay', 0.9)),
             track_state=track_state,
         )
+        out = _suppress_overlapping_predicted(out)
         if feats:
             for r in out:
                 if r['id'] in feats:

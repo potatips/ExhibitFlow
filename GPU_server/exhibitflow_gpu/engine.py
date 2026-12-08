@@ -1,6 +1,7 @@
 """Engine realtime: các stage (detect -> track -> pose -> hand -> interact -> sink) chạy song song bằng thread + queue."""
 import types
 
+from . import still_gate
 from .common import *  # noqa: F401,F403
 from .interaction import (OnlineInteraction, WRIST_IDX, alarm_onset, decide, hand_anchor_point,  # noqa: F401
                           vlm_contact_indices)
@@ -584,6 +585,23 @@ class VideoRun:
         decision, behavior, conf = decide(rec)
         if hasattr(self.inter, 'on_vlm_decision'):
             decision, behavior = self.inter.on_vlm_decision(task, rec, decision, behavior)
+        g = next((g for g in self.inter.tasks if g.get('task_id') == task['task_id']), None)
+        if decision == 'ANOMALY' and (behavior or 'touching') == 'touching' and still_gate.enabled():
+            a0 = a1 = None
+            if g and g.get('events'):
+                evs = g['events']
+                e0 = min(int(e['start_frame']) for e in evs)
+                e1 = max(int(e['end_frame']) for e in evs)
+                parsed = rec.get('parsed') or {}
+                vidx = vlm_contact_indices(parsed, len(g.get('samples', [])))
+                onsets = [alarm_onset(e, g, vidx)[0] for e in evs]
+                a0 = max(e0, min(onsets)) if onsets else e0
+                a1 = max(a0, e1)
+            elif g and g.get('window'):
+                a0, a1 = int(g['window'][0]), int(g['window'][1])
+            if a0 is not None and a1 is not None:
+                if still_gate.still_from_tracks(self.tracks, self.fps, int(task['tid']), a0, a1) is None:
+                    decision, behavior = 'CANDIDATE', 'uncertain'
         rec['decision'] = decision
         with self.pending_clips_lock:
             clip_snap = self.pending_clips.pop(task['task_id'], None)
@@ -593,7 +611,6 @@ class VideoRun:
             except Exception:
                 pass
         if decision == 'ANOMALY':
-            g = next((g for g in self.inter.tasks if g.get('task_id') == task['task_id']), None)
             self.board.add(dict(tid=task['tid'], behavior=behavior, conf=conf, segment=task['segment'],
                                 shown_from=max(self.last_frame, 0), t_alarm=rec['t_done'],
                                 artifact_ids=g['artifact_ids'] if g else []))
