@@ -384,7 +384,14 @@ def _scene_ref_frame(ctx, frame_idx):
     return None, None
 
 
-def _render_and_save_snapshot(g, snap, io_exec=None):
+def _select_vlm_seq_indices(n_used, n_images):
+    """Khớp công thức linspace của vlm.adapt_task để chỉ render JPEG các frame VLM thực sự dùng trên critical path."""
+    if n_images and n_used > int(n_images):
+        return set(sorted(set(np.linspace(0, n_used - 1, int(n_images)).round().astype(int).tolist())))
+    return set(range(n_used))
+
+
+def _render_and_save_snapshot(g, snap, io_exec=None, n_images=None):
     """Render JPEG crops, contact sheet, and prompt on disk from an immutable RAM snapshot."""
     t0 = time.perf_counter()
     gdir, snap_ctx, used = snap['gdir'], snap['ctx'], snap['used']
@@ -401,8 +408,13 @@ def _render_and_save_snapshot(g, snap, io_exec=None):
         sh, sw = sample_img.shape[:2]
         need_mask = crop_intersects_mask_regions(g.get('crop'), sw, sh)
 
-    tiles, images, times = [], [], []
+    n_sel = snap.get('vlm_n_images') if n_images is None else n_images
+    sel_idx = _select_vlm_seq_indices(len(used), n_sel) if io_exec is not None else set(range(len(used)))
+
+    tiles = [None] * ((1 if ref_img is not None else 0) + len(used))
+    images, times = [], []
     secondary_writes = []
+    deferred_seq = []
     want_marked = (image_set == 'marked')
 
     if ref_img is not None:
@@ -416,41 +428,47 @@ def _render_and_save_snapshot(g, snap, io_exec=None):
                     ref_cache[ref_idx] = r_img
         else:
             r_img = ref_img
-        b_marked = render_crop(r_img, ref_idx, g, snap_ctx, marked=True, before=True)
-        b_clean = render_crop(r_img, ref_idx, g, snap_ctx, marked=False, before=True)
         pb_m = gdir / 'marked' / f'00_before_f{ref_idx:05d}.jpg'
         pb_c = gdir / 'clean' / f'00_before_f{ref_idx:05d}.jpg'
+        b_primary = render_crop(r_img, ref_idx, g, snap_ctx, marked=want_marked, before=True)
+        cv2.imwrite(str(pb_m if want_marked else pb_c), b_primary, [cv2.IMWRITE_JPEG_QUALITY, 92])
         if want_marked:
-            cv2.imwrite(str(pb_m), b_marked, [cv2.IMWRITE_JPEG_QUALITY, 92])
-            secondary_writes.append((pb_c, b_clean))
-        else:
-            cv2.imwrite(str(pb_c), b_clean, [cv2.IMWRITE_JPEG_QUALITY, 92])
-            secondary_writes.append((pb_m, b_marked))
-        tiles.append(b_marked)
+            tiles[0] = b_primary
+        secondary_writes.append(('ref', pb_c if want_marked else pb_m, r_img, ref_idx, not want_marked, 0))
         images.append(str(pb_m if want_marked else pb_c))
         times.append(None)
 
     off = 1 if ref_img is not None else 0
     for k, fi in enumerate(used):
-        raw_img = frame_imgs[fi]
-        f_img = mask_regions(raw_img) if need_mask else raw_img
-        marked = render_crop(f_img, fi, g, snap_ctx)
-        clean = render_crop(f_img, fi, g, snap_ctx, False)
         p_m, p_c = gdir / 'marked' / f'{k + off:02d}_f{fi:05d}.jpg', gdir / 'clean' / f'{k + off:02d}_f{fi:05d}.jpg'
-        if want_marked:
-            cv2.imwrite(str(p_m), marked, [cv2.IMWRITE_JPEG_QUALITY, 92])
-            secondary_writes.append((p_c, clean))
-        else:
-            cv2.imwrite(str(p_c), clean, [cv2.IMWRITE_JPEG_QUALITY, 92])
-            secondary_writes.append((p_m, marked))
-        tiles.append(marked)
         images.append(str(p_m if want_marked else p_c))
         times.append(round((fi - ws) / fps, 3))
+        if k in sel_idx:
+            raw_img = frame_imgs[fi]
+            f_img = mask_regions(raw_img) if need_mask else raw_img
+            prim = render_crop(f_img, fi, g, snap_ctx, marked=want_marked)
+            cv2.imwrite(str(p_m if want_marked else p_c), prim, [cv2.IMWRITE_JPEG_QUALITY, 92])
+            if want_marked:
+                tiles[k + off] = prim
+            secondary_writes.append(('seq', p_c if want_marked else p_m, f_img, fi, not want_marked, k + off))
+        else:
+            deferred_seq.append((k, fi, p_m, p_c))
 
     def _flush_secondary():
-        for path, img_arr in secondary_writes:
-            cv2.imwrite(str(path), img_arr, [cv2.IMWRITE_JPEG_QUALITY, 92])
-        sheet = contact_sheet(tiles)
+        for kind, path, img_arr, fi_ref, is_marked, tile_idx in secondary_writes:
+            rendered = render_crop(img_arr, fi_ref, g, snap_ctx, marked=is_marked, before=(kind == 'ref'))
+            cv2.imwrite(str(path), rendered, [cv2.IMWRITE_JPEG_QUALITY, 92])
+            if is_marked:
+                tiles[tile_idx] = rendered
+        for k, fi, p_m, p_c in deferred_seq:
+            raw_img = frame_imgs[fi]
+            f_img = mask_regions(raw_img) if need_mask else raw_img
+            marked = render_crop(f_img, fi, g, snap_ctx, True)
+            clean = render_crop(f_img, fi, g, snap_ctx, False)
+            cv2.imwrite(str(p_m), marked, [cv2.IMWRITE_JPEG_QUALITY, 92])
+            cv2.imwrite(str(p_c), clean, [cv2.IMWRITE_JPEG_QUALITY, 92])
+            tiles[k + off] = marked
+        sheet = contact_sheet([t for t in tiles if t is not None])
         if sheet is not None:
             cv2.imwrite(str(gdir / 'sheet.jpg'), sheet)
         (gdir / 'prompt.txt').write_text(prompt, encoding='utf-8')
@@ -689,6 +707,8 @@ def prepare_task_for_vlm(ctx, g, async_export=False):
     is_missing = bool(g.get('missing'))
     tmpl = getattr(settings, 'MISSING_PROMPT_TEMPLATE', settings.PROMPT_TEMPLATE) if is_missing else settings.PROMPT_TEMPLATE
     prompt = tmpl.format(n=n_total, dt=dt, tid=g['tid'], before_note=before_note)
+    vlm_spec = getattr(getattr(ctx, 'vlm', None), 'spec', None)
+    vlm_n_images = vlm_spec.get('n_images') if isinstance(vlm_spec, dict) else (settings.MODELS.get('vlm') or {}).get('n_images')
     snap = dict(
         gdir=gdir,
         ctx=snap_ctx,
@@ -701,6 +721,7 @@ def prepare_task_for_vlm(ctx, g, async_export=False):
         frame_imgs=frame_imgs,
         image_set=settings.VLM_IMAGE_SET,
         prompt=prompt,
+        vlm_n_images=vlm_n_images,
     )
     task = dict(
         task_id=g['task_id'],
@@ -719,7 +740,7 @@ def prepare_task_for_vlm(ctx, g, async_export=False):
     )
     if async_export:
         g['snap_ms'] = round((time.perf_counter() - t0) * 1e3, 2)
-        task['_export'] = lambda g=g, snap=snap, io_exec=None: _render_and_save_snapshot(g, snap, io_exec=io_exec)
+        task['_export'] = lambda g=g, snap=snap, io_exec=None, n_images=None: _render_and_save_snapshot(g, snap, io_exec=io_exec, n_images=n_images)
     else:
         exported = _render_and_save_snapshot(g, snap)
         task.update(exported)

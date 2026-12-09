@@ -3,11 +3,25 @@
 # exclude_artifacts, manual_artifacts, seg_ref_frames, alarm_onset, vlm_min_conf, vlm_image_set, mask_regions.
 
 models:
-  vlm:                       # cấu hình sản phẩm hiện tại = "5f_peak_512_reason" (1 BEFORE + 5 peak)
+  vlm:                       # cấu hình sản phẩm hiện tại = "5f_peak_512_reason_b320" (1 BEFORE 320px + 5 peak 512px)
     n_images: 5              # số ảnh chuỗi quanh peak gửi VLM (+ 1 ảnh BEFORE = 6 ảnh tổng)
-    max_side: 512            # cạnh dài tối đa của ảnh (px)
+    max_side: 512            # cạnh dài tối đa của 5 ảnh chuỗi (px)
     short_json: true         # trả {"reason", "label", "confidence"}
     max_new_tokens: 96
+    # Tối ưu hạ tầng & token ảnh (giữ nguyên reason-first cho độ chính xác):
+    cache_prompt: true             # EF_VLM_CACHE_PROMPT
+    hoist_static_prompt: false     # EF_VLM_HOIST_STATIC_PROMPT (giữ false: A/B trên 907 clip tụt -0.032 F1 khi bật)
+    raw_jpeg_passthrough: true     # EF_VLM_RAW_JPEG_PASSTHROUGH
+    measure_gpu_mem: once          # EF_VLM_MEASURE_GPU_MEM
+    ctx_size: null                 # EF_VLM_CTX_SIZE (null = auto: 4096*np cho <=512px)
+    batch_size: 4096               # EF_VLM_BATCH_SIZE
+    ubatch_size: 2048              # EF_VLM_UBATCH_SIZE
+    threads: null                  # EF_VLM_THREADS (null = min(8, cpu_count))
+    mtmd_batch_max_tokens: 4096    # EF_VLM_MTMD_BATCH_MAX_TOKENS (gom batch ViT nếu llama-server hỗ trợ)
+    align_side: 32                 # EF_VLM_ALIGN_SIDE (căn bội 32px khớp patch=16*merge=2 của Qwen3-VL ViT)
+    jpeg_quality: 82               # EF_VLM_JPEG_QUALITY
+    before_max_side: 320           # EF_VLM_BEFORE_MAX_SIDE (ảnh BEFORE thu gọn về 320px)
+    extra_args: ""                 # EF_VLM_EXTRA_ARGS
     # Muốn chính xác hơn (chậm hơn ~3x trên T4, F1 0.74-0.79 thay vì 0.69):
     #   n_images: 12
     #   max_side: 768

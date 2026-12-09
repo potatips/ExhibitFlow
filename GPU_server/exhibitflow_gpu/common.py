@@ -185,11 +185,20 @@ def _find_ffmpeg():
         return None
 
 
-def encode_browser_mp4(tmp, final):
+def encode_browser_mp4(tmp, final, threads=None):
     """mp4v (OpenCV) không phát được trong trình duyệt -> H.264; lỗi thì giữ mp4v."""
     ffmpeg, ok = _find_ffmpeg(), False
     if ffmpeg:
-        r = subprocess.run([ffmpeg, '-y', '-loglevel', 'error', '-i', str(tmp), '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+        if threads is None:
+            raw_thr = os.environ.get('EXHIBITFLOW_FFMPEG_THREADS', '2')
+            try:
+                threads = max(1, int(raw_thr))
+            except (TypeError, ValueError):
+                threads = 2
+        else:
+            threads = max(1, int(threads))
+        r = subprocess.run([ffmpeg, '-y', '-loglevel', 'error', '-i', str(tmp), '-c:v', 'libx264',
+                            '-threads', str(threads), '-pix_fmt', 'yuv420p',
                             '-preset', 'veryfast', '-crf', '26', '-movflags', '+faststart', str(final)],
                            capture_output=True, text=True)
         ok = r.returncode == 0 and final.exists()

@@ -1651,4 +1651,78 @@ def test_occluded_head_shoulders_recovery_and_suppress_predicted_overlap():
     assert all(t.track_id != 25 for t in out_tracks)
 
 
+def test_ported_vlm_perf_optimizations_preserve_reason_first(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from PIL import Image
+    import exhibitflow_gpu.settings as es
+    import exhibitflow_gpu.vlm as ev
+    import exhibitflow_gpu.vlm_server as evs
+
+    # 1. Settings defaults preserve reason-first and apply safe VLM perf defaults
+    env_defs = es.read_vlm_env_overrides()
+    assert env_defs['hoist_static_prompt'] is False
+    assert env_defs['before_max_side'] == 320
+    assert env_defs['align_side'] == 32
+    assert env_defs['jpeg_quality'] == 82
+    assert env_defs['batch_size'] == 4096
+    assert env_defs['ubatch_size'] == 2048
+    assert env_defs['mtmd_batch_max_tokens'] == 4096
+    assert es.VLM_CFG['assistant_prefill'] == 'missing_only'
+    assert es.VLM_CFG['n_images'] == 5
+
+    # 2. before_max_side=320 + align_side=32 resizes BEFORE to <=320 (divisible by 32) and seq to <=512 (divisible by 32)
+    src_dir = tmp_path / 'marked'
+    src_dir.mkdir(parents=True, exist_ok=True)
+    b_path = src_dir / '00_before_f00000.jpg'
+    s_path = src_dir / '01_f00010.jpg'
+    Image.new('RGB', (640, 480), (30, 60, 90)).save(b_path, format='JPEG', quality=95)
+    Image.new('RGB', (640, 480), (90, 60, 30)).save(s_path, format='JPEG', quality=95)
+
+    task = {
+        'tid': 1,
+        'images': [str(b_path), str(s_path)],
+        'times': [None, 0.4],
+        'has_before': True,
+        'missing': False,
+        'prompt': es.PROMPT_TEMPLATE.format(n=2, dt=0.4, tid=1, before_note=es.BEFORE_NOTE),
+        'system': es.SYSTEM_PROMPT,
+    }
+    adapted = ev.adapt_task(task, {
+        'n_images': 5, 'max_side': 512, 'before_max_side': 320,
+        'align_side': 32, 'jpeg_quality': 82, 'short_json': True, 'hoist_static_prompt': False,
+    })
+    with Image.open(adapted['images'][0]) as bi:
+        assert max(bi.size) <= 320 and bi.size[0] % 32 == 0 and bi.size[1] % 32 == 0
+    with Image.open(adapted['images'][1]) as si:
+        assert max(si.size) <= 512 and si.size[0] % 32 == 0 and si.size[1] % 32 == 0
+    # Reason-first template must still ask for "reason" before "label"
+    assert '"reason"' in adapted['prompt'] and '"label"' in adapted['prompt']
+    assert adapted['prompt'].index('"reason"') < adapted['prompt'].index('"label"')
+
+    # 3. build_llama_server_cmd enables -b, -ub, -kvu, --mtmd-batch-max-tokens, --prefill-assistant when supported
+    monkeypatch.setattr(evs, '_probe_llama_help', lambda *_a, **_k: '--kv-unified --mtmd-batch-max-tokens --prefill-assistant')
+    cmd = evs.build_llama_server_cmd(
+        '/usr/bin/llama-server', '/m.gguf', '/mm.gguf',
+        n_parallel=2, batch_size=4096, ubatch_size=2048,
+        mtmd_batch_max_tokens=4096, assistant_prefill='missing_only',
+    )
+    assert '-b' in cmd and cmd[cmd.index('-b') + 1] == '4096'
+    assert '-ub' in cmd and cmd[cmd.index('-ub') + 1] == '2048'
+    assert '-kvu' in cmd
+    assert '--mtmd-batch-max-tokens' in cmd and cmd[cmd.index('--mtmd-batch-max-tokens') + 1] == '4096'
+    assert '--prefill-assistant' in cmd
+    assert '-c' in cmd and cmd[cmd.index('-c') + 1] == '8192'  # 4096 * n_parallel(2)
+
+    # 4. VLMWorker.wait_until_idle wakes cleanly once submitted task finishes
+    w = ev.VLMWorker.__new__(ev.VLMWorker)
+    w.q = __import__('queue').Queue()
+    w._idle_cond = __import__('threading').Condition()
+    w._active_tasks = 0
+    assert w.wait_until_idle(timeout=0.01) is True
+    w.submit({'id': 1}, lambda *_a: None)
+    assert w.wait_until_idle(timeout=0.01) is False
+    w.cancel_pending()
+    assert w.wait_until_idle(timeout=0.05) is True
+
+
+
 

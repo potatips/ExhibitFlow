@@ -450,10 +450,18 @@ class VideoRun:
             return
         t0 = time.perf_counter()
         deadline = t0 + float(self.rt.get('vlm_sync_timeout_s') or 180.0)
+        wait_idle = getattr(vlm, 'wait_until_idle', None)
         self.vlm_hold.set()
         try:
-            while vlm.pending() > 0 and not self.stop.is_set() and time.perf_counter() < deadline:
-                time.sleep(0.03)
+            while vlm.pending() > 0 and not self.stop.is_set():
+                rem = deadline - time.perf_counter()
+                if rem <= 0:
+                    break
+                if callable(wait_idle):
+                    if wait_idle(timeout=min(rem, 0.2)):
+                        break
+                else:
+                    time.sleep(min(rem, 0.01))
         finally:
             self.pauses.append((t0, time.perf_counter()))
             self.vlm_hold.clear()
@@ -549,16 +557,20 @@ class VideoRun:
                 return out_mp4
             return None
 
-    def export_null_vlm_clip(self, task):
-        """Export alert clip asynchronously when VLM is disabled (tracking / tracking_seg modes)."""
+    def _submit_clip_job(self, fn):
         from concurrent.futures import ThreadPoolExecutor
 
         with self.pending_clips_lock:
-            clip_snap = self.pending_clips.pop(task['task_id'], None)
-            if clip_snap is not None and self._clip_exec is None:
+            if self._clip_exec is None:
                 self._clip_exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix='clip-export')
             exec_pool = self._clip_exec
-        if clip_snap is None or exec_pool is None:
+        exec_pool.submit(fn)
+
+    def export_null_vlm_clip(self, task):
+        """Export alert clip asynchronously when VLM is disabled (tracking / tracking_seg modes)."""
+        with self.pending_clips_lock:
+            clip_snap = self.pending_clips.pop(task['task_id'], None)
+        if clip_snap is None:
             return
 
         def _work():
@@ -574,7 +586,7 @@ class VideoRun:
                 except Exception:
                     pass
 
-        exec_pool.submit(_work)
+        self._submit_clip_job(_work)
 
     def drain_clips(self):
         with self.pending_clips_lock:
@@ -582,17 +594,45 @@ class VideoRun:
         if exec_pool is not None:
             exec_pool.shutdown(wait=True)
 
-    def _activate_vlm_alarm(self, task, rec, behavior, conf, g, shown_from=None):
+    def _activate_vlm_alarm(self, task, rec, behavior, conf, g, shown_from=None, clip_snap=None):
         sf = max(self.last_frame, 0) if shown_from is None else max(int(shown_from), 0)
         self.board.add(dict(tid=task['tid'], behavior=behavior, conf=conf, segment=task['segment'],
                             shown_from=sf, t_alarm=rec['t_done'],
                             artifact_ids=g['artifact_ids'] if g else []))
         hook = self.rt.get('alert_hook')
+        if clip_snap is None:
+            if hook is not None:
+                try:
+                    hook(self, task, rec, behavior, conf)
+                except Exception:
+                    pass
+            return
+
+        hook_snap = None
         if hook is not None:
+            snap_fn = getattr(getattr(hook, '__self__', None), 'snapshot_alert_frame', None)
+            if callable(snap_fn):
+                try:
+                    hook_snap = snap_fn()
+                except Exception:
+                    hook_snap = None
+        task_copy = dict(task)
+        if hook_snap is not None:
+            task_copy['_alert_frame_snap'] = hook_snap
+        rec_copy = dict(rec)
+
+        def _work():
             try:
-                hook(self, task, rec, behavior, conf)
+                self._export_alert_clip(clip_snap, 'ANOMALY', behavior)
             except Exception:
                 pass
+            if hook is not None:
+                try:
+                    hook(self, task_copy, rec_copy, behavior, conf)
+                except Exception:
+                    pass
+
+        self._submit_clip_job(_work)
 
     def _flush_pending_still_alarms(self, cur_frame):
         """Kiểm tra lại các cảnh báo touching tạm giữ bởi still_gate khi event tiếp tục kéo dài trên luồng live."""
@@ -629,7 +669,8 @@ class VideoRun:
                 with lock:
                     pending.extend(keep)
         for item in to_activate:
-            self._activate_vlm_alarm(item['task'], item['rec'], item['behavior'], item['conf'], item['g'], shown_from=cur_frame)
+            self._activate_vlm_alarm(item['task'], item['rec'], item['behavior'], item['conf'], item['g'],
+                                     shown_from=cur_frame, clip_snap=item.get('clip_snap'))
 
     # ---- callback từ VLMWorker (thread VLM) ----
     def on_vlm_result(self, task, rec):
@@ -637,6 +678,7 @@ class VideoRun:
         if hasattr(self.inter, 'on_vlm_decision'):
             decision, behavior = self.inter.on_vlm_decision(task, rec, decision, behavior)
         g = next((g for g in self.inter.tasks if g.get('task_id') == task['task_id']), None)
+        deferred_pending = False
         if decision == 'ANOMALY' and (behavior or 'touching') == 'touching' and still_gate.enabled():
             a0 = a1 = None
             if g and g.get('events'):
@@ -657,24 +699,28 @@ class VideoRun:
                 still_res = still_gate.still_from_tracks(self.tracks, self.fps, int(task['tid']), a0, a1_check)
                 if still_res is None or still_res == -1:
                     decision, behavior = 'CANDIDATE', 'uncertain'
-                    lock = getattr(self, '_pending_still_lock', None)
-                    if lock is not None:
-                        item = dict(
-                            task=task, rec=rec, behavior='touching', conf=conf, g=g,
-                            a0=a0, expire_frame=max(a1_check, last_f) + int(round(2.5 * fps_v)),
-                        )
-                        with lock:
-                            self._pending_still_alarms.append(item)
+                    deferred_pending = True
         rec['decision'] = decision
         with self.pending_clips_lock:
             clip_snap = self.pending_clips.pop(task['task_id'], None)
-        if decision in ('ANOMALY', 'CANDIDATE') and clip_snap is not None:
-            try:
-                self._export_alert_clip(clip_snap, decision, behavior)
-            except Exception:
-                pass
+        if deferred_pending:
+            lock = getattr(self, '_pending_still_lock', None)
+            if lock is not None:
+                fps_v = max(float(self.fps or 25.0), 1e-3)
+                last_f = int(getattr(self, 'last_frame', a1))
+                item = dict(
+                    task=task, rec=rec, behavior='touching', conf=conf, g=g, clip_snap=clip_snap,
+                    a0=a0, expire_frame=max(a1_check, last_f) + int(round(2.5 * fps_v)),
+                )
+                with lock:
+                    self._pending_still_alarms.append(item)
+            elif clip_snap is not None:
+                self._submit_clip_job(lambda cs=clip_snap: self._export_alert_clip(cs, 'CANDIDATE', 'uncertain'))
+            return
         if decision == 'ANOMALY':
-            self._activate_vlm_alarm(task, rec, behavior, conf, g)
+            self._activate_vlm_alarm(task, rec, behavior, conf, g, clip_snap=clip_snap)
+        elif decision == 'CANDIDATE' and clip_snap is not None:
+            self._submit_clip_job(lambda cs=clip_snap, d=decision, b=behavior: self._export_alert_clip(cs, d, b))
 
 
 def _stage_fns(ctx):
@@ -950,8 +996,10 @@ def run_video(exp, key, d, M, vlm, art, mode='parallel', rt=None):
     cv2.setNumThreads(thr0[1])
     if ctx.stop.is_set() and not ctx.errors:
         vlm.cancel_pending()              # dừng theo yêu cầu: không đợi VLM xử lý hết các đoạn còn xếp hàng
+    ctx._vlm_drained = False
     if RUN['wait_vlm_per_video']:
         vlm.drain()
+        ctx._vlm_drained = True
     ctx.t_all_done = time.perf_counter()
     if mon:
         mon.stop()
@@ -1012,3 +1060,4 @@ def finalize_video(ctx):
                                    'behavior', 'vlm_conf', 'alarm_spans', 'alarm_onset_source', 'task', 'vlm_evidence')}
             for e in ctx.inter.events]
     pd.DataFrame(rows).to_csv(ctx.dir / 'events.csv', index=False, encoding='utf-8')
+    ctx._finalized = True
