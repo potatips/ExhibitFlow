@@ -136,3 +136,59 @@ def test_online_still_gate_prevents_live_board_alarm_when_walking():
     VideoRun.on_vlm_result(vr_still, task, rec_still)
     assert rec_still['decision'] == 'ANOMALY'
     assert len(vr_still.board.alarms) == 1
+
+
+def test_online_still_gate_activates_pending_alarm_when_visitor_keeps_standing():
+    import threading
+    from types import SimpleNamespace
+    from exhibitflow_gpu.engine import VideoRun
+
+    class DummyBoard:
+        def __init__(self):
+            self.alarms = []
+
+        def add(self, item):
+            self.alarms.append(item)
+
+    # Walking until f=20, then standing still f=20..59
+    xs = [100 + 8 * min(f, 20) for f in range(60)]
+    vr = VideoRun.__new__(VideoRun)
+    vr.fps = FPS
+    vr.last_frame = 24
+    vr.tracks = {f: [{'id': 3, 'box': [x - 20.0, 100.0, x + 20.0, 200.0]}] for f, x in enumerate(xs[:25])}
+    vr.pending_clips = {}
+    vr.pending_clips_lock = threading.Lock()
+    vr._pending_still_alarms = []
+    vr._pending_still_lock = threading.Lock()
+    vr.board = DummyBoard()
+    vr.rt = {}
+    ev = {'start_frame': 5, 'end_frame': 22, 'contact_frames': [10, 15, 22]}
+    vr.inter = SimpleNamespace(
+        tasks=[{
+            'task_id': 't1',
+            'tid': 3,
+            'artifact_ids': [1],
+            'window': [0, 22],
+            'samples': [10, 15, 22],
+            'events': [ev],
+        }]
+    )
+
+    task = {'task_id': 't1', 'tid': 3, 'segment': 'seg_000'}
+    rec = {'status': 'ok', 'label': 'touching', 'parsed': {'label': 'touching', 'confidence': 0.9, 'contact_frames': [1, 2]}, 't_done': 1.0}
+    VideoRun.on_vlm_result(vr, task, rec)
+    assert rec['decision'] == 'CANDIDATE'
+    assert vr.board.alarms == []
+    assert len(vr._pending_still_alarms) == 1
+
+    # Advance frames while visitor stands still and event extends
+    for f in range(25, 38):
+        vr.last_frame = f
+        vr.tracks[f] = [{'id': 3, 'box': [xs[f] - 20.0, 100.0, xs[f] + 20.0, 200.0]}]
+        ev['end_frame'] = f
+        VideoRun._flush_pending_still_alarms(vr, f)
+
+    assert rec['decision'] == 'ANOMALY'
+    assert len(vr.board.alarms) == 1
+    assert vr.board.alarms[0]['behavior'] == 'touching'
+    assert vr._pending_still_alarms == []

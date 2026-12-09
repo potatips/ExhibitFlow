@@ -420,6 +420,8 @@ class VideoRun:
         self.writer = None
         self.pending_clips = {}
         self.pending_clips_lock = threading.Lock()
+        self._pending_still_alarms = []
+        self._pending_still_lock = threading.Lock()
         self._scene_mask_lock = threading.Lock()
         self._clip_exec = None
 
@@ -580,6 +582,55 @@ class VideoRun:
         if exec_pool is not None:
             exec_pool.shutdown(wait=True)
 
+    def _activate_vlm_alarm(self, task, rec, behavior, conf, g, shown_from=None):
+        sf = max(self.last_frame, 0) if shown_from is None else max(int(shown_from), 0)
+        self.board.add(dict(tid=task['tid'], behavior=behavior, conf=conf, segment=task['segment'],
+                            shown_from=sf, t_alarm=rec['t_done'],
+                            artifact_ids=g['artifact_ids'] if g else []))
+        hook = self.rt.get('alert_hook')
+        if hook is not None:
+            try:
+                hook(self, task, rec, behavior, conf)
+            except Exception:
+                pass
+
+    def _flush_pending_still_alarms(self, cur_frame):
+        """Kiểm tra lại các cảnh báo touching tạm giữ bởi still_gate khi event tiếp tục kéo dài trên luồng live."""
+        lock = getattr(self, '_pending_still_lock', None)
+        pending = getattr(self, '_pending_still_alarms', None)
+        if not pending:
+            return
+        if lock is None:
+            items = list(pending)
+            pending.clear()
+        else:
+            with lock:
+                if not pending:
+                    return
+                items = list(pending)
+                pending.clear()
+        keep, to_activate = [], []
+        for item in items:
+            g = item['g']
+            a1_limit = item['expire_frame']
+            if g and g.get('events'):
+                a1_limit = max(a1_limit, max(int(e['end_frame']) for e in g['events']))
+            check_end = min(int(cur_frame), a1_limit)
+            res = still_gate.still_from_tracks(self.tracks, self.fps, int(item['task']['tid']), item['a0'], check_end)
+            if res is not None and res != -1:
+                item['rec']['decision'] = 'ANOMALY'
+                to_activate.append(item)
+            elif int(cur_frame) < a1_limit:
+                keep.append(item)
+        if keep:
+            if lock is None:
+                pending.extend(keep)
+            else:
+                with lock:
+                    pending.extend(keep)
+        for item in to_activate:
+            self._activate_vlm_alarm(item['task'], item['rec'], item['behavior'], item['conf'], item['g'], shown_from=cur_frame)
+
     # ---- callback từ VLMWorker (thread VLM) ----
     def on_vlm_result(self, task, rec):
         decision, behavior, conf = decide(rec)
@@ -600,8 +651,20 @@ class VideoRun:
             elif g and g.get('window'):
                 a0, a1 = int(g['window'][0]), int(g['window'][1])
             if a0 is not None and a1 is not None:
-                if still_gate.still_from_tracks(self.tracks, self.fps, int(task['tid']), a0, a1) is None:
+                fps_v = max(float(self.fps or 25.0), 1e-3)
+                last_f = int(getattr(self, 'last_frame', a1))
+                a1_check = max(a1, min(last_f, a1 + int(round(2.0 * fps_v))))
+                still_res = still_gate.still_from_tracks(self.tracks, self.fps, int(task['tid']), a0, a1_check)
+                if still_res is None or still_res == -1:
                     decision, behavior = 'CANDIDATE', 'uncertain'
+                    lock = getattr(self, '_pending_still_lock', None)
+                    if lock is not None:
+                        item = dict(
+                            task=task, rec=rec, behavior='touching', conf=conf, g=g,
+                            a0=a0, expire_frame=max(a1_check, last_f) + int(round(2.5 * fps_v)),
+                        )
+                        with lock:
+                            self._pending_still_alarms.append(item)
         rec['decision'] = decision
         with self.pending_clips_lock:
             clip_snap = self.pending_clips.pop(task['task_id'], None)
@@ -611,15 +674,7 @@ class VideoRun:
             except Exception:
                 pass
         if decision == 'ANOMALY':
-            self.board.add(dict(tid=task['tid'], behavior=behavior, conf=conf, segment=task['segment'],
-                                shown_from=max(self.last_frame, 0), t_alarm=rec['t_done'],
-                                artifact_ids=g['artifact_ids'] if g else []))
-            hook = self.rt.get('alert_hook')
-            if hook is not None:
-                try:
-                    hook(self, task, rec, behavior, conf)
-                except Exception:
-                    pass
+            self._activate_vlm_alarm(task, rec, behavior, conf, g)
 
 
 def _stage_fns(ctx):
@@ -721,6 +776,7 @@ def _stage_fns(ctx):
         e2e_ms = (t - p.t_cap - ctx.pause_overlap(p.t_cap, t)) * 1e3
         ctx.frame_log.append(dict(frame=p.idx, t_cap=p.t_cap, t_out=t, e2e_ms=e2e_ms,
                                   n_people=len(p.tracks or []), n_pose=p.n_pose, n_contact=sum(s['state'] == 'CONTACT_LIKE' for s in p.states or [])))
+        ctx._flush_pending_still_alarms(p.idx)
         if ctx.rt['render_live'] or ctx.rt.get('frame_hook'):
             render_live(ctx, p, e2e_ms)
             ctx.last_pkt = types.SimpleNamespace(idx=p.idx, tracks=p.tracks, states=p.states, work=p.work, t_cap=p.t_cap)
