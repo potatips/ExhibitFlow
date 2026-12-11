@@ -653,6 +653,45 @@ class RealRuntime:
             )
         return {"meta": meta, "status": status, "events": events, "job": self._view(j)["status"]}
 
+    def _active_runner_for_job(self, job_id: str) -> PipelineRunner:
+        j = self._jobs.get(job_id)
+        if j is None:
+            raise LookupError("Job not found")
+        if self._cur["id"] != job_id or not self.runner.running():
+            raise RuntimeError("Job không còn ở trạng thái đang chạy")
+        return self.runner
+
+    def get_job_masks(self, job_id: str) -> dict[str, Any]:
+        return self._active_runner_for_job(job_id).get_live_masks()
+
+    def add_job_mask(self, job_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        r = self._active_runner_for_job(job_id)
+        mode = str(body.get("mode") or "point").lower()
+        if mode == "box":
+            bx = body.get("box_norm") or [body.get("x1"), body.get("y1"), body.get("x2"), body.get("y2")]
+            if len(bx) != 4 or any(v is None for v in bx):
+                raise ValueError("box_norm phải có 4 toạ độ [x1, y1, x2, y2]")
+            return r.add_live_mask("box", {"box_norm": [float(v) for v in bx]})
+        x, y = body.get("x"), body.get("y")
+        if x is None or y is None:
+            raise ValueError("Cần truyền toạ độ x, y chuẩn hoá [0..1]")
+        return r.add_live_mask("point", {"x": float(x), "y": float(y)})
+
+    def delete_job_mask(self, job_id: str, aid: int) -> dict[str, Any]:
+        return self._active_runner_for_job(job_id).delete_live_mask(int(aid))
+
+    def clear_job_masks(self, job_id: str) -> dict[str, Any]:
+        return self._active_runner_for_job(job_id).clear_live_masks()
+
+    def resegment_job_masks(self, job_id: str) -> dict[str, Any]:
+        return self._active_runner_for_job(job_id).resegment_live_masks()
+
+    def apply_job_masks(self, job_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        arts = body.get("artifacts")
+        if not isinstance(arts, list):
+            raise ValueError("artifacts phải là danh sách")
+        return self._active_runner_for_job(job_id).apply_live_masks(arts)
+
     def get_map_image(self, job_id: str) -> Optional[Path]:
         if job_id not in self._jobs:
             return None

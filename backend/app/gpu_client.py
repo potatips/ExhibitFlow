@@ -385,9 +385,9 @@ class GPUClient:
         kind = "site-jobs" if is_site else "jobs"
         url = self._url(f"/internal/{kind}/{job_id}/live/stream")
         timeout = httpx.Timeout(connect=5.0, read=60.0, write=10.0, pool=5.0)
-        deadline = time.monotonic() + 120.0
+        init_deadline = time.monotonic() + 120.0
         yielded = False
-        while time.monotonic() < deadline:
+        while yielded or time.monotonic() < init_deadline:
             if should_continue is not None and not should_continue():
                 return
             try:
@@ -395,23 +395,22 @@ class GPUClient:
                     "GET", url, headers=self._headers(), timeout=timeout
                 ) as resp:
                     if resp.status_code in (404, 409) and not yielded:
-                        # Video upload or worker setup on GPU may still be in progress
                         pass
                     elif resp.status_code >= 400:
-                        return
+                        if not yielded:
+                            return
                     else:
                         async for chunk in resp.aiter_bytes():
+                            if should_continue is not None and not should_continue():
+                                return
                             if chunk:
                                 yielded = True
                                 yield chunk
-                        if yielded:
-                            return
             except (GPUClientError, httpx.HTTPError):
-                if yielded:
-                    return
+                pass
             if should_continue is not None and not should_continue():
                 return
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(0.3 if yielded else 0.25)
 
     async def live_events(self, job_id: str, after: int = 0) -> dict[str, Any] | None:
         try:
@@ -420,6 +419,60 @@ class GPUClient:
             )
         except GPUClientError:
             return None
+
+    async def _post_json(self, path: str, payload: dict[str, Any] | None = None, timeout: float = 30.0) -> Any:
+        try:
+            resp = await self._client.post(
+                self._url(path),
+                json=payload,
+                headers=self._headers(),
+                timeout=timeout,
+            )
+            if resp.status_code >= 400:
+                raise GPUClientError(
+                    resp.status_code,
+                    _extract_error(resp),
+                    retryable=resp.status_code in (409, 429, 502, 503, 504),
+                )
+            return resp.json()
+        except GPUClientError:
+            raise
+        except httpx.HTTPError as exc:
+            raise GPUClientError(503, f"GPU offline: {exc}", retryable=True) from exc
+
+    async def get_job_masks(self, job_id: str) -> dict[str, Any]:
+        return await self._get_json(f"/internal/jobs/{quote(job_id, safe='')}/masks", timeout=10.0)
+
+    async def add_job_mask(self, job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return await self._post_json(f"/internal/jobs/{quote(job_id, safe='')}/masks/add", payload, timeout=30.0)
+
+    async def delete_job_mask(self, job_id: str, artifact_id: int) -> dict[str, Any]:
+        try:
+            resp = await self._client.delete(
+                self._url(f"/internal/jobs/{quote(job_id, safe='')}/masks/{int(artifact_id)}"),
+                headers=self._headers(),
+                timeout=10.0,
+            )
+            if resp.status_code >= 400:
+                raise GPUClientError(resp.status_code, _extract_error(resp))
+            return resp.json()
+        except GPUClientError:
+            raise
+        except httpx.HTTPError as exc:
+            raise GPUClientError(503, f"GPU offline: {exc}", retryable=True) from exc
+
+    async def clear_job_masks(self, job_id: str) -> dict[str, Any]:
+        return await self._post_json(f"/internal/jobs/{quote(job_id, safe='')}/masks/clear", timeout=10.0)
+
+    async def resegment_job_masks(self, job_id: str) -> dict[str, Any]:
+        return await self._post_json(f"/internal/jobs/{quote(job_id, safe='')}/masks/resegment", timeout=60.0)
+
+    async def apply_job_masks(self, job_id: str, artifacts: list[dict[str, Any]]) -> dict[str, Any]:
+        return await self._post_json(
+            f"/internal/jobs/{quote(job_id, safe='')}/masks/apply",
+            {"artifacts": artifacts},
+            timeout=15.0,
+        )
 
     async def alert_clip(self, job_id: str, alert_ref: str) -> bytes | None:
         return await self._get_bytes(

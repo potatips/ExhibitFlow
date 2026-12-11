@@ -423,7 +423,68 @@ class VideoRun:
         self._pending_still_alarms = []
         self._pending_still_lock = threading.Lock()
         self._scene_mask_lock = threading.Lock()
+        self._latest_native = None
+        self._latest_work = None
+        self._latest_frame_lock = threading.Lock()
         self._clip_exec = None
+
+    def get_latest_frames(self):
+        """Trả bản sao an toàn (work_bgr, native_bgr) của frame mới nhất."""
+        with self._latest_frame_lock:
+            w = self._latest_work.copy() if self._latest_work is not None else None
+            n = self._latest_native.copy() if self._latest_native is not None else None
+        return w, n
+
+    def get_scene_snapshot(self, idx):
+        """Lấy ảnh chụp tham chiếu bất biến của cảnh tại frame idx."""
+        with self._scene_mask_lock:
+            sc = self.scenes[self.scene_index(idx)]
+            return sc['union'], list(sc['artifacts']), dict(sc['masks']), sc['dist']
+
+    def replace_scene_artifacts(self, artifacts, masks, scene_idx=0, ref_frame=None):
+        """Thay thế toàn bộ hiện vật/mask của cảnh đang chạy và cập nhật ngay state machine."""
+        sidx = int(scene_idx)
+        if not (0 <= sidx < len(self.scenes)):
+            return
+        new_arts = [dict(a) for a in (artifacts or [])]
+        new_masks = {int(aid): np.asarray(mk, dtype=bool).copy() for aid, mk in (masks or {}).items()}
+        union = np.zeros((self.d['H'], self.d['W']), bool)
+        for mk in new_masks.values():
+            union |= mk
+        dist = cv2.distanceTransform((~union).astype(np.uint8), cv2.DIST_L2, 5) if union.any() else None
+        with self._scene_mask_lock:
+            sc = self.scenes[sidx]
+            sc['artifacts'] = new_arts
+            sc['masks'] = new_masks
+            sc['union'] = union
+            sc['dist'] = dist
+            if ref_frame is not None:
+                sc['ref_frame'] = ref_frame.copy()
+                ref_idx = int(sc.get('ref_idx', sc.get('start', 0)))
+                sw, sh = self.store.size
+                nh, nw = ref_frame.shape[:2]
+                self.ref_frames[ref_idx] = (
+                    ref_frame.copy() if (nw, nh) == (sw, sh)
+                    else cv2.resize(ref_frame, (sw, sh), interpolation=cv2.INTER_AREA)
+                )
+            all_arts, all_masks = [], {}
+            for s in self.scenes:
+                all_arts.extend(s.get('artifacts') or [])
+                all_masks.update(s.get('masks') or {})
+            self.artifact_by_id = {a['id']: a for a in all_arts}
+            self.art.artifacts = all_arts
+            self.art.masks = all_masks
+            self.art.contours = {aid: mask_contours(mk) for aid, mk in all_masks.items()}
+        if sidx == self.cur_scene:
+            sc_ref = int(sc.get('ref_idx', sc.get('start', 0)))
+            sc_start = int(sc.get('start', 0))
+            self.inter.set_artifacts(
+                new_arts,
+                new_masks,
+                ref_idx=sc_ref,
+                scene_start=sc_start,
+                ref_frame=sc.get('ref_frame'),
+            )
 
     def update_scene_masks(self, scene_idx, active_aids):
         """Cập nhật lại union mask và distance map của cảnh khi có hiện vật bị ẩn/khôi phục."""
@@ -574,6 +635,8 @@ class VideoRun:
             return
 
         def _work():
+            if self.stop.is_set():
+                return
             try:
                 self._export_alert_clip(clip_snap, 'CANDIDATE', 'uncertain')
             except Exception:
@@ -779,7 +842,7 @@ def _stage_fns(ctx):
         return near_artifact_thr(rec, dist, hand_gate)
 
     def pose(p):
-        dist = ctx.scene_at(p.idx)['dist']
+        _, _, _, dist = ctx.get_scene_snapshot(p.idx)
         recs = p.tracks if gate is None else [r for r in p.tracks if near_artifact_thr(r, dist, gate)]
         p.n_pose = len(recs)
         if recs:
@@ -788,7 +851,7 @@ def _stage_fns(ctx):
 
     def hand(p):
         if getattr(M.hand, 'enabled', True):
-            dist = ctx.scene_at(p.idx)['dist']
+            _, _, _, dist = ctx.get_scene_snapshot(p.idx)
             h_recs = p.tracks if hand_gate is None else [r for r in p.tracks if need_hand(r, dist)]
             if h_recs:
                 M.hand(p.native, h_recs, ctx.S)
@@ -860,6 +923,9 @@ def reader_loop(ctx, out_q):
             if not ok:
                 break
             work = cv2.resize(native, (d['W'], d['H']))
+            with ctx._latest_frame_lock:
+                ctx._latest_native = native
+                ctx._latest_work = work
             ctx.store.put(idx, native)
             ctx.capture_ref_frame(idx, native)
             t_r1 = time.perf_counter()
@@ -887,9 +953,15 @@ IDLE_PERSON, CONTACT_COLOR, ALARM_COLOR, IDLE_ARTIFACT = (0, 200, 0), (0, 255, 2
 
 def render_live(ctx, p, e2e_ms):
     vis = p.work.copy()
-    union = ctx.scene_at(p.idx)['union']
+    union, arts_snap, masks_snap, _ = ctx.get_scene_snapshot(p.idx)
     if union.any():
         vis[union] = (vis[union] * 0.7 + np.array(IDLE_ARTIFACT) * 0.3).astype(np.uint8)
+        for a in arts_snap:
+            mk = masks_snap.get(a['id'])
+            if mk is None or not mk.any():
+                continue
+            for c in mask_contours(mk):
+                cv2.polylines(vis, [c.astype(np.int32)], True, (255, 160, 40), 1)
     alarms = ctx.board.active(p.idx, int(ctx.rt['alarm_show_sec'] * ctx.fps), persist=ctx.rt.get('alarm_persist', True))
     ctx.last_alarm_n = len(ctx.board.alarms)
     contact = {s['track_id'] for s in (p.states or []) if s['state'] == 'CONTACT_LIKE'}
@@ -924,9 +996,8 @@ def render_live(ctx, p, e2e_ms):
     for k, text in enumerate(lines):
         put_label(vis, text, (8, 22 + 22 * k), (0, 0, 0), 0.55, fg=(0, 255, 255))
     if ctx.writer is None:
-        ctx.live_tmp = ctx.dir / 'live_raw.mp4'
         ctx.live_size = (vis.shape[1] // 2 * 2, vis.shape[0] // 2 * 2)
-        ctx.writer = cv2.VideoWriter(str(ctx.live_tmp), cv2.VideoWriter_fourcc(*'mp4v'), ctx.fps, ctx.live_size)
+        ctx.writer = FFmpegPipeWriter(ctx.dir / 'live.mp4', ctx.fps, ctx.live_size)
     frame = vis[:ctx.live_size[1], :ctx.live_size[0]]
     prev = getattr(ctx, 'live_prev', None)
     if prev is not None:                       # frame bị bỏ (realtime): lặp lại frame trước để video giữ đúng thời gian thật
@@ -1012,8 +1083,11 @@ def run_video(exp, key, d, M, vlm, art, mode='parallel', rt=None):
     ctx.gpu_peak_gb = {f'cuda:{i}': peak_mem_gb(i) for i in range(settings.N_GPU)}
     ctx.drain_clips()
     if ctx.writer is not None:
-        ctx.writer.release()
-        ctx.live_video = encode_browser_mp4(ctx.live_tmp, ctx.dir / 'live.mp4')
+        if hasattr(ctx.writer, 'close'):
+            ctx.live_video = ctx.writer.close()
+        else:
+            ctx.writer.release()
+            ctx.live_video = encode_browser_mp4(ctx.live_tmp, ctx.dir / 'live.mp4')
     if getattr(ctx.art, 'review', None) is not None:
         cv2.imwrite(str(ctx.dir / 'artifact_review.jpg'), ctx.art.review)
     if ctx.errors:

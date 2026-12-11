@@ -166,3 +166,109 @@ def test_border_sliver_rejected_while_real_paintings_kept():
     assert [947.8, 102.8, 960.0, 214.5] not in boxes
     assert [851.6, 123.0, 865.4, 153.0] in boxes
     assert [75.5, 88.3, 182.8, 172.3] in boxes
+
+
+def test_tiled_detection_catches_small_wall_paintings_and_filters_screen():
+    """Khi truyền native_frame (1920x1080), tiling phát hiện thêm tranh nhỏ và loại bỏ projector screen/chair."""
+    class _TiledStub(_StubSegmenter):
+        def detect(self, rgb, phrases, thr, text_thr):
+            self.calls.append((rgb.shape[:2], list(phrases), thr, text_thr))
+            if len(self.calls) == 1:
+                # Pass chính: chỉ bắt 1 bức tranh và 1 màn chiếu giả
+                return (
+                    [[400.0, 180.0, 480.0, 250.0], [20.0, 200.0, 220.0, 500.0]],
+                    ['painting', 'projector screen'],
+                    np.array([0.45, 0.60], dtype=np.float32),
+                )
+            # Các ô tile: bắt thêm 1 bức tranh nhỏ ở góc phải
+            if len(self.calls) == 3:
+                return (
+                    [[120.0, 80.0, 200.0, 150.0]],
+                    ['poster'],
+                    np.array([0.32], dtype=np.float32),
+                )
+            return [], [], np.array([], dtype=np.float32)
+
+        _detect_tiled = segmenter.GroundingDinoSAM._detect_tiled
+        sam_box_hires = segmenter.GroundingDinoSAM.sam_box_hires
+        _resize_crop_mask = staticmethod(segmenter.GroundingDinoSAM._resize_crop_mask)
+        _sam = lambda self, rgb, **kw: self.sam_box(rgb, kw['bboxes'][0])
+
+    stub = _TiledStub(([], [], np.array([], dtype=np.float32)))
+    work = np.zeros((540, 960, 3), dtype=np.uint8)
+    native = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    arts, _, _ = stub._segment(work, 0, [], {0: work}, {0: []}, native_frame=native)
+    assert len(stub.calls) == 5  # 1 pass chính + 4 ô (2x2)
+    labels = {a['label'] for a in arts}
+    assert 'projector screen' not in labels
+    assert 'painting' in labels and 'poster' in labels
+
+
+def test_rtsp_stream_bypasses_stale_artifact_cache(tmp_path=None):
+    """Luồng RTSP (.efstream) không dùng lại cache cũ và luôn trả source='computed'."""
+    import tempfile
+    from unittest import mock
+
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        stream_file = td_p / 'cam_test.efstream'
+        stream_file.write_text('{"url": "rtsp://example/stream1"}', encoding='utf-8')
+        work = np.zeros((540, 960, 3), dtype=np.uint8)
+        native = np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+        class _DummySeg:
+            spec = {'backend': 'gdino_sam'}
+
+            def get(self):
+                return self
+
+            def segment(self, frame, ref_idx, person_boxes, sample_frames, tracks, native_frame=None):
+                mk = np.zeros((540, 960), dtype=bool)
+                mk[100:150, 200:260] = True
+                return [dict(id=0, box=[200.0, 100.0, 260.0, 150.0], label='painting', score=0.5, pedestal=False)], {0: mk}, []
+
+        with mock.patch.object(segmenter, 'read_live_frames_with_native', return_value=({0: work}, {0: native})), \
+             mock.patch.object(segmenter, 'cuda_check', lambda *_: None), \
+             mock.patch.object(segmenter, 'artifact_cache_dir', side_effect=AssertionError('RTSP không được đọc/ghi cache')):
+            res = segmenter.prepare_artifacts(
+                'cam_test',
+                {'path': str(stream_file), 'fps': 25.0, 'n': 100, 'W': 960, 'H': 540, 'NW': 1920, 'NH': 1080, 'S': 2.0},
+                type('M', (), {'detector': None})(),
+                _DummySeg(),
+            )
+            assert res.error is None, res.error
+            assert res.timing['source'] == 'computed'
+            assert len(res.artifacts) == 1
+
+
+def test_videorun_replace_scene_artifacts_hot_updates_state():
+    """VideoRun.replace_scene_artifacts cập nhật union, dist, artifact_by_id và inter.dist_maps."""
+    import tempfile
+    from types import SimpleNamespace
+    from exhibitflow_gpu import engine, settings as efs
+    from exhibitflow_gpu.segmenter import ArtifactResult
+
+    with tempfile.TemporaryDirectory() as td:
+        old_out = efs.OUT
+        efs.OUT = Path(td)
+        try:
+            art = ArtifactResult('test_hot')
+            mk0 = np.zeros((54, 96), dtype=bool)
+            mk0[10:20, 10:20] = True
+            art.artifacts = [dict(id=0, box=[10.0, 10.0, 20.0, 20.0], label='painting', score=0.9)]
+            art.masks = {0: mk0}
+            art.scenes = [dict(start=0, ref_idx=0, artifacts=art.artifacts, masks=art.masks)]
+
+            d = {'fps': 25.0, 'n': 50, 'W': 96, 'H': 54, 'NW': 96, 'NH': 54, 'S': 1.0}
+            ctx = engine.VideoRun('exp', 'test_hot', d, SimpleNamespace(), SimpleNamespace(), 'parallel', dict(efs.RT), art)
+
+            mk1 = np.zeros((54, 96), dtype=bool)
+            mk1[30:40, 50:65] = True
+            new_arts = [dict(id=7, box=[50.0, 30.0, 65.0, 40.0], label='manual', score=1.0)]
+            ctx.replace_scene_artifacts(new_arts, {7: mk1}, scene_idx=0)
+
+            assert list(ctx.artifact_by_id.keys()) == [7]
+            assert ctx.scenes[0]['union'][35, 55] and not ctx.scenes[0]['union'][15, 15]
+            assert 7 in ctx.inter.dist_maps and 0 not in ctx.inter.dist_maps
+        finally:
+            efs.OUT = old_out

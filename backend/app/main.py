@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import csv
+import hashlib
 import io
 import json
 import os
@@ -49,6 +50,7 @@ from .preview_recorder import (
     read_first_jpeg,
     terminate_subprocess,
 )
+from .raw_recorder import RawRecordingManager
 from .sse import EventBroker, format_sse
 from .store import StateStore, create_state_store
 
@@ -69,6 +71,20 @@ def _safe_filename(name: str | None, fallback: str) -> str:
     raw = Path(name or fallback).name
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).strip("._")
     return cleaned or fallback
+
+
+def _camera_preset_key(source: str) -> str:
+    """Build a deterministic artifact key for a camera URL (with credentials stripped)."""
+    raw = (source or "").strip()
+    parsed = urlparse(raw)
+    if parsed.scheme and parsed.netloc:
+        host = parsed.hostname or ""
+        port = f":{parsed.port}" if parsed.port else ""
+        canonical = f"{parsed.scheme.lower()}://{host}{port}{parsed.path or ''}"
+    else:
+        canonical = raw
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+    return f"camera_presets/{digest}.json"
 
 
 def _backend_system_stats() -> dict[str, Any]:
@@ -114,12 +130,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         gpu=gpu,
         broker=broker,
     )
+    raw_recorder = RawRecordingManager(artifacts=artifacts)
     dispatcher = JobDispatcher(
         settings=cfg,
         store=store,
         artifacts=artifacts,
         gpu=gpu,
         broker=broker,
+        raw_recorder=raw_recorder,
     )
 
     @asynccontextmanager
@@ -128,6 +146,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             yield
         finally:
+            await raw_recorder.close_all()
             await preview_recorder.close_all()
             await dispatcher.stop()
             await gpu.aclose()
@@ -162,6 +181,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.metrics = metrics
     app.state.dispatcher = dispatcher
     app.state.preview_recorder = preview_recorder
+    app.state.raw_recorder = raw_recorder
 
     app.add_middleware(PrometheusASGIMiddleware, metrics=metrics)
 
@@ -607,6 +627,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 broker.publish(f"job:{job_id}", "done", enriched)
             return {"status": "cancelled"}
         await gpu.cancel_job(job_id)
+        if raw_recorder.has_session(job_id):
+            raw_key = await raw_recorder.stop_and_finalize(job_id)
+            if raw_key:
+                store.update_job(job_id, raw_video_key=raw_key)
         return {"status": "cancelling"}
 
     @app.post("/api/jobs/{job_id}/finish", dependencies=hdr_auth)
@@ -710,6 +734,108 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if res is not None:
                 return res
         return {"meta": None, "status": None, "events": [], "job": job.get("status")}
+
+    def _raise_gpu_http(exc: GPUClientError) -> None:
+        raise HTTPException(exc.status_code if 400 <= exc.status_code < 600 else 502, exc.detail)
+
+    @app.get("/api/jobs/{job_id}/masks", dependencies=hdr_auth)
+    async def get_job_masks(job_id: str) -> dict[str, Any]:
+        _get_job_or_404(job_id)
+        try:
+            return await gpu.get_job_masks(job_id)
+        except GPUClientError as exc:
+            _raise_gpu_http(exc)
+
+    @app.post("/api/jobs/{job_id}/masks/add", dependencies=hdr_auth)
+    async def add_job_mask(job_id: str, request: Request) -> dict[str, Any]:
+        _get_job_or_404(job_id)
+        body = await request.json()
+        try:
+            return await gpu.add_job_mask(job_id, body or {})
+        except GPUClientError as exc:
+            _raise_gpu_http(exc)
+
+    @app.delete("/api/jobs/{job_id}/masks/{artifact_id}", dependencies=hdr_auth)
+    async def delete_job_mask(job_id: str, artifact_id: int) -> dict[str, Any]:
+        _get_job_or_404(job_id)
+        try:
+            return await gpu.delete_job_mask(job_id, artifact_id)
+        except GPUClientError as exc:
+            _raise_gpu_http(exc)
+
+    @app.post("/api/jobs/{job_id}/masks/clear", dependencies=hdr_auth)
+    async def clear_job_masks(job_id: str) -> dict[str, Any]:
+        _get_job_or_404(job_id)
+        try:
+            return await gpu.clear_job_masks(job_id)
+        except GPUClientError as exc:
+            _raise_gpu_http(exc)
+
+    @app.post("/api/jobs/{job_id}/masks/resegment", dependencies=hdr_auth)
+    async def resegment_job_masks(job_id: str) -> dict[str, Any]:
+        _get_job_or_404(job_id)
+        try:
+            return await gpu.resegment_job_masks(job_id)
+        except GPUClientError as exc:
+            _raise_gpu_http(exc)
+
+    @app.post("/api/jobs/{job_id}/masks/preset/save", dependencies=hdr_auth)
+    async def save_job_mask_preset(job_id: str) -> dict[str, Any]:
+        job = _get_job_or_404(job_id)
+        src = (job.get("source") or job.get("name") or job_id).strip()
+        try:
+            masks_data = await gpu.get_job_masks(job_id)
+        except GPUClientError as exc:
+            _raise_gpu_http(exc)
+        preset_key = _camera_preset_key(src)
+        preset_obj = {
+            "saved_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "source_masked": mask_stream_url(src),
+            "width": masks_data.get("width", 960),
+            "height": masks_data.get("height", 540),
+            "artifacts": masks_data.get("artifacts") or [],
+        }
+        artifacts.put_bytes(
+            preset_key,
+            json.dumps(preset_obj, ensure_ascii=False, indent=2).encode("utf-8"),
+            content_type="application/json",
+        )
+        return {
+            "ok": True,
+            "count": len(preset_obj["artifacts"]),
+            "saved_at": preset_obj["saved_at"],
+        }
+
+    @app.post("/api/jobs/{job_id}/masks/preset/load", dependencies=hdr_auth)
+    async def load_job_mask_preset(job_id: str) -> dict[str, Any]:
+        job = _get_job_or_404(job_id)
+        src = (job.get("source") or job.get("name") or job_id).strip()
+        preset_key = _camera_preset_key(src)
+        if not artifacts.exists(preset_key):
+            raise HTTPException(404, "Chưa có preset mask nào được lưu cho camera này")
+        preset_obj = json.loads(artifacts.get_bytes(preset_key).decode("utf-8"))
+        try:
+            return await gpu.apply_job_masks(job_id, preset_obj.get("artifacts") or [])
+        except GPUClientError as exc:
+            _raise_gpu_http(exc)
+
+    @app.get("/api/camera-presets", dependencies=hdr_auth)
+    def get_camera_preset_info(source: str = "") -> dict[str, Any]:
+        src = (source or "").strip()
+        if not src:
+            return {"exists": False, "count": 0, "saved_at": None}
+        preset_key = _camera_preset_key(src)
+        if not artifacts.exists(preset_key):
+            return {"exists": False, "count": 0, "saved_at": None}
+        try:
+            obj = json.loads(artifacts.get_bytes(preset_key).decode("utf-8"))
+            return {
+                "exists": True,
+                "count": len(obj.get("artifacts") or []),
+                "saved_at": obj.get("saved_at"),
+            }
+        except Exception:  # noqa: BLE001
+            return {"exists": False, "count": 0, "saved_at": None}
 
     async def _slice_alert_clip_from_video(
         job_id: str,
@@ -1349,7 +1475,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def job_video(job_id: str, kind: str = "live") -> Response:
         job = _get_job_or_404(job_id)
         upload_key = job.get("upload_key")
-        if kind == "original":
+        raw_key = f"jobs/{job_id}/raw.mp4"
+        raw_live_key = f"jobs/{job_id}/raw_live.mp4"
+        if kind in ("original", "raw"):
+            if artifacts.exists(raw_key):
+                return _serve_artifact(raw_key, media_type="video/mp4")
+            if artifacts.exists(raw_live_key):
+                return _serve_artifact(raw_live_key, media_type="video/mp4")
             if upload_key and artifacts.exists(upload_key):
                 return _serve_artifact(upload_key, media_type="video/mp4")
             raise HTTPException(404, "Không còn video gốc")
@@ -1358,6 +1490,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if job.get("artifacts_synced"):
             if artifacts.exists(live_key):
                 return _serve_artifact(live_key, media_type="video/mp4")
+            if artifacts.exists(raw_key):
+                return _serve_artifact(raw_key, media_type="video/mp4")
             if upload_key and artifacts.exists(upload_key):
                 return _serve_artifact(upload_key, media_type="video/mp4")
             raise HTTPException(404, "Không có video kết quả")
@@ -1366,6 +1500,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raw = await gpu.fetch_artifact_bytes(job_id, "live.mp4")
             if raw is not None:
                 return Response(raw, media_type="video/mp4")
+        if artifacts.exists(raw_key):
+            return _serve_artifact(raw_key, media_type="video/mp4")
         if upload_key and artifacts.exists(upload_key):
             return _serve_artifact(upload_key, media_type="video/mp4")
         raise HTTPException(404, "Chưa có video")

@@ -575,6 +575,78 @@ def create_worker_app(
             raise HTTPException(404, "Job not found")
         return res
 
+    @app.get("/internal/jobs/{job_id}/masks", dependencies=auth_dep)
+    def get_job_masks(job_id: str):
+        if not hasattr(runtime, "get_job_masks"):
+            return {"width": 960, "height": 540, "count": 0, "artifacts": []}
+        try:
+            return runtime.get_job_masks(job_id)
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/internal/jobs/{job_id}/masks/add", dependencies=auth_dep)
+    async def add_job_mask(job_id: str, request: Request):
+        if not hasattr(runtime, "add_job_mask"):
+            raise HTTPException(501, "Live mask editing is not supported in demo mode")
+        body = await request.json()
+        try:
+            return await asyncio.to_thread(runtime.add_job_mask, job_id, body or {})
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.delete("/internal/jobs/{job_id}/masks/{artifact_id}", dependencies=auth_dep)
+    def delete_job_mask(job_id: str, artifact_id: int):
+        if not hasattr(runtime, "delete_job_mask"):
+            raise HTTPException(501, "Live mask editing is not supported in demo mode")
+        try:
+            return runtime.delete_job_mask(job_id, artifact_id)
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/internal/jobs/{job_id}/masks/clear", dependencies=auth_dep)
+    def clear_job_masks(job_id: str):
+        if not hasattr(runtime, "clear_job_masks"):
+            raise HTTPException(501, "Live mask editing is not supported in demo mode")
+        try:
+            return runtime.clear_job_masks(job_id)
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/internal/jobs/{job_id}/masks/resegment", dependencies=auth_dep)
+    async def resegment_job_masks(job_id: str):
+        if not hasattr(runtime, "resegment_job_masks"):
+            raise HTTPException(501, "Live mask editing is not supported in demo mode")
+        try:
+            return await asyncio.to_thread(runtime.resegment_job_masks, job_id)
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/internal/jobs/{job_id}/masks/apply", dependencies=auth_dep)
+    async def apply_job_masks(job_id: str, request: Request):
+        if not hasattr(runtime, "apply_job_masks"):
+            raise HTTPException(501, "Live mask editing is not supported in demo mode")
+        body = await request.json()
+        try:
+            return runtime.apply_job_masks(job_id, body or {})
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
     @app.get("/internal/jobs/{job_id}/alerts/{alert_ref}/clip", dependencies=auth_dep)
     def alert_clip(job_id: str, alert_ref: str):
         if runtime.get_job(job_id) is None:

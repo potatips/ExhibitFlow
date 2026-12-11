@@ -42,43 +42,117 @@ function exMetaById(){
   for(const a of (DATA&&DATA.arts)||[])m.set(a.id,a);
   return m;
 }
+function eventExhibitsFromData(){
+  if(!(DATA&&DATA.real&&DATA.arts&&DATA.arts.length))return [];
+  const nw=(DATA.meta&&(DATA.meta.nw||DATA.meta.width))||960;
+  const nh=(DATA.meta&&DATA.meta.height&&DATA.meta.width)?(DATA.meta.height*(nw/DATA.meta.width)):540;
+  return DATA.arts.map((a,idx)=>{
+    const hasBox=Array.isArray(a.box)&&a.box.length===4;
+    const x=hasBox?clamp(((a.box[0]+a.box[2])/2)/nw,0,1):(idx+0.5)/DATA.arts.length;
+    const y=hasBox?clamp(a.box[3]/nh,0,1):0.5;
+    return{id:a.id,label:a.name||'',pedestal:!!a.pedestal,x,y};
+  });
+}
 function exData(){
   if(S.running&&S.progress<100)return null;
   if(typeof SITEDATA!=='undefined'&&SITEDATA&&SITEDATA.exhibits&&SITEDATA.exhibits.length){
     const stats=SITEDATA.exStats||(SITEDATA.exStats=EFExhibits.stats(SITEDATA.frames,SITEDATA.exhibits));
-    return{stats,isMetric:true,duration:SITEDATA.duration||0};
+    const dz=(SITEDATA.analytics&&SITEDATA.analytics.space&&SITEDATA.analytics.space.deadZoneClusters)||[];
+    return{stats,isMetric:true,duration:SITEDATA.duration||0,frames:SITEDATA.frames,exhibits:SITEDATA.exhibits,bounds:SITEDATA.bounds,deadZones:dz,opts:{},cache:SITEDATA,source:'site'};
   }
   if(typeof MAP!=='undefined'&&MAP&&MAP.keys&&MAP.keys.length&&MAP.arts&&MAP.arts.length){
-    if(!MAP.exStats){
-      const frames=(MAP.series&&MAP.series.frames)||MAP.keys.map(k=>({t:k/MAP.fps,people:MAP.frames[k].map(q=>({id:q[0],x:q[1],y:q[2]}))}));
+    if(!MAP.exFrames){
+      MAP.exFrames=(MAP.series&&MAP.series.frames)||MAP.keys.map(k=>({t:k/MAP.fps,people:MAP.frames[k].map(q=>({id:q[0],x:q[1],y:q[2]}))}));
       const meta=exMetaById();
-      const exhibits=MAP.arts.map(a=>{const m=meta.get(a.id);return{id:a.id,label:a.label||(m&&m.name)||'',pedestal:a.pedestal!=null?!!a.pedestal:!!(m&&m.pedestal),x:a.x,y:a.y}});
-      MAP.exStats=EFExhibits.stats(frames,exhibits,MAP_EX_OPTS);
+      MAP.exExhibits=MAP.arts.map(a=>{const m=meta.get(a.id);return{id:a.id,label:a.label||(m&&m.name)||'',pedestal:a.pedestal!=null?!!a.pedestal:!!(m&&m.pedestal),x:a.x,y:a.y}});
     }
+    if(!MAP.exStats)MAP.exStats=EFExhibits.stats(MAP.exFrames,MAP.exExhibits,MAP_EX_OPTS);
+    if(!MAP.analytics&&typeof ensureRealAnalytics==='function')ensureRealAnalytics();
+    const dz=(MAP.analytics&&MAP.analytics.space&&MAP.analytics.space.deadZoneClusters)||[];
     const dur=MAP.keys.length?(MAP.keys[MAP.keys.length-1]/Math.max(MAP.fps||25,1)):(D||0);
-    return{stats:MAP.exStats,isMetric:false,duration:dur};
+    if(MAP.exStats.rows.some(r=>r.totalSec>0)||!(DATA&&DATA.real&&DATA.events&&DATA.events.length)){
+      return{stats:MAP.exStats,isMetric:false,duration:dur,frames:MAP.exFrames,exhibits:MAP.exExhibits,bounds:[0,0,1,1],deadZones:dz,opts:MAP_EX_OPTS,cache:MAP,source:'map'};
+    }
+  }
+  if(DATA&&DATA.real&&DATA.arts&&DATA.arts.length&&typeof EFExhibits.fromEvents==='function'){
+    if(!DATA.eventEx){
+      const exhibits=eventExhibitsFromData();
+      const totalVisitors=Math.max((DATA.raw&&DATA.raw.summary&&DATA.raw.summary.n_people_tracks)||0,(typeof MAP!=='undefined'&&MAP&&MAP.exStats&&MAP.exStats.visitors)||0);
+      const evStats=EFExhibits.fromEvents(DATA.events||[],exhibits,{totalVisitors});
+      DATA.eventEx={exhibits,evStats,layoutRec:null};
+    }
+    const dz=(typeof MAP!=='undefined'&&MAP&&MAP.analytics&&MAP.analytics.space&&MAP.analytics.space.deadZoneClusters)||[];
+    const dur=D||(DATA.meta&&DATA.meta.duration)||0;
+    return{stats:{visitors:DATA.eventEx.evStats.visitors,rows:DATA.eventEx.evStats.rows},isMetric:false,duration:dur,frames:DATA.eventEx.evStats.frames,exhibits:DATA.eventEx.exhibits,bounds:[0,0,1,1],deadZones:dz,opts:{reach:0.05,still:0.03,minStop:1.0,clusterDist:0.22},cache:DATA.eventEx,source:'events'};
   }
   if(DATA&&!DATA.real&&S.loaded&&DATA.arts&&DATA.arts.length&&DATA.tracks&&DATA.tracks.length){
-    if(!DATA.exStats){
+    if(!DATA.exFrames){
       const dt=.5,frames=[];
       for(let t=0;t<=D+1e-6;t+=dt)frames.push({t:+t.toFixed(3),people:activeAt(t).map(p=>({id:p.id,x:p.fx,y:p.fy}))});
-      const exhibits=DATA.arts.map(a=>({id:a.id,label:a.name||'',pedestal:!!a.pedestal,x:a.fx,y:a.fy}));
-      DATA.exStats=EFExhibits.stats(frames,exhibits,MAP_EX_OPTS);
+      DATA.exFrames=frames;
+      DATA.exExhibits=DATA.arts.map(a=>({id:a.id,label:a.name||'',pedestal:!!a.pedestal,x:a.fx,y:a.fy}));
     }
-    return{stats:DATA.exStats,isMetric:false,duration:D||0};
+    if(!DATA.exStats)DATA.exStats=EFExhibits.stats(DATA.exFrames,DATA.exExhibits,MAP_EX_OPTS);
+    if(!DATA.analytics&&typeof ensureDemoAnalytics==='function')ensureDemoAnalytics();
+    const dz=(DATA.analytics&&DATA.analytics.space&&DATA.analytics.space.deadZoneClusters)||[];
+    return{stats:DATA.exStats,isMetric:false,duration:D||0,frames:DATA.exFrames,exhibits:DATA.exExhibits,bounds:[0,0,1,1],deadZones:dz,opts:MAP_EX_OPTS,cache:DATA,source:'demo'};
   }
   return null;
 }
-function renderExStats(){
-  const box=$('#exStats');if(!box)return;
+function renderLayoutRecs(){
+  const box=$('#exLayoutCard');if(!box||typeof EFLayoutRec==='undefined')return;
   const info=exData();box.hidden=!info;if(!info)return;
+  const rec=info.cache.layoutRec||(info.cache.layoutRec=EFLayoutRec.recommend({
+    frames:info.frames,exhibits:info.exhibits,stats:info.stats,
+    deadZones:info.deadZones,bounds:info.bounds,isMetric:info.isMetric
+  },info.opts));
+  const badge=$('#exLayoutBadge');
+  if(rec.status==='imbalanced'){badge.className='status-tag warn';badge.textContent='Needs Rebalancing'}
+  else if(rec.status==='balanced'){badge.className='status-tag ok';badge.textContent='Well Balanced'}
+  else{badge.className='status-tag';badge.textContent='Limited Data'}
+  $('#exLayoutSummary').innerHTML=[
+    `<span class="exlayout-chip">Balance <b>${rec.balanceScore}/100</b></span>`,
+    `<span class="exlayout-chip hot"><b>${rec.hotCount}</b> Hot</span>`,
+    `<span class="exlayout-chip cold"><b>${rec.coldCount}</b> Cold</span>`,
+    `<span class="exlayout-chip">Peak <b>${rec.peakConcurrent}</b> concurrent</span>`
+  ].join('');
+  const list=$('#exLayoutList');
+  if(rec.status==='insufficient_exhibits'){
+    list.innerHTML='<div class="exlayout-state">At least 2 mapped exhibits are required to generate rearrangement recommendations.</div>';
+  }else if(rec.status==='no_stops'){
+    list.innerHTML='<div class="exlayout-state">No visitor stops have been recorded at exhibits yet.</div>';
+  }else if(rec.status==='balanced'||!rec.recommendations.length){
+    list.innerHTML=`<div class="exlayout-state ok">Visitor dwell is well balanced across exhibits (Balance ${rec.balanceScore}/100). No layout changes needed.</div>`;
+  }else{
+    const typeLabel={swap:'Swap / Interleave',relocate:'Relocate to Open Zone',spread:'Spacing & Signage'};
+    const priLabel={high:'High',medium:'Medium',low:'Low'};
+    list.innerHTML=rec.recommendations.map(r=>`
+      <div class="exrec">
+        <div class="exrec-top">
+          <span class="exrec-act act-${esc(r.type)}">${esc(typeLabel[r.type]||r.type)}</span>
+          <span class="exrec-pri pri-${esc(r.priority)}">${esc(priLabel[r.priority]||r.priority)}</span>
+        </div>
+        <div class="exrec-title">${esc(r.title)}</div>
+        <p class="exrec-reason">${esc(r.reason)}</p>
+        <p class="exrec-impact">${esc(r.expectedImpact)}</p>
+        ${r.crossTypeWarning?`<p class="exrec-warn">${esc(r.crossTypeWarning)}</p>`:''}
+      </div>`).join('');
+  }
+  $('#exLayoutNote').textContent=`Computed from peak concurrent visitors, stop dwell share across ${rec.totalExhibits} exhibits, spatial clustering, and dead-zone availability${info.source==='events'?' (camera interaction fallback)':''}.`;
+}
+function renderExStats(){
+  const box=$('#exStats');if(!box){renderLayoutRecs();return}
+  const info=exData();box.hidden=!info;if(!info){renderLayoutRecs();return}
   const {stats:d,isMetric,duration}=info;
   $('#exRows').innerHTML=d.rows.filter(r=>r.totalSec).map(r=>`<tr><td><b>#${r.id}</b><small>${esc(EFExhibits.kind(r))}</small></td><td>${r.visitors.length} · ${Math.round(r.share*100)}%<small>${r.visitors.map(v=>'#'+v).join(', ')}</small></td><td class="num">${r.totalSec.toFixed(1)} s</td><td class="num">${r.avgSec.toFixed(1)} s</td><td>${EFExhibits.level(r,d.rows)}</td></tr>`).join('');
   const none=d.rows.filter(r=>!r.totalSec).map(r=>'#'+r.id);
   if(!d.rows.some(r=>r.totalSec))$('#exRows').innerHTML='<tr class="none"><td colspan="5">No visitors have stopped in front of exhibits yet.</td></tr>';
   $('#exNone').textContent=none.length?`No stops yet (${none.length} exhibits): ${none.join(', ')}`:'';
   const scopeDesc=isMetric?`within ${EFExhibits.REACH} m in front of the exhibit`:`around the exhibit on the 2D map`;
-  $('#exNote').textContent=`Estimated from map position: visitor stationary ${scopeDesc} for at least ${EFExhibits.MIN_STOP} s (gaze direction unknown) · ${d.visitors} visitors, video ${duration.toFixed(0)} s.`;
+  $('#exNote').textContent=info.source==='events'
+    ?`Estimated from camera interaction events (2D wall-projection fallback) · ${d.visitors} visitors, video ${duration.toFixed(0)} s.`
+    :`Estimated from map position: visitor stationary ${scopeDesc} for at least ${EFExhibits.MIN_STOP} s (gaze direction unknown) · ${d.visitors} visitors, video ${duration.toFixed(0)} s.`;
+  renderLayoutRecs();
 }
 if($('#exCsv'))$('#exCsv').onclick=()=>{
   const info=exData();if(!info)return;
@@ -686,7 +760,7 @@ const noisyLog=l=>/\d+%\||it\/s|s\/it|^Fetching \d+ files|\[\d+:\d+<|[█▏▎�
 function stageLine(j,seen){if(j.status==='running'&&!seen.has('run')){seen.add('run');logLine('Analyzing video…')}}
 function logLine(m,isErr){const el=$('#srcmsg');el.textContent=m;el.className='srcmsg'+((isErr||/^(Error|No |Camera |Missing|Failed)/i.test(m))?' err':'')}
 function setStatus(t){$('#vstat').textContent=t}
-function setBusy(b){S.running=b;$('#modeSel').classList.toggle('lock',b);$('#runBtn').disabled=b;$('#stopBtn').disabled=!b;$('#uploadBtn').disabled=b;$('#src').disabled=b;$('#camSel').disabled=b;$('#camUrl').disabled=b;if(b)$('#runBtn').textContent='Running…';else{applySourceUI();if(typeof renderExStats==='function')renderExStats()}if(typeof renderCalBox==='function')renderCalBox()}
+function setBusy(b){S.running=b;$('#modeSel').classList.toggle('lock',b);$('#runBtn').disabled=b;$('#stopBtn').disabled=!b;$('#uploadBtn').disabled=b;$('#src').disabled=b;$('#camSel').disabled=b;$('#camUrl').disabled=b;if(b){$('#runBtn').textContent='Running…';$('#stopBtn').textContent='Stop'}else{S.forceCancel=false;$('#stopBtn').textContent='Stop';if($('#forceCancelBtn'))$('#forceCancelBtn').hidden=true;applySourceUI();if(typeof renderExStats==='function')renderExStats()}if(typeof renderCalBox==='function')renderCalBox()}
 
 /* ---------- System status ---------- */
 let SYS=null;const sim={cpu:6,ram:2.4,gpu:0,vram:.3};
@@ -767,7 +841,17 @@ function renderTimeline(){const tl=$('#tl');tl.querySelectorAll('.seg').forEach(
   $('#occ').setAttribute('viewBox','0 0 100 100');$('#occ').innerHTML=`<polyline points="0,100 ${pts} 100,100" fill="rgba(25,35,43,.07)" stroke="rgba(25,35,43,.4)" stroke-width=".8" vector-effect="non-scaling-stroke"/>`}
 function renderAll(){renderKpis();renderAlerts();renderTimeline();renderExStats();if(typeof renderAnalytics==='function')renderAnalytics()}
 
-function hideLive(){if(LIVE&&LIVE._wsClose){try{LIVE._wsClose()}catch{}}LIVE=null;const img=$('#liveimg');img.onload=null;img.onerror=null;img.hidden=true;$('#rthud').hidden=true;const u=img.src;if(u&&u.startsWith('blob:'))URL.revokeObjectURL(u);img.removeAttribute('src')}
+const MASK_EDIT={on:false,mode:'add',busy:false,arts:[],hoverId:null,drag:null,pendingPt:null,fetchedFor:null,presetCheckedFor:null};
+function resetMaskEditor(){
+  MASK_EDIT.on=false;MASK_EDIT.mode='add';MASK_EDIT.busy=false;MASK_EDIT.arts=[];MASK_EDIT.hoverId=null;MASK_EDIT.drag=null;MASK_EDIT.pendingPt=null;MASK_EDIT.fetchedFor=null;MASK_EDIT.presetCheckedFor=null;
+  if($('#maskBar'))$('#maskBar').hidden=true;
+  if($('#maskEditBtn'))$('#maskEditBtn').setAttribute('aria-pressed','false');
+  if($('#maskModeAdd'))$('#maskModeAdd').hidden=true;
+  if($('#maskModeDel'))$('#maskModeDel').hidden=true;
+  if($('#maskCountPill'))$('#maskCountPill').textContent='0 exhibits';
+  if($('#scene'))$('#scene').classList.remove('mask-edit','del');
+}
+function hideLive(){if(LIVE&&LIVE._wsClose){try{LIVE._wsClose()}catch{}}LIVE=null;resetMaskEditor();const img=$('#liveimg');img.onload=null;img.onerror=null;img.hidden=true;$('#rthud').hidden=true;const u=img.src;if(u&&u.startsWith('blob:'))URL.revokeObjectURL(u);img.removeAttribute('src')}
 function loadData(data,videoURL,opts={}){
   hideLive();S.liveSim=false;
   DATA=data;D=data.meta.duration;derive();S.t=0;S.loaded=true;S.filter='all';
@@ -784,7 +868,7 @@ function loadData(data,videoURL,opts={}){
 function resetData(){resetMap();hideLive();S.liveSim=false;DATA=EMPTY;D=60;derive();S.loaded=false;S.t=0;document.body.classList.remove('real');$('#map').hidden=false;$('#mapNote').hidden=true;setPlaying(false);renderAll()}
 
 /* ---------- Map 2D thật (multicam-2d-floorplan-tracker qua backend): ảnh map + vị trí người / hiện vật ---------- */
-const MAP0=()=>({ver:-1,img:null,people:[],arts:[],frames:null,keys:null,fps:25,shown:0,hist:[],flagged:new Map(),series:null,part:null,heat:null,analytics:null,exStats:null,liveDots:null});
+const MAP0=()=>({ver:-1,img:null,people:[],arts:[],frames:null,keys:null,fps:25,shown:0,hist:[],flagged:new Map(),series:null,part:null,heat:null,analytics:null,exStats:null,exFrames:null,exExhibits:null,layoutRec:null,liveDots:null});
 let MAP=MAP0();
 function resetMap(){MAP=MAP0();if(typeof SITEDATA!=='undefined')SITEDATA=null}
 const newLiveDots=()=>({cam:null,dots:new Map(),trails:new Map(),flagged:new Map(),at:0});
@@ -838,8 +922,8 @@ async function pollMap(id,alive,full){
       if(!last||t>last.t){MAP.hist.push({t,people:MAP.people.map(p=>({id:p.id,x:p.x,y:p.y}))});
         for(const p of MAP.people)if(p.state==='alert'&&!MAP.flagged.has(p.id))MAP.flagged.set(p.id,{id:p.id,behavior:'stealing',start:t})}
       feedLiveDots(MAP,MAP.people,null,null,d.has_frame!==false)}
-    if(full&&d.frames){MAP.frames=d.frames;MAP.keys=Object.keys(d.frames).map(Number).sort((a,b)=>a-b);MAP.series=null;MAP.part=null;MAP.heat=null;MAP.analytics=null;MAP.exStats=null;if(typeof renderAnalytics==='function')renderAnalytics();if(typeof renderExStats==='function')renderExStats()}
-  }catch{}}
+    if(full&&d.frames){MAP.frames=d.frames;MAP.keys=Object.keys(d.frames).map(Number).sort((a,b)=>a-b);MAP.series=null;MAP.part=null;MAP.heat=null;MAP.analytics=null;MAP.exStats=null;MAP.exFrames=null;MAP.exExhibits=null;MAP.layoutRec=null;if(typeof renderAnalytics==='function')renderAnalytics();if(typeof renderExStats==='function')renderExStats()}
+  }catch(err){console.warn('pollMap error:',err)}}
 async function mapLoop(id,alive){while(alive()){await pollMap(id,alive,false);await sleep(LIVE?150:1000)}}
 function mapScene(t){
   const done=!LIVE&&!!MAP.keys&&MAP.keys.length>0;
@@ -928,7 +1012,7 @@ function paint(){
   const t=S.t,L=$('#live'),tl=$('#tl');
   const hasTimeline=S.loaded||!!S.videoURL||!!LIVE;
   if(tl){tl.setAttribute('aria-valuemax',String(Math.round(hasTimeline?D:0)));tl.setAttribute('aria-valuenow',String(Math.round(hasTimeline?t:0)))}
-  if(LIVE){const {x,w,h}=fit($('#scene'));if(w>=30&&h>=30)x.clearRect(0,0,w,h);
+  if(LIVE){const {x,w,h}=fit($('#scene'));if(w>=30&&h>=30){x.clearRect(0,0,w,h);if(!LIVE.preview)drawLiveMaskOverlay(x,w,h)}
     $('#ph').style.left=(D?t/D*100:0)+'%';$('#time').textContent=fmt(t)+' / '+fmt(D);L.hidden=false;
     if(LIVE.banner&&performance.now()<LIVE.banner.until){L.className='live '+LIVE.banner.cls;L.textContent=LIVE.banner.text}else{L.className='live grn';L.textContent='● LIVE'}
     {const m=drawMapPanel(t);$('#mapCount').textContent=(m?MAP.shown:0)+' '+(MAP.unit||'people');drawMapPanels(t)}
@@ -1452,17 +1536,40 @@ async function runRealtime(src,cam){
     }catch{}
   }
 
-  const seen=new Set();let key=null,finishing=false,curStatus='queued';
+  const seen=new Set();let key=null,finishing=false,curStatus='queued',forceCancelled=false;
   try{
     for(;;){
+      if(S.forceCancel){
+        forceCancelled=true;S.forceCancel=false;S.cancel=false;
+        if(jobSSE)jobSSE.close();
+        setStatus('Cancelling…');logLine('Force cancelling (raw recording on backend will be preserved)…');
+        await API.cancel(id);
+        for(let w=0;w<15;w++){
+          try{const j2=await API.job(id);if(j2&&(j2.status==='cancelled'||j2.status==='done'||j2.status==='error'))break}catch{}
+          await sleep(250);
+        }
+        stop=true;LIVE=null;
+        if(typeof loadJobs==='function')loadJobs();
+        return stopped();
+      }
       if(S.cancel){
-        if(cam&&curStatus==='running'&&!finishing){
+        if(finishing){
+          S.cancel=false;
+        }else if(cam&&curStatus==='running'){
           finishing=true;S.cancel=false;
+          $('#stopBtn').disabled=true;$('#stopBtn').textContent='Saving…';
+          if($('#forceCancelBtn'))$('#forceCancelBtn').hidden=false;
           setStatus('Finalizing…');logLine('Stopping camera stream and saving results & alert clips…');
           await API.finish(id);
         }else{
           if(jobSSE)jobSSE.close();await API.cancel(id);stop=true;LIVE=null;return stopped();
         }
+      }
+      if(LIVE===mine&&LIVE.hasFrame&&S.jobId===id&&MASK_EDIT.fetchedFor!==id){
+        MASK_EDIT.fetchedFor=id;
+        if($('#maskBar'))$('#maskBar').hidden=false;
+        refreshLiveMasks().catch(()=>{});
+        if(src&&MASK_EDIT.presetCheckedFor!==id){MASK_EDIT.presetCheckedFor=id;checkCameraPreset(src).catch(()=>{})}
       }
       let j=lastJobData;
       if(!j||(j.status!=='done'&&j.status!=='error'&&j.status!=='cancelled')){
@@ -2205,6 +2312,186 @@ $('#file').onchange=e=>{const fs=[...e.target.files];S.files=fs;CAMRES=[];CAMIDX
 $('#src').oninput=()=>{S.file=null;S.files=[];renderCalBox()};
 $('#runBtn').onclick=startAnalysis;
 $('#stopBtn').onclick=()=>{S.cancel=true;logLine('Stopping…')};
+if($('#forceCancelBtn'))$('#forceCancelBtn').onclick=()=>{S.forceCancel=true;logLine('Force cancelling…')};
+
+/* ---------- Live Interactive SAM Mask Editor ---------- */
+function getRenderedImageRect(img,canvas){
+  const cw=canvas.clientWidth||canvas.width,ch=canvas.clientHeight||canvas.height;
+  const nw=(img&&img.naturalWidth)||0,nh=(img&&img.naturalHeight)||0;
+  if(!nw||!nh)return{ox:0,oy:0,rw:cw,rh:ch};
+  const s=Math.min(cw/nw,ch/nh),rw=nw*s,rh=nh*s;
+  return{ox:(cw-rw)/2,oy:(ch-rh)/2,rw,rh};
+}
+function pointInPoly(px,py,poly){
+  let inside=false;
+  for(let i=0,j=poly.length-1;i<poly.length;j=i++){
+    const xi=poly[i][0],yi=poly[i][1],xj=poly[j][0],yj=poly[j][1];
+    if(((yi>py)!==(yj>py))&&(px<(xj-xi)*(py-yi)/((yj-yi)||1e-9)+xi))inside=!inside;
+  }
+  return inside;
+}
+function hitTestMask(nx,ny){
+  for(let k=MASK_EDIT.arts.length-1;k>=0;k--){
+    const a=MASK_EDIT.arts[k];
+    for(const poly of (a.contours_norm||[])){
+      if(poly.length>=3&&pointInPoly(nx,ny,poly))return a.id;
+    }
+    const b=a.box_norm;
+    if(b&&b.length===4&&nx>=b[0]&&nx<=b[2]&&ny>=b[1]&&ny<=b[3])return a.id;
+  }
+  return null;
+}
+function setMaskData(data){
+  MASK_EDIT.arts=(data&&Array.isArray(data.artifacts))?data.artifacts:[];
+  if($('#maskCountPill'))$('#maskCountPill').textContent=`${MASK_EDIT.arts.length} exhibit${MASK_EDIT.arts.length===1?'':'s'}`;
+}
+async function refreshLiveMasks(){
+  if(!S.jobId||!LIVE||LIVE.preview)return;
+  const data=await(await API.f(`/api/jobs/${S.jobId}/masks`)).json();
+  setMaskData(data);
+}
+async function checkCameraPreset(src){
+  const btn=$('#maskLoadPresetBtn');if(!btn)return;
+  const info=await(await API.f(`/api/camera-presets?source=${encodeURIComponent(src)}`)).json();
+  btn.textContent=info&&info.exists?`Load Preset (${info.count})`:'Load Preset';
+  btn.disabled=!(info&&info.exists);
+}
+function setMaskEditMode(on,mode){
+  MASK_EDIT.on=!!on;
+  if(mode)MASK_EDIT.mode=mode;
+  const btn=$('#maskEditBtn'),sc=$('#scene');
+  if(btn)btn.setAttribute('aria-pressed',MASK_EDIT.on?'true':'false');
+  if($('#maskModeAdd')){$('#maskModeAdd').hidden=!MASK_EDIT.on;$('#maskModeAdd').classList.toggle('on',MASK_EDIT.mode==='add')}
+  if($('#maskModeDel')){$('#maskModeDel').hidden=!MASK_EDIT.on;$('#maskModeDel').classList.toggle('on',MASK_EDIT.mode==='del')}
+  if(sc){sc.classList.toggle('mask-edit',MASK_EDIT.on);sc.classList.toggle('del',MASK_EDIT.on&&MASK_EDIT.mode==='del')}
+}
+function drawLiveMaskOverlay(x,w,h){
+  if(!MASK_EDIT.on&&!MASK_EDIT.busy)return;
+  const img=$('#liveimg');
+  const rect=getRenderedImageRect(img,$('#scene'));
+  for(const a of MASK_EDIT.arts){
+    const isHover=MASK_EDIT.hoverId===a.id;
+    x.save();
+    x.fillStyle=isHover?'rgba(239,68,68,0.28)':'rgba(56,189,248,0.16)';
+    x.strokeStyle=isHover?'#ef4444':'#38bdf8';
+    x.lineWidth=isHover?2.5:1.5;
+    for(const poly of (a.contours_norm||[])){
+      if(poly.length<3)continue;
+      x.beginPath();
+      poly.forEach((pt,idx)=>{
+        const px=rect.ox+pt[0]*rect.rw,py=rect.oy+pt[1]*rect.rh;
+        if(idx===0)x.moveTo(px,py);else x.lineTo(px,py);
+      });
+      x.closePath();x.fill();x.stroke();
+    }
+    const b=a.box_norm;
+    if(b&&b.length===4){
+      const lx=rect.ox+b[0]*rect.rw,ly=rect.oy+b[1]*rect.rh;
+      x.font='600 11px '+UI_FONT;
+      const tag=`#${a.id}`;const tw=x.measureText(tag).width+8;
+      x.fillStyle=isHover?'#ef4444':'#0284c7';x.fillRect(lx,Math.max(0,ly-16),tw,15);
+      x.fillStyle='#fff';x.fillText(tag,lx+4,Math.max(11,ly-5));
+    }
+    x.restore();
+  }
+  if(MASK_EDIT.drag){
+    const d=MASK_EDIT.drag;
+    const x1=rect.ox+Math.min(d.x0,d.x1)*rect.rw,y1=rect.oy+Math.min(d.y0,d.y1)*rect.rh;
+    const bw=Math.abs(d.x1-d.x0)*rect.rw,bh=Math.abs(d.y1-d.y0)*rect.rh;
+    x.save();x.setLineDash([5,4]);x.strokeStyle='#f59e0b';x.lineWidth=2;x.strokeRect(x1,y1,bw,bh);x.restore();
+  }
+  if(MASK_EDIT.pendingPt){
+    const px=rect.ox+MASK_EDIT.pendingPt.x*rect.rw,py=rect.oy+MASK_EDIT.pendingPt.y*rect.rh;
+    x.save();x.strokeStyle='#f59e0b';x.lineWidth=2;x.beginPath();x.arc(px,py,10,0,Math.PI*2);x.stroke();x.restore();
+  }
+}
+if($('#maskEditBtn'))$('#maskEditBtn').onclick=async()=>{
+  setMaskEditMode(!MASK_EDIT.on);
+  if(MASK_EDIT.on){try{await refreshLiveMasks()}catch{}}
+};
+if($('#maskModeAdd'))$('#maskModeAdd').onclick=()=>setMaskEditMode(true,'add');
+if($('#maskModeDel'))$('#maskModeDel').onclick=()=>setMaskEditMode(true,'del');
+if($('#maskResegBtn'))$('#maskResegBtn').onclick=async()=>{
+  if(!S.jobId||MASK_EDIT.busy)return;
+  MASK_EDIT.busy=true;logLine('Re-running auto-segmentation on current live frame…');
+  try{const data=await(await API.f(`/api/jobs/${S.jobId}/masks/resegment`,{method:'POST'})).json();setMaskData(data);logLine(`Segmentation updated: ${data.count} exhibits.`)}
+  catch(err){logLine('Re-segment failed: '+err.message,true)}finally{MASK_EDIT.busy=false}
+};
+if($('#maskClearBtn'))$('#maskClearBtn').onclick=async()=>{
+  if(!S.jobId||MASK_EDIT.busy)return;
+  MASK_EDIT.busy=true;
+  try{const data=await(await API.f(`/api/jobs/${S.jobId}/masks/clear`,{method:'POST'})).json();setMaskData(data);logLine('Cleared all exhibit masks.')}
+  catch(err){logLine('Clear masks failed: '+err.message,true)}finally{MASK_EDIT.busy=false}
+};
+if($('#maskSavePresetBtn'))$('#maskSavePresetBtn').onclick=async()=>{
+  if(!S.jobId||MASK_EDIT.busy)return;
+  MASK_EDIT.busy=true;
+  try{
+    const res=await(await API.f(`/api/jobs/${S.jobId}/masks/preset/save`,{method:'POST'})).json();
+    logLine(`Saved camera mask preset (${res.count} exhibits).`);
+    const btn=$('#maskLoadPresetBtn');if(btn){btn.textContent=`Load Preset (${res.count})`;btn.disabled=false}
+  }catch(err){logLine('Save preset failed: '+err.message,true)}finally{MASK_EDIT.busy=false}
+};
+if($('#maskLoadPresetBtn'))$('#maskLoadPresetBtn').onclick=async()=>{
+  if(!S.jobId||MASK_EDIT.busy)return;
+  MASK_EDIT.busy=true;
+  try{const data=await(await API.f(`/api/jobs/${S.jobId}/masks/preset/load`,{method:'POST'})).json();setMaskData(data);logLine(`Loaded camera preset (${data.count} exhibits).`)}
+  catch(err){logLine('Load preset failed: '+err.message,true)}finally{MASK_EDIT.busy=false}
+};
+(function wireLiveMaskPointer(){
+  const sc=$('#scene');if(!sc)return;
+  const toNorm=(ev)=>{
+    const r=sc.getBoundingClientRect(),imgRect=getRenderedImageRect($('#liveimg'),sc);
+    const cx=ev.clientX-r.left,cy=ev.clientY-r.top;
+    const nx=(cx-imgRect.ox)/(imgRect.rw||1),ny=(cy-imgRect.oy)/(imgRect.rh||1);
+    return{nx:clamp(nx,0,1),ny:clamp(ny,0,1),inImg:nx>=0&&nx<=1&&ny>=0&&ny<=1,cx,cy};
+  };
+  sc.addEventListener('contextmenu',ev=>{if(MASK_EDIT.on&&LIVE&&!LIVE.preview)ev.preventDefault()});
+  sc.addEventListener('pointerdown',async ev=>{
+    if(!MASK_EDIT.on||!LIVE||LIVE.preview||!S.jobId||MASK_EDIT.busy)return;
+    const p=toNorm(ev);if(!p.inImg)return;
+    if(ev.button===2||MASK_EDIT.mode==='del'){
+      const hit=hitTestMask(p.nx,p.ny);
+      if(hit!=null){
+        MASK_EDIT.busy=true;
+        try{const data=await(await API.f(`/api/jobs/${S.jobId}/masks/${hit}`,{method:'DELETE'})).json();setMaskData(data);logLine(`Removed mask #${hit}.`)}
+        catch(err){logLine('Remove mask failed: '+err.message,true)}finally{MASK_EDIT.busy=false}
+      }
+      return;
+    }
+    if(ev.button===0){
+      MASK_EDIT.drag={x0:p.nx,y0:p.ny,x1:p.nx,y1:p.ny,cx0:p.cx,cy0:p.cy};
+      try{sc.setPointerCapture(ev.pointerId)}catch{}
+    }
+  });
+  sc.addEventListener('pointermove',ev=>{
+    if(!MASK_EDIT.on||!LIVE||LIVE.preview)return;
+    const p=toNorm(ev);
+    if(MASK_EDIT.drag){MASK_EDIT.drag.x1=p.nx;MASK_EDIT.drag.y1=p.ny;return}
+    MASK_EDIT.hoverId=p.inImg?hitTestMask(p.nx,p.ny):null;
+  });
+  sc.addEventListener('pointerup',async ev=>{
+    if(!MASK_EDIT.drag)return;
+    const d=MASK_EDIT.drag;MASK_EDIT.drag=null;
+    try{sc.releasePointerCapture(ev.pointerId)}catch{}
+    if(!S.jobId||MASK_EDIT.busy)return;
+    const p=toNorm(ev);
+    const distPx=Math.hypot(p.cx-d.cx0,p.cy-d.cy0);
+    MASK_EDIT.busy=true;
+    try{
+      let body;
+      if(distPx>=8){
+        body={mode:'box',x1:Math.min(d.x0,p.nx),y1:Math.min(d.y0,p.ny),x2:Math.max(d.x0,p.nx),y2:Math.max(d.y0,p.ny)};
+      }else{
+        MASK_EDIT.pendingPt={x:d.x0,y:d.y0};
+        body={mode:'point',x:d.x0,y:d.y0};
+      }
+      const data=await(await API.f(`/api/jobs/${S.jobId}/masks/add`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();
+      setMaskData(data);logLine(`Added SAM mask (${data.count} exhibits).`);
+    }catch(err){logLine('Add mask failed: '+err.message,true)}
+    finally{MASK_EDIT.pendingPt=null;MASK_EDIT.busy=false}
+  });
+})();
 
 /* ---------- Analysis History & Replay ---------- */
 async function loadJobs(){
@@ -2323,7 +2610,7 @@ async function replaySingleJob(job){
 
   const videoURL=await API.mediaUrl(`/api/jobs/${id}/video`);
   S.progress=100;
-  await pollMap(id,()=>true,true);
+  resetMap();CAMRES=[];CAMIDX=-1;renderCamTabs();
   const dataObj=fromResult(res,e=>imgs[e.event_id],e=>clips[e.event_id]||null);
   dataObj.isRealtime=!!job.realtime;
   await Promise.all((dataObj.events||[]).map(async e=>{
@@ -2334,6 +2621,7 @@ async function replaySingleJob(job){
   }));
 
   loadData(dataObj,videoURL,{liveVideo:false,name:job.name||('Replay: '+id)});
+  await pollMap(id,()=>true,true);
   setStatus(`Completed (Replay: ${job.name||id})`);
   logLine(`Loaded replay results for job ${job.name||id}.`);
 }

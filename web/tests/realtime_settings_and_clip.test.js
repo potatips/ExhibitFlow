@@ -47,3 +47,18 @@ test("app.js wires realtime GPU preview, CLI-dependent VLM mode, and popup alert
   assert.match(js, /S\.rtGpu/);
   assert.match(js, /S\.rtVlm/);
 });
+
+test("index.html and app.js support live SAM mask editing and safe stop/force-cancel", () => {
+  const html = fs.readFileSync(path.join(__dirname, "..", "index.html"), "utf8");
+  const js = fs.readFileSync(path.join(__dirname, "..", "js", "app.js"), "utf8");
+
+  assert.match(html, /id=["']forceCancelBtn["']/);
+  assert.match(html, /id=["']maskBar["']/);
+  assert.match(html, /id=["']maskEditBtn["']/);
+  assert.match(html, /id=["']maskSavePresetBtn["']/);
+  assert.match(html, /id=["']maskLoadPresetBtn["']/);
+
+  assert.match(js, /\/api\/jobs\/\$\{S\.jobId\}\/masks\/add/);
+  assert.match(js, /\/api\/jobs\/\$\{S\.jobId\}\/masks\/preset\/save/);
+  assert.match(js, /if\(finishing\)\{\s*S\.cancel=false/);
+});

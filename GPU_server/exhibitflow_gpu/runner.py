@@ -320,6 +320,8 @@ class PipelineRunner:
         self.local = local
         self.engine, self.loader, self.load_lock = None, None, threading.Lock()
         self.frame_projector = None
+        self._interactive_sam = None
+        self._mask_op_lock = threading.Lock()
         state.models_stage = lambda: getattr(self.engine, 'stage', '') if self.engine is not None else ''
 
     def running(self):
@@ -454,6 +456,228 @@ class PipelineRunner:
         st.set_frame(vis, [dict(id=r['id'], box=list(map(float, r['box']))) for r in p.tracks or []],
                      (W, Hh), p.idx, ctx.n, perf['fps'], perf['e2e_ms'],
                      force=bool(getattr(p, 'redraw', False)), people=people)
+
+    def _serialize_scene_masks(self, ctx, scene_idx=None):
+        sidx = ctx.cur_scene if scene_idx is None else int(scene_idx)
+        with ctx._scene_mask_lock:
+            sc = ctx.scenes[sidx]
+            W, H = int(ctx.d['W']), int(ctx.d['H'])
+            arts_out = []
+            for a in sc.get('artifacts') or []:
+                aid = int(a['id'])
+                mk = (sc.get('masks') or {}).get(aid)
+                if mk is None or not mk.any():
+                    continue
+                cs, _ = cv2.findContours(mk.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                polys = [
+                    [[round(float(x) / W, 5), round(float(y) / H, 5)] for x, y in cv2.approxPolyDP(c, 1.5, True)[:, 0]]
+                    for c in sorted(cs, key=cv2.contourArea, reverse=True)[:4] if len(c) >= 3
+                ]
+                bx = a.get('box') or [0.0, 0.0, 0.0, 0.0]
+                arts_out.append({
+                    'id': aid,
+                    'label': str(a.get('label') or 'exhibit'),
+                    'score': round(float(a.get('score', 1.0)), 3),
+                    'pedestal': bool(a.get('pedestal')),
+                    'box_norm': [
+                        round(float(bx[0]) / W, 5),
+                        round(float(bx[1]) / H, 5),
+                        round(float(bx[2]) / W, 5),
+                        round(float(bx[3]) / H, 5),
+                    ],
+                    'contours_norm': polys,
+                })
+        return {'width': W, 'height': H, 'count': len(arts_out), 'artifacts': arts_out}
+
+    def sync_state_artifacts_from_ctx(self):
+        ctx = self.ctx
+        if ctx is None:
+            return
+        st = self.state
+        H_mat = homography(st.settings['homography'])
+        if auto_map(st.settings):
+            H_mat = np.array(st.map_H, np.float64) if st.map_H is not None else np.eye(3)
+        W, Hh = int(ctx.d['W']), int(ctx.d['H'])
+        scene_contours, map_arts = [], []
+        with ctx._scene_mask_lock:
+            for sidx, sc in enumerate(ctx.scenes):
+                arts = []
+                for aid, mk in (sc.get('masks') or {}).items():
+                    cs, _ = cv2.findContours(mk.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                    polys = [[[round(float(x) / W, 4), round(float(y) / Hh, 4)] for x, y in cv2.approxPolyDP(c, 2.0, True)[:, 0]]
+                             for c in sorted(cs, key=cv2.contourArea, reverse=True)[:3] if len(c) >= 3]
+                    arts.append(dict(id=int(aid), c=polys))
+                    if sidx == 0:
+                        ys, xs = np.nonzero(mk)
+                        if len(xs):
+                            q = cv2.perspectiveTransform(np.array([[[xs.mean() / W, ys.max() / Hh]]], np.float32), H_mat)[0][0]
+                            map_arts.append(dict(id=int(aid), x=float(q[0]), y=float(q[1])))
+                scene_contours.append(dict(start=int(sc.get('start', 0)), arts=arts))
+        with st.lock:
+            st.scene_contours = scene_contours
+            st.artifacts = map_arts
+
+    def _get_interactive_sam(self):
+        from . import settings as efs
+        from .segmenter import InteractiveSAM
+        eng = self.engine
+        if eng is not None and eng.seg is not None and eng.seg.model is not None and not self.local:
+            return eng.seg.model
+        if self._interactive_sam is None:
+            sg = (eng.models if eng and eng.models else efs.MODELS).get('segmenter') or {}
+            sam_name = sg.get('sam', 'sam2.1_b.pt')
+            device = sg.get('device', efs.GPU_A)
+            self._interactive_sam = InteractiveSAM(sam=sam_name, device=device, offload=bool(self.local))
+        return self._interactive_sam
+
+    def get_live_masks(self):
+        ctx = self.ctx
+        if ctx is None:
+            raise RuntimeError('Chưa có phiên chạy nào đang hoạt động.')
+        return self._serialize_scene_masks(ctx)
+
+    def add_live_mask(self, mode, payload):
+        ctx = self.ctx
+        if ctx is None:
+            raise RuntimeError('Chưa có phiên chạy nào đang hoạt động.')
+        work, native = ctx.get_latest_frames()
+        if work is None:
+            raise RuntimeError('Chưa có khung hình nào từ camera.')
+        with self._mask_op_lock:
+            sam = self._get_interactive_sam()
+            with ctx._scene_mask_lock:
+                sc = ctx.scenes[ctx.cur_scene]
+                cur_arts = [dict(a) for a in (sc.get('artifacts') or [])]
+                cur_masks = {int(k): v.copy() for k, v in (sc.get('masks') or {}).items()}
+            next_id = max([int(a['id']) for a in cur_arts] + list(cur_masks.keys()), default=-1) + 1
+            if hasattr(sam, 'segment_point'):
+                if mode == 'box':
+                    art, mk = sam.segment_box(work, payload['box_norm'], next_id, native_bgr=native)
+                else:
+                    art, mk = sam.segment_point(work, payload['x'], payload['y'], next_id, native_bgr=native)
+            else:
+                # GroundingDinoSAM đã nạp sẵn (chế độ không local)
+                h, w = work.shape[:2]
+                rgb_w = cv2.cvtColor(work, cv2.COLOR_BGR2RGB)
+                nat_rgb = cv2.cvtColor(native, cv2.COLOR_BGR2RGB) if (native is not None and native.shape[:2] != (h, w)) else None
+                with sam.lock:
+                    if mode == 'box':
+                        b = payload['box_norm']
+                        bx = [min(b[0], b[2]) * w, min(b[1], b[3]) * h, max(b[0], b[2]) * w, max(b[1], b[3]) * h]
+                        mk = sam.sam_box_hires(rgb_w, bx, native_rgb=nat_rgb)
+                    else:
+                        mk = sam.sam_point_hires(rgb_w, [float(payload['x']) * w, float(payload['y']) * h], native_rgb=nat_rgb)
+                if mk is None or not mk.any():
+                    raise RuntimeError('SAM không tách được vùng hiện vật.')
+                ys, xs = np.nonzero(mk)
+                art = dict(id=next_id, box=[float(xs.min()), float(ys.min()), float(xs.max() + 1), float(ys.max() + 1)],
+                           label='manual', score=1.0, pedestal=False, fallback=False)
+            cur_arts.append(art)
+            cur_masks[next_id] = mk
+            ctx.replace_scene_artifacts(cur_arts, cur_masks, scene_idx=ctx.cur_scene)
+            self.sync_state_artifacts_from_ctx()
+        self.state.log(f'Đã thêm mask hiện vật #{next_id} ({mode})')
+        return self._serialize_scene_masks(ctx)
+
+    def delete_live_mask(self, aid):
+        ctx = self.ctx
+        if ctx is None:
+            raise RuntimeError('Chưa có phiên chạy nào đang hoạt động.')
+        aid = int(aid)
+        with self._mask_op_lock:
+            with ctx._scene_mask_lock:
+                sc = ctx.scenes[ctx.cur_scene]
+                cur_arts = [dict(a) for a in (sc.get('artifacts') or []) if int(a['id']) != aid]
+                cur_masks = {int(k): v.copy() for k, v in (sc.get('masks') or {}).items() if int(k) != aid}
+            ctx.replace_scene_artifacts(cur_arts, cur_masks, scene_idx=ctx.cur_scene)
+            self.sync_state_artifacts_from_ctx()
+        self.state.log(f'Đã xoá mask hiện vật #{aid}')
+        return self._serialize_scene_masks(ctx)
+
+    def clear_live_masks(self):
+        ctx = self.ctx
+        if ctx is None:
+            raise RuntimeError('Chưa có phiên chạy nào đang hoạt động.')
+        with self._mask_op_lock:
+            ctx.replace_scene_artifacts([], {}, scene_idx=ctx.cur_scene)
+            self.sync_state_artifacts_from_ctx()
+        self.state.log('Đã xoá toàn bộ mask hiện vật trên khung hình hiện tại')
+        return self._serialize_scene_masks(ctx)
+
+    def resegment_live_masks(self):
+        ctx = self.ctx
+        if ctx is None:
+            raise RuntimeError('Chưa có phiên chạy nào đang hoạt động.')
+        work, native = ctx.get_latest_frames()
+        if work is None:
+            raise RuntimeError('Chưa có khung hình nào từ camera.')
+        from .common import mask_regions
+        from . import settings as efs
+        from .segmenter import SegmenterSession
+        with self._mask_op_lock:
+            det = getattr(getattr(self.engine, 'M', None), 'detector', None)
+            pboxes = []
+            if det is not None and efs.RT.get('artifact_person_filter', True):
+                pboxes = [list(b[:4]) for b in det.detect(work) if b[4] >= efs.RT.get('artifact_person_min_score', 0.45)]
+            eng = self.engine
+            ephem_seg = None
+            try:
+                if eng is not None and eng.seg is not None and eng.seg.model is not None and not self.local:
+                    seg_model = eng.seg.get()
+                else:
+                    spec = dict((eng.models if eng and eng.models else efs.MODELS)['segmenter'])
+                    ephem_seg = SegmenterSession(spec, staged=True if self.local else 'auto')
+                    seg_model = ephem_seg.get()
+                arts, masks, _ = seg_model.segment(
+                    mask_regions(work), 0, pboxes, {0: work}, {0: [dict(box=b) for b in pboxes]},
+                    native_frame=mask_regions(native) if native is not None else None,
+                )
+            finally:
+                if ephem_seg is not None:
+                    ephem_seg.close()
+            ctx.replace_scene_artifacts(arts, masks, scene_idx=ctx.cur_scene, ref_frame=work)
+            self.sync_state_artifacts_from_ctx()
+        self.state.log(f'Đã quét lại segmentation: {len(arts)} hiện vật')
+        return self._serialize_scene_masks(ctx)
+
+    def apply_live_masks(self, artifacts_spec):
+        ctx = self.ctx
+        if ctx is None:
+            raise RuntimeError('Chưa có phiên chạy nào đang hoạt động.')
+        W, H = int(ctx.d['W']), int(ctx.d['H'])
+        new_arts, new_masks = [], {}
+        with self._mask_op_lock:
+            for idx, item in enumerate(artifacts_spec or []):
+                aid = int(item.get('id', idx))
+                mk = np.zeros((H, W), dtype=np.uint8)
+                polys = item.get('contours_norm') or []
+                for poly in polys:
+                    if len(poly) >= 3:
+                        pts = np.array([[int(round(pt[0] * W)), int(round(pt[1] * H))] for pt in poly], dtype=np.int32)
+                        cv2.fillPoly(mk, [pts], 1)
+                if not mk.any() and item.get('box_norm') and len(item['box_norm']) == 4:
+                    bx = item['box_norm']
+                    x1, y1 = max(0, int(round(bx[0] * W))), max(0, int(round(bx[1] * H)))
+                    x2, y2 = min(W, int(round(bx[2] * W))), min(H, int(round(bx[3] * H)))
+                    if x2 > x1 and y2 > y1:
+                        mk[y1:y2, x1:x2] = 1
+                b_mk = mk.astype(bool)
+                if not b_mk.any():
+                    continue
+                ys, xs = np.nonzero(b_mk)
+                new_arts.append({
+                    'id': aid,
+                    'box': [float(xs.min()), float(ys.min()), float(xs.max() + 1), float(ys.max() + 1)],
+                    'label': str(item.get('label') or 'preset'),
+                    'score': float(item.get('score', 1.0)),
+                    'pedestal': bool(item.get('pedestal', False)),
+                    'fallback': False,
+                })
+                new_masks[aid] = b_mk
+            ctx.replace_scene_artifacts(new_arts, new_masks, scene_idx=ctx.cur_scene)
+            self.sync_state_artifacts_from_ctx()
+        self.state.log(f'Đã nạp {len(new_arts)} mask hiện vật từ preset')
+        return self._serialize_scene_masks(ctx)
 
     def snapshot_alert_frame(self):
         """Capture an immutable frame/tracks/idx snapshot before async clip export runs."""
@@ -600,10 +824,12 @@ class PipelineRunner:
         try:
             from .floorplan import FloorplanService
             from .common import video_fingerprint
+            from .source import is_stream
             t0 = time.time()
             vp = Path(video)
-            out = st.root / 'maps' / f'v{video_fingerprint(vp)}'
-            if (out / 'map.png').is_file() and (out / 'map_info.json').is_file():
+            is_live = is_stream(vp)
+            out = st.root / 'maps' / (f'live_{vp.stem}_{int(t0)}' if is_live else f'v{video_fingerprint(vp)}')
+            if not is_live and (out / 'map.png').is_file() and (out / 'map_info.json').is_file():
                 info, src = json.loads((out / 'map_info.json').read_text()), 'cache'
                 st.log('Dùng lại map 2D đã tạo cho video này')
             else:

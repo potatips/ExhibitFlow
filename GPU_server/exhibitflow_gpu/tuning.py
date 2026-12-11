@@ -572,6 +572,17 @@ PARAMS: list[Param] = [
         'Tăng → ít mask dự phòng nhiễu hơn (kệ/tủ) nhưng dễ sót hiện vật lạ. Giảm → tăng recall cho kệ kính/đồ nhỏ.',
         min=0.05, max=0.95, step=0.05,
     ),
+    _p(
+        'seg_tile_enabled', 'SEGMENTATION_CFG.tile_enabled', 'bool', 'segmentation',
+        'Chia ô ảnh gốc để bắt tranh nhỏ (tiling)',
+        'Bật: chia ảnh độ phân giải gốc thành lưới ô chồng lấn để Grounding-DINO bắt các bức tranh/poster nhỏ ở xa tường.',
+    ),
+    _p(
+        'seg_tile_thr', 'SEGMENTATION_CFG.tile_thr', 'float', 'segmentation',
+        'Ngưỡng Grounding-DINO theo ô (tile_thr)',
+        'Giảm → bắt nhạy hơn các tranh/poster nhỏ ở xa. Tăng → giảm nhận nhầm chi tiết nền trên tường.',
+        min=0.05, max=0.95, step=0.05,
+    ),
 ]
 
 PARAMS_BY_KEY: dict[str, Param] = {p.key: p for p in PARAMS}

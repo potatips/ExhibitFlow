@@ -209,6 +209,88 @@ def encode_browser_mp4(tmp, final, threads=None):
     return final
 
 
+class FFmpegPipeWriter:
+    """Ghi trực tiếp H.264 fragmented MP4 qua pipe ffmpeg (nhanh khi dừng, chỉ remux +faststart)."""
+
+    def __init__(self, final_mp4, fps, size, threads=None):
+        self.final_mp4 = Path(final_mp4)
+        self.frag_mp4 = self.final_mp4.with_name(self.final_mp4.stem + '_frag.mp4')
+        self.raw_mp4 = self.final_mp4.with_name(self.final_mp4.stem + '_raw.mp4')
+        self.size = (int(size[0]), int(size[1]))
+        self.fps = max(1.0, float(fps or 25.0))
+        self.proc = None
+        self.cv_writer = None
+        self._broken = False
+        ffmpeg = _find_ffmpeg()
+        if ffmpeg:
+            if threads is None:
+                raw_thr = os.environ.get('EXHIBITFLOW_FFMPEG_THREADS', '2')
+                try:
+                    threads = max(1, int(raw_thr))
+                except (TypeError, ValueError):
+                    threads = 2
+            gop = max(15, int(round(self.fps * 2.0)))
+            cmd = [
+                ffmpeg, '-y', '-loglevel', 'error',
+                '-f', 'rawvideo', '-pix_fmt', 'bgr24',
+                '-s', f'{self.size[0]}x{self.size[1]}',
+                '-r', f'{self.fps:.3f}',
+                '-i', 'pipe:0',
+                '-an', '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '26',
+                '-threads', str(threads), '-pix_fmt', 'yuv420p', '-g', str(gop),
+                '-f', 'mp4', '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+                str(self.frag_mp4),
+            ]
+            try:
+                self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self._ffmpeg = ffmpeg
+                return
+            except Exception:
+                self.proc = None
+        self.cv_writer = cv2.VideoWriter(str(self.raw_mp4), cv2.VideoWriter_fourcc(*'mp4v'), self.fps, self.size)
+
+    def write(self, frame):
+        if self._broken or frame is None:
+            return
+        if self.proc is not None and self.proc.stdin is not None:
+            try:
+                self.proc.stdin.write(np.ascontiguousarray(frame).tobytes())
+            except Exception:
+                self._broken = True
+        elif self.cv_writer is not None:
+            self.cv_writer.write(frame)
+
+    def close(self):
+        if self.proc is not None:
+            try:
+                if self.proc.stdin is not None:
+                    self.proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=5)
+            if self.frag_mp4.is_file() and self.frag_mp4.stat().st_size > 0:
+                r = subprocess.run(
+                    [self._ffmpeg, '-y', '-loglevel', 'error', '-i', str(self.frag_mp4),
+                     '-c', 'copy', '-movflags', '+faststart', str(self.final_mp4)],
+                    capture_output=True, text=True, timeout=15,
+                )
+                if r.returncode == 0 and self.final_mp4.is_file() and self.final_mp4.stat().st_size > 0:
+                    self.frag_mp4.unlink(missing_ok=True)
+                    return self.final_mp4
+                self.frag_mp4.replace(self.final_mp4)
+                return self.final_mp4
+            return None
+        if self.cv_writer is not None:
+            self.cv_writer.release()
+            if self.raw_mp4.is_file() and self.raw_mp4.stat().st_size > 0:
+                return encode_browser_mp4(self.raw_mp4, self.final_mp4)
+        return None
+
+
 def deep_merge(base, over):
     out = copy.deepcopy(base)
     for k, v in (over or {}).items():

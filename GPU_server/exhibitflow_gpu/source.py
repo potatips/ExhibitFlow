@@ -134,6 +134,7 @@ class LiveCapture(_LiveBase):
 
     def __init__(self, url, warmup=3):
         super().__init__()
+        self._url = url
         self.cap = _open_url(url)
         self._opened = self.cap.isOpened()
         if not self._opened:
@@ -151,15 +152,33 @@ class LiveCapture(_LiveBase):
 
     def _loop(self):
         bad = 0
+        restarts = 0
+        is_net = bool(re.match(r'^(rtsps?|rtmps?)://', str(self._url), re.I))
         while not self._stop:
             ok, f = self.cap.read()
             if not ok:
                 bad += 1
+                if bad >= 20 and is_net and restarts < 6:
+                    restarts += 1
+                    bad = 0
+                    try:
+                        self.cap.release()
+                    except Exception:
+                        pass
+                    time.sleep(1.0)
+                    if self._stop:
+                        break
+                    try:
+                        self.cap = _open_url(self._url)
+                        continue
+                    except Exception:
+                        pass
                 if bad > 50:
                     break
                 time.sleep(0.05)
                 continue
             bad = 0
+            restarts = 0
             if self._pace:
                 time.sleep(self._pace)
             if self._skip > 0:

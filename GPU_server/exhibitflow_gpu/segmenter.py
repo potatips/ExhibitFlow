@@ -115,7 +115,7 @@ def _is_border_sliver(box, W, H, cfg=None):
 
 
 def _is_painting(label):
-    phrases = list(SEGMENTATION_CFG['painting_phrases']) + ['wall art', 'artwork on wall']
+    phrases = list(SEGMENTATION_CFG['painting_phrases']) + ['wall art', 'artwork on wall', 'poster']
     return any(w in str(label) for w in phrases)
 
 
@@ -297,6 +297,156 @@ class GroundingDinoSAM:
     def sam_box(self, rgb, box):
         return self._sam(rgb, bboxes=[box])
 
+    @staticmethod
+    def _resize_crop_mask(crop_mask, crop_box, out_wh):
+        cx1, cy1, cx2, cy2, src_w, src_h = crop_box
+        out_w, out_h = int(out_wh[0]), int(out_wh[1])
+        sx = out_w / float(max(1, src_w))
+        sy = out_h / float(max(1, src_h))
+        dx1 = max(0, int(round(cx1 * sx)))
+        dy1 = max(0, int(round(cy1 * sy)))
+        dx2 = min(out_w, int(round(cx2 * sx)))
+        dy2 = min(out_h, int(round(cy2 * sy)))
+        full = np.zeros((out_h, out_w), dtype=bool)
+        dw, dh = dx2 - dx1, dy2 - dy1
+        if dw <= 0 or dh <= 0:
+            return full
+        m_u8 = (crop_mask.astype(np.uint8) * 255)
+        if m_u8.shape[1] != dw or m_u8.shape[0] != dh:
+            m_u8 = cv2.resize(m_u8, (dw, dh), interpolation=cv2.INTER_AREA)
+        full[dy1:dy2, dx1:dx2] = m_u8 > 127
+        return full
+
+    def sam_box_hires(self, rgb_work, box_work, native_rgb=None):
+        """Run SAM on a padded native-res crop when the box is small in work-space."""
+        H, W = rgb_work.shape[:2]
+        bw = float(box_work[2]) - float(box_work[0])
+        bh = float(box_work[3]) - float(box_work[1])
+        if native_rgb is None or (bw >= 140.0 and bh >= 140.0):
+            return self.sam_box(rgb_work, box_work)
+        NH, NW = native_rgb.shape[:2]
+        if NW <= W and NH <= H:
+            return self.sam_box(rgb_work, box_work)
+        sx, sy = NW / float(W), NH / float(H)
+        nx1, ny1, nx2, ny2 = box_work[0] * sx, box_work[1] * sy, box_work[2] * sx, box_work[3] * sy
+        pad = max(1.0 * max(nx2 - nx1, ny2 - ny1), 120.0)
+        cx1 = max(0, int(math.floor(nx1 - pad)))
+        cy1 = max(0, int(math.floor(ny1 - pad)))
+        cx2 = min(NW, int(math.ceil(nx2 + pad)))
+        cy2 = min(NH, int(math.ceil(ny2 + pad)))
+        if cx2 - cx1 < 16 or cy2 - cy1 < 16:
+            return self.sam_box(rgb_work, box_work)
+        crop = native_rgb[cy1:cy2, cx1:cx2]
+        local_box = [nx1 - cx1, ny1 - cy1, nx2 - cx1, ny2 - cy1]
+        cm = self._sam(crop, bboxes=[local_box])
+        if cm is None:
+            return self.sam_box(rgb_work, box_work)
+        return self._resize_crop_mask(cm, (cx1, cy1, cx2, cy2, NW, NH), (W, H))
+
+    def sam_point_hires(self, rgb_work, point_xy_work, native_rgb=None):
+        """Run SAM from a point click using a hi-res crop, falling back to full-frame or tighter crop."""
+        H, W = rgb_work.shape[:2]
+        px, py = float(point_xy_work[0]), float(point_xy_work[1])
+        src = native_rgb if (native_rgb is not None and native_rgb.shape[1] > 0 and native_rgb.shape[0] > 0) else rgb_work
+        SH, SW = src.shape[:2]
+        sx, sy = SW / float(W), SH / float(H)
+        npx, npy = px * sx, py * sy
+
+        def _run_crop(win_w, win_h):
+            hw, hh = win_w * 0.5, win_h * 0.5
+            cx1 = max(0, int(math.floor(npx - hw)))
+            cy1 = max(0, int(math.floor(npy - hh)))
+            cx2 = min(SW, int(math.ceil(npx + hw)))
+            cy2 = min(SH, int(math.ceil(npy + hh)))
+            if cx2 - cx1 < 16 or cy2 - cy1 < 16:
+                return None, None
+            crop = src[cy1:cy2, cx1:cx2]
+            cm = self._sam(crop, points=[[npx - cx1, npy - cy1]], labels=[1])
+            if cm is None:
+                return None, None
+            return cm, (cx1, cy1, cx2, cy2, SW, SH)
+
+        cm, cbox = _run_crop(min(SW, 640), min(SH, 480))
+        if cm is not None and cbox is not None:
+            cx1, cy1, cx2, cy2, _, _ = cbox
+            touches = (
+                (cx1 > 0 and cm[:, 0].any())
+                + (cx2 < SW and cm[:, -1].any())
+                + (cy1 > 0 and cm[0, :].any())
+                + (cy2 < SH and cm[-1, :].any())
+            )
+            mk = self._resize_crop_mask(cm, cbox, (W, H))
+            if touches >= 2:
+                full_mk = self._sam(rgb_work, points=[[px, py]], labels=[1])
+                if full_mk is not None and 0 < int(full_mk.sum()) <= 0.35 * W * H:
+                    return full_mk
+            if int(mk.sum()) > 0.35 * W * H:
+                cm2, cbox2 = _run_crop(min(SW, 320), min(SH, 240))
+                if cm2 is not None and cbox2 is not None:
+                    mk2 = self._resize_crop_mask(cm2, cbox2, (W, H))
+                    if 0 < int(mk2.sum()) <= 0.35 * W * H:
+                        return mk2
+            if mk.any():
+                return mk
+        return self._sam(rgb_work, points=[[px, py]], labels=[1])
+
+    def _detect_tiled(self, native_rgb, work_wh, C):
+        """Run Grounding-DINO on overlapping native-res tiles to catch small/distant wall paintings."""
+        NH, NW = native_rgb.shape[:2]
+        W, H = int(work_wh[0]), int(work_wh[1])
+        grid = C.get('tile_grid', (2, 2))
+        cols, rows = max(1, int(grid[0])), max(1, int(grid[1]))
+        overlap = float(C.get('tile_overlap', 0.20))
+        phrases = list(C.get('tile_phrases') or C['painting_phrases'])
+        thr = float(C.get('tile_thr', 0.22))
+        text_thr = float(C.get('tile_text_thr', 0.20))
+        max_frac = float(C.get('tile_max_box_area_frac', 0.12))
+
+        tile_w = int(math.ceil(NW / (cols - overlap * (cols - 1)))) if cols > 1 else NW
+        tile_h = int(math.ceil(NH / (rows - overlap * (rows - 1)))) if rows > 1 else NH
+        step_x = max(1, int(round((NW - tile_w) / max(1, cols - 1)))) if cols > 1 else 0
+        step_y = max(1, int(round((NH - tile_h) / max(1, rows - 1)))) if rows > 1 else 0
+
+        sx_to_work, sy_to_work = W / float(NW), H / float(NH)
+        cands = []
+        for r in range(rows):
+            y1 = min(NH - tile_h, r * step_y) if rows > 1 else 0
+            y2 = min(NH, y1 + tile_h)
+            for c in range(cols):
+                x1 = min(NW - tile_w, c * step_x) if cols > 1 else 0
+                x2 = min(NW, x1 + tile_w)
+                tile = native_rgb[y1:y2, x1:x2]
+                t_boxes, t_labels, t_scores = self.detect(tile, phrases, thr, text_thr)
+                tw, th = x2 - x1, y2 - y1
+                for bx, lb, sc in zip(t_boxes, t_labels, t_scores):
+                    label = lb or 'painting'
+                    if _is_background_label(label):
+                        continue
+                    gx1, gy1, gx2, gy2 = bx[0] + x1, bx[1] + y1, bx[2] + x1, bx[3] + y1
+                    if (gx2 - gx1) * (gy2 - gy1) > max_frac * NW * NH:
+                        continue
+                    wb = [gx1 * sx_to_work, gy1 * sy_to_work, gx2 * sx_to_work, gy2 * sy_to_work]
+                    if _is_border_sliver(wb, W, H, C):
+                        continue
+                    clipped = (
+                        (x1 > 0 and bx[0] <= 4.0)
+                        or (x2 < NW and bx[2] >= tw - 4.0)
+                        or (y1 > 0 and bx[1] <= 4.0)
+                        or (y2 < NH and bx[3] >= th - 4.0)
+                    )
+                    cands.append((wb, label, float(sc), clipped))
+        if not cands:
+            return [], [], np.array([], dtype=np.float32)
+        cands.sort(key=lambda item: (not item[3], item[2]), reverse=True)
+        kept_b, kept_l, kept_s = [], [], []
+        for wb, lb, sc, _clipped in cands:
+            if any(box_iou(wb, kb) >= 0.55 for kb in kept_b):
+                continue
+            kept_b.append(wb)
+            kept_l.append(lb)
+            kept_s.append(sc)
+        return kept_b, kept_l, np.array(kept_s, dtype=np.float32)
+
     def segment_pedestal(self, rgb, box, mask, person_mask):
         x1, y1, x2, y2 = box
         w, h = x2 - x1, y2 - y1
@@ -315,19 +465,40 @@ class GroundingDinoSAM:
               and (ped & person_mask).sum() / ped.sum() < SEGMENTATION_CFG['pedestal_max_person_frac'])
         return ped if ok else None
 
-    def segment(self, frame, ref_idx, person_boxes, sample_frames, tracks):
+    def segment(self, frame, ref_idx, person_boxes, sample_frames, tracks, native_frame=None):
         with self.lock:
-            return self._segment(frame, ref_idx, person_boxes, sample_frames, tracks)
+            return self._segment(frame, ref_idx, person_boxes, sample_frames, tracks, native_frame=native_frame)
 
-    def _segment(self, frame, ref_idx, person_boxes, sample_frames, tracks):
+    def _segment(self, frame, ref_idx, person_boxes, sample_frames, tracks, native_frame=None):
         C = SEGMENTATION_CFG
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        boxes, labels, scores = self.detect(rgb, C['sculpture_phrases'] + C['painting_phrases'] + C['pedestal_phrases'],
+        H, W = rgb.shape[:2]
+        native_rgb = None
+        if native_frame is not None and native_frame.shape[:2] != (H, W):
+            native_rgb = cv2.cvtColor(native_frame, cv2.COLOR_BGR2RGB)
+        elif native_frame is not None:
+            native_rgb = rgb
+
+        det_rgb = native_rgb if native_rgb is not None else rgb
+        boxes, labels, scores = self.detect(det_rgb, C['sculpture_phrases'] + C['painting_phrases'] + C['pedestal_phrases'],
                                             C['full_thr'], C['text_thr'])
+        if native_rgb is not None and det_rgb.shape[:2] != (H, W):
+            sx, sy = W / float(det_rgb.shape[1]), H / float(det_rgb.shape[0])
+            boxes = [[b[0] * sx, b[1] * sy, b[2] * sx, b[3] * sy] for b in boxes]
+
+        if native_rgb is not None and C.get('tile_enabled', False):
+            tb, tl, ts = self._detect_tiled(native_rgb, (W, H), C)
+            if tb:
+                boxes = list(boxes) + tb
+                labels = list(labels) + tl
+                scores = np.concatenate([np.asarray(scores, dtype=np.float32), ts]) if len(scores) else ts
+
         person_mask = np.zeros(rgb.shape[:2], bool)
         for x1, y1, x2, y2 in person_boxes:
             person_mask[max(0, int(y1)):int(math.ceil(y2)), max(0, int(x1)):int(math.ceil(x2))] = True
         artifacts, masks, kept, person_like = [], {}, [], []
+
+        min_area_px = int(C.get('min_mask_area_px', 120))
 
         def add_candidates(boxes, labels, scores, id_offset, max_keep=None, max_area=None, fallback=False):
             added = 0
@@ -340,8 +511,10 @@ class GroundingDinoSAM:
                     continue
                 if max_area is not None and (box[2] - box[0]) * (box[3] - box[1]) > max_area * W * H:
                     continue
-                mask = self.sam_box(rgb, box)
-                if mask is None or mask.sum() / max(1.0, (box[2] - box[0]) * (box[3] - box[1])) < C['min_mask_fill']:
+                mask = self.sam_box_hires(rgb, box, native_rgb=native_rgb) if native_rgb is not None else self.sam_box(rgb, box)
+                if mask is None or int(mask.sum()) < min_area_px:
+                    continue
+                if mask.sum() / max(1.0, (box[2] - box[0]) * (box[3] - box[1])) < C['min_mask_fill']:
                     continue
                 if max_area is not None and int(mask.sum()) > max_area * W * H:
                     continue
@@ -403,6 +576,133 @@ class GroundingDinoSAM:
 
     def release(self):
         self.dino = self.sam = self.processor = None
+
+
+class InteractiveSAM:
+    """Lightweight on-demand SAM wrapper for live click/box segmentation (offloads on local 6GB GPUs)."""
+
+    def __init__(self, sam='sam2.1_b.pt', device=GPU_A, offload=False):
+        self.sam_path = str(resolve_weight(sam))
+        self.device = device
+        self.offload = bool(offload)
+        self.sam = None
+        self.lock = threading.Lock()
+
+    def _ensure_sam(self):
+        if self.sam is None:
+            from ultralytics import SAM
+            self.sam = SAM(self.sam_path)
+        return self.sam
+
+    def _run(self, fn):
+        with self.lock:
+            sam = self._ensure_sam()
+            try:
+                return fn(sam)
+            finally:
+                if self.offload and getattr(sam, 'model', None) is not None:
+                    try:
+                        sam.model.to('cpu')
+                    except Exception:
+                        pass
+                    free_gpu()
+
+    def _sam_predict(self, sam, rgb, **kw):
+        res = sam.predict(rgb, verbose=False, device=self.device, **kw)[0]
+        if res.masks is None or len(res.masks.data) == 0:
+            return None
+        return res.masks.data[0].cpu().numpy().astype(bool)
+
+    def segment_point(self, work_bgr, x_norm, y_norm, aid, native_bgr=None):
+        h, w = work_bgr.shape[:2]
+        px = max(0.0, min(float(w - 1), float(x_norm) * w))
+        py = max(0.0, min(float(h - 1), float(y_norm) * h))
+        rgb_work = cv2.cvtColor(work_bgr, cv2.COLOR_BGR2RGB)
+        native_rgb = cv2.cvtColor(native_bgr, cv2.COLOR_BGR2RGB) if (native_bgr is not None and native_bgr.shape[:2] != (h, w)) else None
+
+        def _do(sam):
+            src = native_rgb if native_rgb is not None else rgb_work
+            sh, sw = src.shape[:2]
+            sx, sy = sw / float(w), sh / float(h)
+            npx, npy = px * sx, py * sy
+
+            def _crop_run(win_w, win_h):
+                cx1 = max(0, int(math.floor(npx - win_w * 0.5)))
+                cy1 = max(0, int(math.floor(npy - win_h * 0.5)))
+                cx2 = min(sw, int(math.ceil(npx + win_w * 0.5)))
+                cy2 = min(sh, int(math.ceil(npy + win_h * 0.5)))
+                if cx2 - cx1 < 16 or cy2 - cy1 < 16:
+                    return None, None
+                cm = self._sam_predict(sam, src[cy1:cy2, cx1:cx2], points=[[npx - cx1, npy - cy1]], labels=[1])
+                if cm is None:
+                    return None, None
+                return cm, (cx1, cy1, cx2, cy2, sw, sh)
+
+            cm, cbox = _crop_run(min(sw, 640), min(sh, 480))
+            if cm is not None and cbox is not None:
+                cx1, cy1, cx2, cy2, _, _ = cbox
+                touches = (
+                    (cx1 > 0 and cm[:, 0].any())
+                    + (cx2 < sw and cm[:, -1].any())
+                    + (cy1 > 0 and cm[0, :].any())
+                    + (cy2 < sh and cm[-1, :].any())
+                )
+                mk = GroundingDinoSAM._resize_crop_mask(cm, cbox, (w, h))
+                if touches >= 2:
+                    full_mk = self._sam_predict(sam, rgb_work, points=[[px, py]], labels=[1])
+                    if full_mk is not None and 0 < int(full_mk.sum()) <= 0.35 * w * h:
+                        return full_mk
+                if int(mk.sum()) > 0.35 * w * h:
+                    cm2, cbox2 = _crop_run(min(sw, 320), min(sh, 240))
+                    if cm2 is not None and cbox2 is not None:
+                        mk2 = GroundingDinoSAM._resize_crop_mask(cm2, cbox2, (w, h))
+                        if 0 < int(mk2.sum()) <= 0.35 * w * h:
+                            return mk2
+                if mk.any():
+                    return mk
+            return self._sam_predict(sam, rgb_work, points=[[px, py]], labels=[1])
+
+        mask = self._run(_do)
+        if mask is None or not mask.any():
+            raise RuntimeError('SAM không tách được vùng hiện vật tại điểm vừa bấm.')
+        ys, xs = np.nonzero(mask)
+        box = [float(xs.min()), float(ys.min()), float(xs.max() + 1), float(ys.max() + 1)]
+        return dict(id=int(aid), box=box, label='manual', score=1.0, pedestal=False, fallback=False), mask
+
+    def segment_box(self, work_bgr, box_norm, aid, native_bgr=None):
+        h, w = work_bgr.shape[:2]
+        x1 = max(0.0, min(float(w - 1), float(min(box_norm[0], box_norm[2])) * w))
+        y1 = max(0.0, min(float(h - 1), float(min(box_norm[1], box_norm[3])) * h))
+        x2 = max(x1 + 2.0, min(float(w), float(max(box_norm[0], box_norm[2])) * w))
+        y2 = max(y1 + 2.0, min(float(h), float(max(box_norm[1], box_norm[3])) * h))
+        rgb_work = cv2.cvtColor(work_bgr, cv2.COLOR_BGR2RGB)
+        native_rgb = cv2.cvtColor(native_bgr, cv2.COLOR_BGR2RGB) if (native_bgr is not None and native_bgr.shape[:2] != (h, w)) else None
+
+        def _do(sam):
+            if native_rgb is not None and (x2 - x1 < 140.0 or y2 - y1 < 140.0):
+                nh, nw = native_rgb.shape[:2]
+                sx, sy = nw / float(w), nh / float(h)
+                nx1, ny1, nx2, ny2 = x1 * sx, y1 * sy, x2 * sx, y2 * sy
+                pad = max(1.0 * max(nx2 - nx1, ny2 - ny1), 120.0)
+                cx1, cy1 = max(0, int(math.floor(nx1 - pad))), max(0, int(math.floor(ny1 - pad)))
+                cx2, cy2 = min(nw, int(math.ceil(nx2 + pad))), min(nh, int(math.ceil(ny2 + pad)))
+                if cx2 - cx1 >= 16 and cy2 - cy1 >= 16:
+                    cm = self._sam_predict(sam, native_rgb[cy1:cy2, cx1:cx2], bboxes=[[nx1 - cx1, ny1 - cy1, nx2 - cx1, ny2 - cy1]])
+                    if cm is not None and cm.any():
+                        return GroundingDinoSAM._resize_crop_mask(cm, (cx1, cy1, cx2, cy2, nw, nh), (w, h))
+            return self._sam_predict(sam, rgb_work, bboxes=[[x1, y1, x2, y2]])
+
+        mask = self._run(_do)
+        if mask is None or not mask.any():
+            mask = np.zeros((h, w), dtype=bool)
+            mask[int(y1):int(math.ceil(y2)), int(x1):int(math.ceil(x2))] = True
+        ys, xs = np.nonzero(mask)
+        box = [float(xs.min()), float(ys.min()), float(xs.max() + 1), float(ys.max() + 1)]
+        return dict(id=int(aid), box=box, label='manual', score=1.0, pedestal=False, fallback=False), mask
+
+    def release(self):
+        self.sam = None
+        free_gpu()
 
 
 def draw_artifacts(img, artifacts, masks, alpha=0.30, color=(255, 120, 0)):
@@ -656,24 +956,57 @@ def pick_clean_ref_frame(cands, frames, detector=None, person_boxes_by_frame=Non
 
 def read_frames(d, idxs):
     """Đọc đúng các frame idxs (đọc tuần tự, không seek -> chính xác với mọi codec), resize về ảnh làm việc."""
+    work, _ = read_frames_with_native(d, idxs, keep_native=False)
+    return work
+
+
+def read_frames_with_native(d, idxs, keep_native=True):
+    """Đọc các frame idxs -> (work_frames, native_frames)."""
     from .source import open_capture
-    want, out = {int(i) for i in idxs}, {}
+    want, out_w, out_n = {int(i) for i in idxs}, {}, {}
     cap = open_capture(d['path'])
     try:
         i = 0
-        while len(out) < len(want) and i <= max(want):
+        while len(out_w) < len(want) and i <= max(want):
             if not cap.grab():
                 break
             if i in want:
                 ok, native = cap.retrieve()
-                if ok:
-                    out[i] = cv2.resize(native, (d['W'], d['H']))
+                if ok and native is not None:
+                    out_w[i] = cv2.resize(native, (d['W'], d['H']))
+                    if keep_native:
+                        out_n[i] = native
             i += 1
     finally:
         cap.release()
-    if len(out) < len(want):
-        raise RuntimeError(f"không đọc được frame {sorted(want - out.keys())} của {d['path']}")
-    return out
+    if len(out_w) < len(want):
+        raise RuntimeError(f"không đọc được frame {sorted(want - out_w.keys())} của {d['path']}")
+    return out_w, out_n
+
+
+def read_live_frames_with_native(d, n_samples=3, gap_sec=0.35):
+    """Đọc nhanh một vài khung tươi từ luồng RTSP/camera để chọn khung ít người nhất."""
+    from .source import open_capture
+    n_samples = max(1, int(n_samples or 1))
+    gap_sec = max(0.0, float(gap_sec or 0.0))
+    out_w, out_n = {}, {}
+    cap = open_capture(d['path'])
+    try:
+        for i in range(n_samples):
+            if i > 0 and gap_sec > 0:
+                time.sleep(gap_sec)
+            ok, native = cap.read()
+            if not ok or native is None:
+                if i == 0:
+                    raise RuntimeError(f"không đọc được khung hình trực tiếp từ {d['path']}")
+                break
+            out_w[i] = cv2.resize(native, (d['W'], d['H']))
+            out_n[i] = native
+    finally:
+        cap.release()
+    if not out_w:
+        raise RuntimeError(f"không đọc được khung hình trực tiếp từ {d['path']}")
+    return out_w, out_n
 
 
 def _color_hist_hsv(bgr_small):
@@ -774,7 +1107,7 @@ def cached_video_scenes(ckey, key, d):
 
 
 def segment_scene(key, M, seg, frame, ref_idx, sid, cache_key=None, frames=None, sample_idxs=None,
-                  person_boxes_by_frame=None, chosen_ref=None):
+                  person_boxes_by_frame=None, chosen_ref=None, native_frames=None, use_cache=True):
     """Segment hiện vật trên 1 hoặc nhiều frame của 1 cảnh (cache theo video + frame + segmenter) -> artifacts, masks (id đã cộng sid*SCENE_ID_STEP)."""
     if sample_idxs is not None:
         s_idxs = [int(i) for i in sample_idxs]
@@ -783,10 +1116,12 @@ def segment_scene(key, M, seg, frame, ref_idx, sid, cache_key=None, frames=None,
     else:
         s_idxs = [int(ref_idx)]
     eff_ref = int(chosen_ref if chosen_ref is not None else ref_idx)
-    cache_dir = artifact_cache_dir(cache_key or key, seg.spec, ref_idx, sample_idxs=s_idxs)
-    reg = cache_dir / 'artifacts.json'
-    if RT['artifact_cache'] and reg.exists():
+    cache_dir = artifact_cache_dir(cache_key or key, seg.spec, ref_idx, sample_idxs=s_idxs) if use_cache else None
+    reg = (cache_dir / 'artifacts.json') if cache_dir is not None else None
+    if use_cache and RT['artifact_cache'] and reg is not None and reg.exists():
         registry, source = json.loads(reg.read_text()), 'cache'
+        arts_raw = None
+        masks_raw = None
     else:
         sample_items = ([(eff_ref, frames[eff_ref])] if (chosen_ref is not None and frames and eff_ref in frames)
                         else [(fi, frames[fi]) for fi in s_idxs] if frames
@@ -801,16 +1136,26 @@ def segment_scene(key, M, seg, frame, ref_idx, sid, cache_key=None, frames=None,
             else:
                 person_boxes = []
             n_person_boxes = max(n_person_boxes, len(person_boxes))
-            arts_f, masks_f, pl_f = seg.get().segment(mask_regions(img), 0, person_boxes, {0: img},
-                                                      {0: [dict(box=b) for b in person_boxes]})
+            nat = native_frames.get(fidx) if native_frames else None
+            seg_model = seg.get()
+            if nat is not None:
+                arts_f, masks_f, pl_f = seg_model.segment(
+                    mask_regions(img), 0, person_boxes, {0: img},
+                    {0: [dict(box=b) for b in person_boxes]}, native_frame=mask_regions(nat),
+                )
+            else:
+                arts_f, masks_f, pl_f = seg_model.segment(
+                    mask_regions(img), 0, person_boxes, {0: img},
+                    {0: [dict(box=b) for b in person_boxes]},
+                )
             cuda_check(f'segmentation {key} frame {fidx}')
             per_frame.append((fidx, arts_f, masks_f))
             for pl in pl_f:
                 person_like.append(dict(pl, frame_idx=fidx))
         if len(per_frame) == 1:
-            arts, masks = per_frame[0][1], per_frame[0][2]
+            arts_raw, masks_raw = per_frame[0][1], per_frame[0][2]
         else:
-            arts, masks = merge_masks(
+            arts_raw, masks_raw = merge_masks(
                 per_frame,
                 iou_thr=float(RT.get('seg_merge_iou', 0.5)),
                 min_votes=int(RT.get('seg_merge_min_votes', 1)),
@@ -818,19 +1163,26 @@ def segment_scene(key, M, seg, frame, ref_idx, sid, cache_key=None, frames=None,
                 min_votes_extra=int(RT.get('seg_merge_min_votes_extra', 2)),
                 ref_frame=eff_ref,
             )
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        for aid, mk in masks.items():
-            np.save(cache_dir / f'artifact_{aid}_mask.npy', mk.astype(np.uint8))
-        registry = dict(reference=dict(frame_idx=eff_ref, sample_frames=s_idxs, n_person_boxes=n_person_boxes),
-                        artifacts=arts, person_like_removed=person_like)
-        reg.write_text(json.dumps(registry, indent=2, ensure_ascii=False))
+        if use_cache:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            for aid, mk in masks_raw.items():
+                np.save(cache_dir / f'artifact_{aid}_mask.npy', mk.astype(np.uint8))
+            registry = dict(reference=dict(frame_idx=eff_ref, sample_frames=s_idxs, n_person_boxes=n_person_boxes),
+                            artifacts=arts_raw, person_like_removed=person_like)
+            reg.write_text(json.dumps(registry, indent=2, ensure_ascii=False))
+        else:
+            registry = dict(reference=dict(frame_idx=eff_ref, sample_frames=s_idxs, n_person_boxes=n_person_boxes),
+                            artifacts=arts_raw, person_like_removed=person_like)
         source = 'computed'
     off, excl = sid * SCENE_ID_STEP, set(EXCLUDE_ARTIFACTS.get(key, []))
     arts, masks = [], {}
     for a in registry['artifacts']:
         if a['id'] + off in excl:
             continue
-        mk = np.load(cache_dir / f"artifact_{a['id']}_mask.npy").astype(bool)
+        if masks_raw is not None:
+            mk = np.asarray(masks_raw[a['id']], dtype=bool)
+        else:
+            mk = np.load(cache_dir / f"artifact_{a['id']}_mask.npy").astype(bool)
         a = dict(a, id=a['id'] + off)
         arts.append(a)
         masks[a['id']] = mk
@@ -844,37 +1196,46 @@ def segment_scene(key, M, seg, frame, ref_idx, sid, cache_key=None, frames=None,
 
 def prepare_artifacts(key, d, M, seg, detector_loader=None):
     """Bước chuẩn bị (ngoài pipeline song song): tách cảnh, segment hiện vật theo 1 hoặc nhiều frame mỗi cảnh.
-    Cache hit -> không cần nạp segmenter."""
+    Cache hit -> không cần nạp segmenter. Luồng camera live luôn segment tươi, không dùng cache cũ."""
     res = ArtifactResult(key)
     t0 = time.perf_counter()
     try:
-        ckey = f"v{video_fingerprint(d['path'])}"   # cache theo NỘI DUNG video: video khác trùng tên không dùng nhầm, upload lại không sinh bản mới
-        scenes = cached_video_scenes(ckey, key, d)
         from .source import is_stream
         is_live = is_stream(d['path'])
+        ckey = f"v{video_fingerprint(d['path'])}"   # cache theo NỘI DUNG video: video khác trùng tên không dùng nhầm, upload lại không sinh bản mới
+        scenes = [(0, 0)] if is_live else cached_video_scenes(ckey, key, d)
         spec = _seg_ref_spec(key, d)
         explicit_ref = isinstance(spec, (int, np.integer, list, tuple))
-        mf_enabled = bool((RT.get('seg_multi_frame') or {}).get('enabled', False))
+        mf_enabled = bool((RT.get('seg_multi_frame') or {}).get('enabled', False)) and not is_live
         scene_samples, cached_refs = [], {}
         need_idxs = {r for _, r in scenes}
         miss_sids = set()
-        for sid, (start, ref) in enumerate(scenes):
-            end = scenes[sid + 1][0] - 1 if sid + 1 < len(scenes) else max(d['n'] - 1, 0)
-            s_idxs = (scene_sample_frames(start, ref, end, d['fps'], is_live=is_live, explicit_ref=explicit_ref)
-                      if mf_enabled else clean_ref_candidates(ref, end, d['fps'], is_live=is_live, explicit_ref=explicit_ref))
-            scene_samples.append(s_idxs)
-            reg = artifact_cache_dir(ckey, seg.spec, ref, sample_idxs=s_idxs) / 'artifacts.json'
-            if RT['artifact_cache'] and reg.exists():
-                try:
-                    cref = int(json.loads(reg.read_text()).get('reference', {}).get('frame_idx', ref))
-                except Exception:
-                    cref = int(ref)
-                cached_refs[sid] = cref
-                need_idxs.add(cref)
-            else:
-                miss_sids.add(sid)
-                need_idxs.update(s_idxs)
-        frames = read_frames(d, sorted(need_idxs))
+        if is_live:
+            frames, native_frames = read_live_frames_with_native(
+                d,
+                n_samples=int(RT.get('rtsp_seg_samples', 3) or 3),
+                gap_sec=float(RT.get('rtsp_seg_sample_gap_sec', 0.35) or 0.35),
+            )
+            scene_samples = [sorted(frames.keys())]
+            miss_sids = {0}
+        else:
+            for sid, (start, ref) in enumerate(scenes):
+                end = scenes[sid + 1][0] - 1 if sid + 1 < len(scenes) else max(d['n'] - 1, 0)
+                s_idxs = (scene_sample_frames(start, ref, end, d['fps'], is_live=is_live, explicit_ref=explicit_ref)
+                          if mf_enabled else clean_ref_candidates(ref, end, d['fps'], is_live=is_live, explicit_ref=explicit_ref))
+                scene_samples.append(s_idxs)
+                reg = artifact_cache_dir(ckey, seg.spec, ref, sample_idxs=s_idxs) / 'artifacts.json'
+                if RT['artifact_cache'] and reg.exists():
+                    try:
+                        cref = int(json.loads(reg.read_text()).get('reference', {}).get('frame_idx', ref))
+                    except Exception:
+                        cref = int(ref)
+                    cached_refs[sid] = cref
+                    need_idxs.add(cref)
+                else:
+                    miss_sids.add(sid)
+                    need_idxs.update(s_idxs)
+            frames, native_frames = read_frames_with_native(d, sorted(need_idxs), keep_native=bool(miss_sids))
         person_boxes_by_frame = {}
         chosen_refs = dict(cached_refs)
         if miss_sids:
@@ -909,7 +1270,9 @@ def prepare_artifacts(key, d, M, seg, detector_loader=None):
             arts, masks, src = segment_scene(key, M, seg, frames[cref], ref, sid, cache_key=ckey,
                                              frames=sc_frames, sample_idxs=s_idxs,
                                              person_boxes_by_frame=person_boxes_by_frame or None,
-                                             chosen_ref=None if mf_enabled else cref)
+                                             chosen_ref=None if mf_enabled else cref,
+                                             native_frames=native_frames or None,
+                                             use_cache=not is_live)
             sources.append(src)
             res.scenes.append(dict(start=start, ref_idx=cref, artifacts=arts, masks=masks, ref_frame=frames[cref]))
             res.artifacts += arts

@@ -123,6 +123,7 @@
         <div class="src-actions">
           <button type="button" class="btn pri" id="runBtn">Analyze</button>
           <button type="button" class="btn stop" id="stopBtn" disabled>Stop</button>
+          <button type="button" class="btn sm stop-force" id="forceCancelBtn" hidden title="Force cancel without waiting for GPU sync (raw recording on backend is kept)">Force Cancel</button>
         </div>
       </div>
 
@@ -147,6 +148,20 @@
         <div class="camtabs" id="camTabs" hidden></div>
         <div class="live grn" id="live" hidden></div>
         <div class="rthud" id="rthud" hidden></div>
+      </div>
+
+      <div class="maskbar" id="maskBar" hidden>
+        <div class="maskbar-group">
+          <button type="button" class="btn sm" id="maskEditBtn" aria-pressed="false" title="Toggle interactive SAM mask editing on the live feed">Edit Masks</button>
+          <button type="button" class="btn sm tg on" id="maskModeAdd" hidden title="Left-click or drag a box on an exhibit to segment with SAM">+ Add (Click/Drag)</button>
+          <button type="button" class="btn sm tg" id="maskModeDel" hidden title="Click a mask to remove it">− Delete</button>
+          <button type="button" class="btn sm" id="maskResegBtn" title="Run auto-segmentation again on the current live frame">Re-segment</button>
+          <button type="button" class="btn sm" id="maskClearBtn" title="Clear all current exhibit masks">Clear</button>
+          <button type="button" class="btn sm" id="maskSavePresetBtn" title="Save current masks as preset for this camera">Save Preset</button>
+          <button type="button" class="btn sm" id="maskLoadPresetBtn" title="Load saved mask preset for this camera">Load Preset</button>
+          <span class="count-pill" id="maskCountPill">0 exhibits</span>
+        </div>
+        <span class="maskbar-hint" id="maskHint">Click or drag box on a painting to add SAM mask; right-click a mask to remove.</span>
       </div>
 
       <div class="stage-wrap">
@@ -285,6 +300,18 @@
       <p class="exnone" id="exNone"></p>
       <p class="mpinfo" id="exNote"></p>
     </div>
+  </div>
+
+  <div class="card ledger exlayout" id="exLayoutCard" hidden>
+    <div class="panel-head">
+      <div class="exlayout-head-left">
+        <h3>Exhibit Layout Recommendations</h3>
+        <span class="status-tag" id="exLayoutBadge"></span>
+      </div>
+      <div class="exlayout-summary" id="exLayoutSummary"></div>
+    </div>
+    <div class="exlayout-list" id="exLayoutList"></div>
+    <p class="mpinfo" id="exLayoutNote"></p>
   </div>
 
   <div class="card ledger" id="jobsCard">
@@ -470,6 +497,7 @@
 <script src="js/playback.js"></script>
 <script src="js/errors.js"></script>
 <script src="js/exhibits.js"></script>
+<script src="js/layout_recommender.js"></script>
 <script src="js/app.js"></script>
 </body>
 </html>

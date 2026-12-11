@@ -28,12 +28,14 @@ class JobDispatcher:
         artifacts: ArtifactStore,
         gpu: GPUClient,
         broker: EventBroker,
+        raw_recorder: Any = None,
     ) -> None:
         self.settings = settings
         self.store = store
         self.artifacts = artifacts
         self.gpu = gpu
         self.broker = broker
+        self.raw_recorder = raw_recorder
         self._wake = asyncio.Event()
         self._stop = asyncio.Event()
         self._tasks: list[asyncio.Task[Any]] = []
@@ -250,6 +252,8 @@ class JobDispatcher:
                     source=job.get("source") or None,
                     options=job.get("options") or {},
                 )
+                if self.raw_recorder is not None and job.get("source"):
+                    await self.raw_recorder.start(job_id, str(job["source"]))
         except GPUClientError as exc:
             if exc.retryable:
                 # Re-queue so another attempt runs once GPU is online/idle
@@ -273,7 +277,13 @@ class JobDispatcher:
             for tp in temp_paths:
                 tp.unlink(missing_ok=True)
 
-        await self._poll_running_job(job_id, is_site=is_site)
+        try:
+            await self._poll_running_job(job_id, is_site=is_site)
+        finally:
+            if self.raw_recorder is not None and not is_site:
+                raw_key = await self.raw_recorder.stop_and_finalize(job_id)
+                if raw_key:
+                    self.store.update_job(job_id, raw_video_key=raw_key)
 
     async def _poll_running_job(self, job_id: str, is_site: bool) -> None:
         last_status_sig: tuple[Any, ...] | None = None
