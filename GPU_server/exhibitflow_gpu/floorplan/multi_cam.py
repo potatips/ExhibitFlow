@@ -108,6 +108,8 @@ def prepare_dataset(site, videos, work_dir, seconds=None, log=print):
                     timing=dict(clock_id=f"site-{site['site_id']}", time_offset_seconds=0.0), cameras=cameras)
     if site.get('room_bounds'):
         manifest['room_bounds'] = site['room_bounds']
+    if site.get('floor_elevation'):
+        manifest['floor_elevation'] = site['floor_elevation']
     (work / 'manifest.json').write_text(json.dumps(manifest, indent=1), encoding='utf-8')
     return Path(work_dir), n
 

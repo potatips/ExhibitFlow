@@ -28,8 +28,13 @@ def setup(args, cam):
     import exhibitflow_gpu.service as svc
     from exhibitflow_gpu.floorplan import calibration as site_events
 
-    mapper = (site_events.homography_mapper(args['H'], args['spec']['K'], args['spec'].get('dist')) if args.get('H')
-              else site_events.floor_mapper(args['spec']))
+    fe = args.get('floor_elevation')
+    if fe is not None:
+        mapper = site_events.floor_mapper(args['spec'], floor_elevation=fe)
+    elif args.get('H'):
+        mapper = site_events.homography_mapper(args['H'], args['spec']['K'], args['spec'].get('dist'))
+    else:
+        mapper = site_events.floor_mapper(args['spec'])
     lab = site_events.GlobalIdLabeler(args.get('frames') or [], mapper, args['fps'], tuple(args['wh']), gallery={})
     ids = dict(map={}, votes={})
     root = Path(args['root'])

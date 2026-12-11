@@ -147,10 +147,13 @@ def build_inputs(dataset, output):
     T = np.array([[ppm, 0.0, -x0 * ppm], [0.0, -ppm, y1 * ppm], [0.0, 0.0, 1.0]])
     transforms = dict(schema_version=2, dataset='site', units='meters', convention='world X,Y metres, Z up; img->ground via K[r1 r2 t]',
                       gauge=dict(method='site calibration (no recentring)'), cameras=cams)
+    fe = site_events.floor_elevation_from(dataset.manifest)
+    if fe is not None:
+        transforms['floor_elevation'] = fe
     room = dict(id=room_id, polygon=room_poly, corners=room_poly, walls=walls, doors=[],
                 geometry_source='site calibration room_bounds' if rb else 'calibrated visibility bounds',
                 area_m2=float((rx1 - rx0) * (ry1 - ry0)))
-    config = dict(schema_version=2, units='meters', rooms=[room], minimum_display_clearance_m=-0.35,
+    config = dict(schema_version=2, units='meters', rooms=[room], minimum_display_clearance_m=-1.0,
                   canvas_size=[cw, ch], T_map_to_canvas=T.tolist(), pixels_per_meter=ppm,
                   metric_status='calibrated', source='site calibration')
     save_json(output / 'transforms.json', transforms)
@@ -159,8 +162,41 @@ def build_inputs(dataset, output):
     return transforms, config
 
 
-def collect_people(records, cam_polys=None, gate_m=1.6, keep_frames=8, room_bounds=None):
-    """Người theo từng mẫu thời gian: hợp nhất (>=2 camera) + đơn lẻ (1 camera)."""
+def _apply_floor_elevation(records, transforms, room_polygon, min_clearance=-1.0):
+    """Chiếu lại toạ độ người bằng giao tia 3D nếu calibration có floor_elevation (sàn giật cấp/dốc)."""
+    import cv2
+
+    fe = site_events.floor_elevation_from(transforms)
+    if fe is None:
+        return records
+    cam_models = {
+        cid: (
+            np.asarray(c['K'], float),
+            np.asarray(c['R_world_to_camera'], float),
+            np.asarray(c['t_world_to_camera'], float),
+        )
+        for cid, c in (transforms.get('cameras') or {}).items()
+    }
+    poly = np.asarray(room_polygon, np.float32)
+    for rec in records:
+        for d in rec.get('detections') or []:
+            model = cam_models.get(d.get('camera'))
+            if model is None or not d.get('uv'):
+                continue
+            K, R, t = model
+            xy = site_events.project_rays_to_floor([d['uv']], K, R, t, dist=None, floor_elevation=fe)[0]
+            if not np.isfinite(xy).all():
+                continue
+            d['xy'] = [float(xy[0]), float(xy[1])]
+            clearance = float(cv2.pointPolygonTest(poly, (float(xy[0]), float(xy[1])), True))
+            d['inside'] = clearance > 0
+            d['boundary_clearance_m'] = clearance
+            d['display_accepted'] = clearance >= float(min_clearance)
+    return records
+
+
+def collect_people(records, cam_polys=None, gate_m=1.6, keep_frames=8, room_bounds=None, wall_margin=1.0, wall_inset=0.20):
+    """Người theo từng mẫu thời gian: hợp nhất (>=2 camera) + đơn lẻ (1 camera), kẹp gọn trong tường."""
     import cv2
     from scipy.optimize import linear_sum_assignment
     polys = {c: np.asarray(p, np.float32) for c, p in (cam_polys or {}).items()}
@@ -172,7 +208,7 @@ def collect_people(records, cam_polys=None, gate_m=1.6, keep_frames=8, room_boun
     rb = room_bounds
 
     def in_room(x, y):
-        return rb is None or (rb[0] - 0.3 <= x <= rb[2] + 0.3 and rb[1] - 0.3 <= y <= rb[3] + 0.3)
+        return rb is None or (rb[0] - wall_margin <= x <= rb[2] + wall_margin and rb[1] - wall_margin <= y <= rb[3] + wall_margin)
     ids, nxt = {}, [1]
     singles = {}
 
@@ -192,7 +228,8 @@ def collect_people(records, cam_polys=None, gate_m=1.6, keep_frames=8, room_boun
             if not in_room(p['xy'][0], p['xy'][1]):
                 continue
             pid = ids.setdefault(('f', p.get('id')), new_id())
-            people.append(dict(id=pid, x=round(float(p['xy'][0]), 3), y=round(float(p['xy'][1]), 3), cams=list(p.get('member_cameras', []))))
+            cx, cy = site_events.clamp_to_room(p['xy'][0], p['xy'][1], rb, inset=wall_inset)
+            people.append(dict(id=pid, x=round(cx, 3), y=round(cy, 3), cams=list(p.get('member_cameras', []))))
         dets = [d for d in r.get('detections', []) if d.get('display_accepted') and d.get('detection_id') not in used
                 and in_room(d['xy'][0], d['xy'][1]) and min_cover <= covered_by(d['xy'][0], d['xy'][1]) <= 1]
         keys = [key for key, (_, last) in singles.items() if k - last <= keep_frames]
@@ -208,7 +245,8 @@ def collect_people(records, cam_polys=None, gate_m=1.6, keep_frames=8, room_boun
                 key = ('s', len(singles))
             singles[key] = ((float(d['xy'][0]), float(d['xy'][1])), k)
             pid = ids.setdefault(key, new_id())
-            people.append(dict(id=pid, x=round(float(d['xy'][0]), 3), y=round(float(d['xy'][1]), 3), cams=[d['camera']]))
+            cx, cy = site_events.clamp_to_room(d['xy'][0], d['xy'][1], rb, inset=wall_inset)
+            people.append(dict(id=pid, x=round(cx, 3), y=round(cy, 3), cams=[d['camera']]))
         frames.append(dict(t=round(r['time_seconds'], 3), people=people))
     seen = {}
     for fr in frames:
@@ -261,6 +299,15 @@ def main():
     records = process(out)
     refined_path = out / 'transforms_refined.json'
     active_transforms = json.loads(refined_path.read_text(encoding='utf-8')) if refined_path.is_file() else transforms
+    fe = site_events.floor_elevation_from(transforms)
+    if fe is not None:
+        active_transforms['floor_elevation'] = fe
+        _apply_floor_elevation(records, active_transforms, config['rooms'][0]['polygon'],
+                               min_clearance=config['minimum_display_clearance_m'])
+        if len(active_transforms.get('cameras') or {}) > 1:
+            from src.fusion import fuse_and_track
+            fuse_and_track(records, active_transforms, config['rooms'][0])
+        save_json(out / 'projections.json', records)
 
     cams = []
     for c in dataset.cameras:
@@ -290,6 +337,8 @@ def main():
         map_source='calibrated',
         map=dict(file='global_2d_map.png', T=T, canvas=[cw, ch], metric='calibrated'),
     )
+    if fe is not None:
+        result['floor_elevation'] = fe
     save_json(out / 'site_result.json', result)
     print('SITE_RESULT_OK', len(frames), 'mau', result['map_source'], flush=True)
 

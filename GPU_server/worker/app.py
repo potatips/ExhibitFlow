@@ -790,6 +790,7 @@ def create_worker_app(
                 raise HTTPException(400, "At least one cam_<k> video upload is required")
             allcal = await _read_json_field(form.get("calib_all"), "calib_all")
             room_bounds = runtime.extract_room_bounds(allcal) if hasattr(runtime, "extract_room_bounds") else None
+            floor_elevation = runtime.extract_floor_elevation(allcal) if hasattr(runtime, "extract_floor_elevation") else None
             cams_def: dict[str, Any] = {}
             for pos, k in enumerate(keys):
                 up = form.get(f"cam_{k}")
@@ -797,6 +798,8 @@ def create_worker_app(
                 raw = await _read_json_field(form.get(f"calib_{k}"), f"calib_{k}")
                 if room_bounds is None and raw is not None and hasattr(runtime, "extract_room_bounds"):
                     room_bounds = runtime.extract_room_bounds(raw)
+                if floor_elevation is None and raw is not None and hasattr(runtime, "extract_floor_elevation"):
+                    floor_elevation = runtime.extract_floor_elevation(raw)
                 if demo:
                     if raw is None and allcal is None:
                         raise HTTPException(400, f"Missing calibration for {label}")
@@ -816,6 +819,8 @@ def create_worker_app(
                 "cameras": cams_def,
                 "room_bounds": room_bounds,
             }
+            if floor_elevation is not None:
+                site_def["floor_elevation"] = floor_elevation
         else:
             try:
                 site_def = runtime.load_site(sid)

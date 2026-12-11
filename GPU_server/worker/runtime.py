@@ -25,10 +25,12 @@ from exhibitflow_gpu.floorplan import (  # noqa: E402
     FloorplanService,
     GlobalIdLabeler,
     art_match,
+    backfill_site_frames_from_engine,
     build_incidents,
     engine_events,
     engine_summary,
     fit_to_video,
+    floor_elevation_from,
     floor_mapper,
     homography_mapper,
     make_site_frame_projector,
@@ -1057,6 +1059,10 @@ class RealRuntime:
     def extract_room_bounds(raw: Any) -> Any:
         return room_bounds_from(raw)
 
+    @staticmethod
+    def extract_floor_elevation(raw: Any) -> Any:
+        return floor_elevation_from(raw)
+
     def _analyze_video(self, path: Path, realtime: bool = False) -> dict[str, Any]:
         end = time.time() + 900
         while self.runner.loading() and time.time() < end:
@@ -1133,6 +1139,13 @@ class RealRuntime:
             H = next((c.get("H") for c in result.get("cameras", []) if c.get("id") == cam), None)
             return vi, spec, H
 
+        fe = site.get("floor_elevation")
+
+        def cam_mapper(spec: dict[str, Any], H: Any):
+            if fe is not None:
+                return floor_mapper(spec, floor_elevation=fe)
+            return homography_mapper(H, spec["K"], spec.get("dist")) if H else floor_mapper(spec)
+
         live_mode = bool(job.get("live_mode"))
         par_n = max(1, int(os.environ.get("EXHIBITFLOW_SITE_PARALLEL", "1") or 1))
         use_parallel = len(job["videos"]) > 1 and par_n > 1 and (
@@ -1146,6 +1159,7 @@ class RealRuntime:
                     args[cam] = dict(
                         spec=spec,
                         H=H,
+                        floor_elevation=fe,
                         frames=result.get("frames", []),
                         fps=vi["fps"],
                         wh=(vi["width"], vi["height"]),
@@ -1234,11 +1248,7 @@ class RealRuntime:
                         try:
                             vi, spec0, H0 = cam_ctx(cam, path)
                             job["cur_fps"] = vi["fps"]
-                            mp0 = (
-                                homography_mapper(H0, spec0["K"], spec0.get("dist"))
-                                if H0
-                                else floor_mapper(spec0)
-                            )
+                            mp0 = cam_mapper(spec0, H0)
                             self._app_site_ids["labeler"] = GlobalIdLabeler(
                                 result.get("frames", []),
                                 mp0,
@@ -1340,12 +1350,28 @@ class RealRuntime:
             try:
                 vi, spec, H = cam_ctx(cam, job["videos"][cam])
                 spec = fit_to_video(site["cameras"][cam], int(tl["width"]), int(tl["height"]))
-                mapper = homography_mapper(H, spec["K"], spec.get("dist")) if H else floor_mapper(spec)
+                mapper = cam_mapper(spec, H)
                 cam_events += engine_events(tl, mapper, cam)
                 seen.append({"cam": cam, **engine_summary(tl, tl.get("_run"))})
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"{cam}: {type(exc).__name__}: {exc}")
                 job["log"].append(f"[events] {cam} error: {exc}")
+
+        try:
+            mappers_bf = {}
+            for cam, tl in tls.items():
+                _, spec_bf, H_bf = cam_ctx(cam, job["videos"][cam])
+                spec_bf = fit_to_video(site["cameras"][cam], int(tl["width"]), int(tl["height"]))
+                mappers_bf[cam] = cam_mapper(spec_bf, H_bf)
+            result["frames"] = backfill_site_frames_from_engine(
+                result.get("frames", []),
+                tls,
+                id_maps,
+                mappers_bf,
+                room_bounds=site.get("room_bounds"),
+            )
+        except Exception as exc:  # noqa: BLE001
+            job["log"].append(f"[events] bỏ qua bù khung hình từ tracker ({type(exc).__name__}: {exc})")
 
         # Đồng bộ live.mp4 + result.json từng camera + vlm_inputs vào thư mục out của site job để Backend tải về
         vids_dir = job["out"] / "videos"

@@ -94,8 +94,12 @@ def normalize_calibration(raw, label='camera'):
     size = _pick(raw, 'image_size')
     if (w is None or h is None) and size and len(size) == 2:
         w, h = size
-    return dict(K=K.tolist(), dist=dist, R_world_to_camera=R.tolist(), t_world_to_camera=t.tolist(),
-                width=int(w) if w else None, height=int(h) if h else None, label=raw.get('label') or label)
+    out = dict(K=K.tolist(), dist=dist, R_world_to_camera=R.tolist(), t_world_to_camera=t.tolist(),
+               width=int(w) if w else None, height=int(h) if h else None, label=raw.get('label') or label)
+    fe = floor_elevation_from(raw)
+    if fe is not None:
+        out['floor_elevation'] = fe
+    return out
 
 
 def _file_is_y_up(filedict):
@@ -132,6 +136,67 @@ def room_bounds_from(raw):
         return None
 
 
+def floor_elevation_from(raw):
+    """Đọc cấu hình độ cao mặt sàn Z(X,Y) tuỳ chọn ('piecewise_x' hoặc 'plane'), trả None nếu là sàn phẳng Z=0."""
+    if not isinstance(raw, dict):
+        return None
+    fe = raw.get('floor_elevation')
+    if not isinstance(fe, dict):
+        return None
+    kind = str(fe.get('type') or '').strip().lower()
+    if kind == 'piecewise_x':
+        pts_raw = fe.get('points')
+        if not isinstance(pts_raw, (list, tuple)) or len(pts_raw) < 2:
+            return None
+        parsed = []
+        for item in pts_raw:
+            if not isinstance(item, (list, tuple)) or len(item) < 2:
+                return None
+            try:
+                xv, zv = float(item[0]), float(item[1])
+            except (TypeError, ValueError):
+                return None
+            if not (math.isfinite(xv) and math.isfinite(zv)):
+                return None
+            parsed.append((xv, zv))
+        parsed.sort(key=lambda p: p[0])
+        dedup = []
+        for xv, zv in parsed:
+            if dedup and abs(xv - dedup[-1][0]) < 1e-6:
+                dedup[-1] = [xv, zv]
+            else:
+                dedup.append([xv, zv])
+        if len(dedup) < 2:
+            return None
+        return {'type': 'piecewise_x', 'points': dedup}
+    if kind == 'plane':
+        try:
+            a = float(fe.get('a', 0.0))
+            b = float(fe.get('b', 0.0))
+            c = float(fe.get('c', 0.0))
+        except (TypeError, ValueError):
+            return None
+        if not (math.isfinite(a) and math.isfinite(b) and math.isfinite(c)):
+            return None
+        return {'type': 'plane', 'a': a, 'b': b, 'c': c}
+    return None
+
+
+def clamp_to_room(x, y, room_bounds, inset=0.20):
+    """Kẹp toạ độ (x, y) vào bên trong room_bounds cách mép tường một khoảng inset (m)."""
+    fx, fy = float(x), float(y)
+    if not room_bounds or len(room_bounds) < 4:
+        return fx, fy
+    rx0, ry0, rx1, ry1 = [float(v) for v in room_bounds[:4]]
+    if rx1 < rx0:
+        rx0, rx1 = rx1, rx0
+    if ry1 < ry0:
+        ry0, ry1 = ry1, ry0
+    ix = min(float(inset), 0.25 * max(rx1 - rx0, 0.0))
+    iy = min(float(inset), 0.25 * max(ry1 - ry0, 0.0))
+    return min(max(fx, rx0 + ix), rx1 - ix), min(max(fy, ry0 + iy), ry1 - iy)
+
+
 def split_calibration(raw):
     """File hiệu chuẩn -> danh sách (id hoặc None, dict camera)."""
     if isinstance(raw, dict) and isinstance(raw.get('cameras'), dict):
@@ -162,27 +227,91 @@ def fit_to_video(spec, w, h):
     return out
 
 
-def floor_mapper(spec):
-    """Hàm (N,2) điểm ảnh của video GỐC -> (N,2) toạ độ sàn (X, Y mét)."""
+def project_rays_to_floor(pts, K, R, t, dist=None, floor_elevation=None):
+    """Chiếu (N,2) điểm ảnh xuống sàn (Z=0 hoặc mặt sàn floor_elevation) bằng giao tia 3D."""
     import cv2
-    K = np.asarray(spec['K'], float)
-    R = np.asarray(spec['R_world_to_camera'], float)
-    t = np.asarray(spec['t_world_to_camera'], float)
-    dist = np.asarray(spec.get('dist') or [], float)
-    Hinv = np.linalg.inv(K @ np.column_stack([R[:, 0], R[:, 1], t]))
+    K = np.asarray(K, float)
+    R = np.asarray(R, float)
+    t = np.asarray(t, float).reshape(3)
+    d = np.asarray(dist if dist is not None else [], float)
+    p = np.asarray(pts, np.float64).reshape(-1, 1, 2)
+    if not len(p):
+        return np.zeros((0, 2), float)
+    if d.size and d.any():
+        p = cv2.undistortPoints(p, K, d, P=K)
+    p = p.reshape(-1, 2)
+    fe = floor_elevation if isinstance(floor_elevation, dict) else None
     center = -R.T @ t
-
-    def to_floor(pts):
-        p = np.asarray(pts, np.float64).reshape(-1, 1, 2)
-        if dist.size and dist.any():
-            p = cv2.undistortPoints(p, K, dist, P=K)
-        p = p.reshape(-1, 2)
+    if fe is None:
+        Hinv = np.linalg.inv(K @ np.column_stack([R[:, 0], R[:, 1], t]))
         h = np.c_[p, np.ones(len(p))] @ Hinv.T
         with np.errstate(divide='ignore', invalid='ignore'):
             xy = h[:, :2] / h[:, 2:3]
         bad = ~np.isfinite(xy).all(1) | (np.hypot(xy[:, 0] - center[0], xy[:, 1] - center[1]) > MAX_RANGE_M)
         xy[bad] = np.nan
         return xy
+
+    Ki = np.linalg.inv(K)
+    rays = (np.c_[p, np.ones(len(p))] @ Ki.T) @ R
+    out = np.full((len(p), 2), np.nan, float)
+    kind = fe.get('type')
+    if kind == 'plane':
+        a, b, c = float(fe['a']), float(fe['b']), float(fe['c'])
+        rhs = a * center[0] + b * center[1] + c - center[2]
+        for i, ray in enumerate(rays):
+            denom = ray[2] - a * ray[0] - b * ray[1]
+            if abs(denom) < 1e-9:
+                continue
+            s = rhs / denom
+            if s <= 0.05:
+                continue
+            px, py = center[0] + s * ray[0], center[1] + s * ray[1]
+            if math.hypot(px - center[0], py - center[1]) <= MAX_RANGE_M:
+                out[i] = (px, py)
+        return out
+
+    if kind == 'piecewise_x':
+        knots = fe['points']
+        segs = [(-1e9, knots[0][0], knots[0][1], 0.0, knots[0][0])]
+        for idx in range(len(knots) - 1):
+            xa, za = knots[idx]
+            xb, zb = knots[idx + 1]
+            segs.append((xa, xb, za, (zb - za) / (xb - xa), xa))
+        segs.append((knots[-1][0], 1e9, knots[-1][1], 0.0, knots[-1][0]))
+        for i, ray in enumerate(rays):
+            best_s, best_xy = None, None
+            for xa, xb, z_ref, slope, x_ref in segs:
+                denom = ray[2] - slope * ray[0]
+                if abs(denom) < 1e-9:
+                    continue
+                s = (z_ref - center[2] + slope * (center[0] - x_ref)) / denom
+                if s <= 0.05:
+                    continue
+                px = center[0] + s * ray[0]
+                if not (xa - 1e-6 <= px <= xb + 1e-6):
+                    continue
+                py = center[1] + s * ray[1]
+                if math.hypot(px - center[0], py - center[1]) > MAX_RANGE_M:
+                    continue
+                if best_s is None or s < best_s:
+                    best_s, best_xy = s, (px, py)
+            if best_xy is not None:
+                out[i] = best_xy
+        return out
+
+    return project_rays_to_floor(p, K, R, t, dist=None, floor_elevation=None)
+
+
+def floor_mapper(spec, floor_elevation=None):
+    """Hàm (N,2) điểm ảnh của video GỐC -> (N,2) toạ độ sàn (X, Y mét)."""
+    K = np.asarray(spec['K'], float)
+    R = np.asarray(spec['R_world_to_camera'], float)
+    t = np.asarray(spec['t_world_to_camera'], float)
+    dist = np.asarray(spec.get('dist') or [], float)
+    fe = floor_elevation if floor_elevation is not None else floor_elevation_from(spec)
+
+    def to_floor(pts):
+        return project_rays_to_floor(pts, K, R, t, dist=dist, floor_elevation=fe)
     return to_floor
 
 
@@ -307,8 +436,8 @@ def make_site_frame_projector(to_floor, video_wh, id_map_fn=None):
     return _project
 
 
-def stitch_ids(frames, max_gap_s=3.0, gate_m=0.8, speed_mps=0.8):
-    """Nối các ID bị đứt thành một và đánh số lại gọn 1..N theo thời điểm xuất hiện."""
+def stitch_ids(frames, max_gap_s=3.0, gate_m=0.8, speed_mps=0.8, static_max_gap_s=25.0, static_gate_m=0.65):
+    """Nối các ID bị đứt thành một (bao gồm người đứng/ngồi yên bị đứt lâu) và đánh số lại gọn 1..N theo thời điểm xuất hiện."""
     tracks = {}
     for fr in frames:
         for p in fr['people']:
@@ -322,12 +451,14 @@ def stitch_ids(frames, max_gap_s=3.0, gate_m=0.8, speed_mps=0.8):
     for A, ia in info.items():
         for B, ib in info.items():
             gap = ib['t0'] - ia['t1']
-            if A == B or gap <= 0 or gap > max_gap_s:
+            if A == B or gap <= 0:
                 continue
             d = float(np.hypot(*(ia['b'] - ib['a'])))
             allowed = gate_m + speed_mps * gap
-            if d <= allowed:
+            if gap <= max_gap_s and d <= allowed:
                 cands.append((d / allowed, gap, A, B))
+            elif gap <= static_max_gap_s and d <= static_gate_m:
+                cands.append((0.5 * (d / max(static_gate_m, 1e-6)) + 0.01 * gap, gap, A, B))
     cands.sort()
     succ, pred = {}, {}
     for _, _, A, B in cands:
@@ -449,4 +580,135 @@ def build_incidents(cam_events, frames, gate_m=2.0, time_gate=2.5, match_m=2.0):
                         x=round(g['x'], 3), y=round(g['y'], 3), person_id=pid, cams=sorted({q['cam'] for q in items}),
                         evidence=best['evidence'], artifact=best['artifact'], path=path,
                         per_cam=[dict(cam=q['cam'], track=q['track'], t0=q['t0'], t1=q['t1']) for q in items]))
+    return out
+
+
+
+def clip_rect(poly, b):
+    """Cắt đa giác theo hình chữ nhật b=[x0, y0, x1, y1] (Sutherland-Hodgman)."""
+    x0, y0, x1, y1 = b
+    for inside, inter in [
+        (lambda p: p[0] >= x0, lambda p, q: (x0, p[1] + (q[1] - p[1]) * (x0 - p[0]) / ((q[0] - p[0]) or 1e-9))),
+        (lambda p: p[0] <= x1, lambda p, q: (x1, p[1] + (q[1] - p[1]) * (x1 - p[0]) / ((q[0] - p[0]) or 1e-9))),
+        (lambda p: p[1] >= y0, lambda p, q: (p[0] + (q[0] - p[0]) * (y0 - p[1]) / ((q[1] - p[1]) or 1e-9), y0)),
+        (lambda p: p[1] <= y1, lambda p, q: (p[0] + (q[0] - p[0]) * (y1 - p[1]) / ((q[1] - p[1]) or 1e-9), y1)),
+    ]:
+        out = []
+        for i, p in enumerate(poly):
+            q = poly[(i + 1) % len(poly)]
+            if inside(p):
+                out.append(tuple(p))
+                if not inside(q):
+                    out.append(inter(p, q))
+            elif inside(q):
+                out.append(inter(p, q))
+        poly = out
+        if not poly:
+            break
+    return np.array(poly, float) if poly else np.zeros((0, 2), float)
+
+
+def backfill_site_frames_from_engine(frames, timelines, id_maps, mappers, room_bounds=None, wall_inset=0.20, margin=1.0, max_dt=0.35):
+    """Lấp khoảng trống trên map 2D bằng track từ Engine (timeline.json) khi yolo11n-pose bỏ sót người ngồi/bị che."""
+    if not frames or not timelines or not id_maps:
+        return frames
+    known = {}
+    for fr in frames:
+        t = float(fr.get('t', 0.0))
+        for p in fr.get('people') or []:
+            known.setdefault(int(p['id']), []).append((t, float(p['x']), float(p['y'])))
+    for pts in known.values():
+        pts.sort(key=lambda item: item[0])
+
+    eng_obs = {}
+    for cam, tl in timelines.items():
+        imap = id_maps.get(cam) or {}
+        if not imap:
+            continue
+        fps = max(float(tl.get('fps') or 25.0), 1.0)
+        W = float(tl.get('width') or 1.0)
+        H = float(tl.get('height') or 1.0)
+        for fi_key, val in (tl.get('frames') or {}).items():
+            try:
+                fi = int(fi_key)
+            except (TypeError, ValueError):
+                continue
+            boxes = (val or [[]])[0] if isinstance(val, (list, tuple)) and val else []
+            t_cam = fi / fps
+            for b in boxes:
+                if not isinstance(b, (list, tuple)) or len(b) < 5:
+                    continue
+                tid = int(b[0])
+                gid = imap.get(tid)
+                if gid is None:
+                    continue
+                x1, y1, x2, y2 = float(b[1]) * W, float(b[2]) * H, float(b[3]) * W, float(b[4]) * H
+                eng_obs.setdefault(int(gid), []).append((t_cam, cam, 0.5 * (x1 + x2), 0.5 * (y1 + y2), 0.5 * (x1 + x2), y2))
+
+    if not eng_obs:
+        return frames
+
+    ref_centers = {}
+    for gid, obs in eng_obs.items():
+        obs.sort(key=lambda item: item[0])
+        kpts = known.get(gid) or []
+        if not kpts:
+            continue
+        refs = []
+        for kt, kx, ky in kpts:
+            best = min(obs, key=lambda o: abs(o[0] - kt))
+            if abs(best[0] - kt) <= max_dt:
+                refs.append((kt, best[1], best[2], best[3], kx, ky))
+        if refs:
+            ref_centers[gid] = refs
+
+    rb = room_bounds if (room_bounds and len(room_bounds) >= 4) else None
+
+    def _in_bounds(x, y):
+        if rb is None:
+            return True
+        return (rb[0] - margin) <= x <= (rb[2] + margin) and (rb[1] - margin) <= y <= (rb[3] + margin)
+
+    out = []
+    for fr in frames:
+        t = float(fr.get('t', 0.0))
+        people = [dict(p) for p in (fr.get('people') or [])]
+        present = {int(p['id']) for p in people}
+        for gid, obs in eng_obs.items():
+            if gid in present:
+                continue
+            near = [o for o in obs if abs(o[0] - t) <= max_dt]
+            if not near:
+                continue
+            best_o = min(near, key=lambda o: abs(o[0] - t))
+            active_cams = sorted({o[1] for o in near})
+            pos = None
+            kpts = known.get(gid) or []
+            if kpts:
+                prev_k = [k for k in kpts if k[0] <= t]
+                next_k = [k for k in kpts if k[0] >= t]
+                if prev_k and next_k:
+                    pk, nk = prev_k[-1], next_k[0]
+                    if math.hypot(nk[1] - pk[1], nk[2] - pk[2]) <= 0.8:
+                        span = nk[0] - pk[0]
+                        alpha = (t - pk[0]) / span if span > 1e-6 else 0.0
+                        pos = (pk[1] + alpha * (nk[1] - pk[1]), pk[2] + alpha * (nk[2] - pk[2]))
+                if pos is None:
+                    refs = [r for r in (ref_centers.get(gid) or []) if r[1] == best_o[1]]
+                    if refs:
+                        nearest_ref = min(refs, key=lambda r: abs(r[0] - t))
+                        if math.hypot(best_o[2] - nearest_ref[2], best_o[3] - nearest_ref[3]) < 25.0:
+                            pos = (nearest_ref[4], nearest_ref[5])
+            if pos is None:
+                mp = mappers.get(best_o[1])
+                if mp is not None:
+                    xy = np.asarray(mp([(best_o[4], best_o[5])]), float).reshape(-1, 2)[0]
+                    if np.isfinite(xy).all() and _in_bounds(float(xy[0]), float(xy[1])):
+                        pos = (float(xy[0]), float(xy[1]))
+            if pos is None:
+                continue
+            cx, cy = clamp_to_room(pos[0], pos[1], rb, inset=wall_inset)
+            people.append(dict(id=int(gid), x=round(float(cx), 3), y=round(float(cy), 3), cams=active_cams))
+            present.add(gid)
+        out.append(dict(fr, people=people))
     return out

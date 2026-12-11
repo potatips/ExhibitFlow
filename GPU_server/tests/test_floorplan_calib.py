@@ -216,3 +216,201 @@ def test_worker_custom_site_job_extracts_room_bounds_from_per_cam_calib(tmp_path
     )
     assert resp.status_code == 200, resp.text
     assert captured["site_def"]["room_bounds"] == [0.0, 0.0, 9.2, 10.6]
+
+def test_floor_elevation_piecewise_x_and_plane_projection() -> None:
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("cv2")
+
+    from exhibitflow_gpu.floorplan import (
+        clamp_to_room,
+        floor_elevation_from,
+        floor_mapper,
+        project_rays_to_floor,
+    )
+
+    assert floor_elevation_from({}) is None
+    assert floor_elevation_from({"floor_elevation": {"type": "piecewise_x", "points": [[1.0, 0.0]]}}) is None
+
+    fe_pw = floor_elevation_from({"floor_elevation": {"type": "piecewise_x", "points": [[8.5, 0.2], [3.0, -0.665]]}})
+    assert fe_pw == {"type": "piecewise_x", "points": [[3.0, -0.665], [8.5, 0.2]]}
+
+    # Overhead camera at (5.0, 5.0, 4.0) looking straight down (-Z)
+    R = np.array([[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]])
+    C = np.array([5.0, 5.0, 4.0])
+    t = -R @ C
+    K = np.array([[800.0, 0.0, 480.0], [0.0, 800.0, 270.0], [0.0, 0.0, 1.0]])
+
+    # Ray shifted +200 px in X: at Z=0, distance=4m -> X = 5 + 4*(200/800) = 6.0; at Z=-1.0 (plane), distance=5m -> X = 6.25
+    xy_plane = project_rays_to_floor([(680.0, 270.0)], K, R, t, floor_elevation={"type": "plane", "a": 0.0, "b": 0.0, "c": -1.0})
+    assert math.isclose(float(xy_plane[0, 0]), 6.25, abs_tol=1e-4)
+    assert math.isclose(float(xy_plane[0, 1]), 5.0, abs_tol=1e-4)
+
+    # Piecewise X: at X <= 3.0, Z=-0.665 -> distance=4.665m. Ray at u=480-400=80 has r_x/r_z = +0.5 => X = 5 - 0.5*4.665 = 2.6675
+    spec = {
+        "K": K.tolist(),
+        "R_world_to_camera": R.tolist(),
+        "t_world_to_camera": t.tolist(),
+        "floor_elevation": fe_pw,
+    }
+    mp = floor_mapper(spec)
+    xy_pw = mp([(80.0, 270.0)])
+    assert math.isclose(float(xy_pw[0, 0]), 2.6675, abs_tol=1e-3)
+
+    # Clamp to room bounds with 0.20m wall inset
+    cx, cy = clamp_to_room(8.5, 11.1, [0.0, 0.0, 9.2, 10.6], inset=0.20)
+    assert math.isclose(cx, 8.5, abs_tol=1e-6)
+    assert math.isclose(cy, 10.4, abs_tol=1e-6)
+
+
+def test_stitch_ids_merges_stationary_long_gaps_and_engine_backfill() -> None:
+    from exhibitflow_gpu.floorplan import backfill_site_frames_from_engine, floor_mapper, stitch_ids
+
+    # Stationary seated person breaks into fragments separated by 4.0s and 5.0s gaps
+    frames = [
+        {"t": 0.0, "people": [{"id": 2, "x": 1.74, "y": 10.35, "cams": ["C1"]}]},
+        {"t": 1.0, "people": [{"id": 2, "x": 1.75, "y": 10.36, "cams": ["C1"]}]},
+        {"t": 5.0, "people": [{"id": 4, "x": 1.78, "y": 10.32, "cams": ["C1"]}]},
+        {"t": 10.0, "people": [{"id": 8, "x": 1.73, "y": 10.38, "cams": ["C1"]}]},
+    ]
+    stitched = stitch_ids(frames)
+    ids = {p["id"] for fr in stitched for p in fr["people"]}
+    assert ids == {1}
+
+    # Engine timeline keeps tracking local tid=2 at t=3.0 (missing from Stage 1 frames)
+    sample_frames = [
+        {"t": 0.0, "people": [{"id": 2, "x": 1.74, "y": 10.35, "cams": ["C1"]}]},
+        {"t": 3.0, "people": []},
+        {"t": 5.0, "people": [{"id": 2, "x": 1.78, "y": 10.33, "cams": ["C1"]}]},
+    ]
+    tl = {
+        "fps": 10.0,
+        "width": 960,
+        "height": 540,
+        "frames": {
+            "0": [[[2, 0.25, 0.28, 0.30, 0.36, 0]]],
+            "30": [[[2, 0.25, 0.28, 0.30, 0.36, 0]]],
+            "50": [[[2, 0.25, 0.28, 0.30, 0.36, 0]]],
+        },
+    }
+    R = [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]]
+    spec = {
+        "K": [[800.0, 0.0, 480.0], [0.0, 800.0, 270.0], [0.0, 0.0, 1.0]],
+        "R_world_to_camera": R,
+        "t_world_to_camera": [0.0, 0.0, 4.0],
+    }
+    filled = backfill_site_frames_from_engine(
+        sample_frames,
+        {"C1": tl},
+        {"C1": {2: 2}},
+        {"C1": floor_mapper(spec)},
+        room_bounds=[0.0, 0.0, 9.2, 10.6],
+    )
+    assert len(filled[1]["people"]) == 1
+    p_mid = filled[1]["people"][0]
+    assert p_mid["id"] == 2
+    assert math.isclose(p_mid["x"], 1.764, abs_tol=0.02)
+    assert math.isclose(p_mid["y"], 10.338, abs_tol=0.02)
+
+
+def test_site_driver_floor_elevation_and_wall_clamping(tmp_path, monkeypatch) -> None:
+    import io
+    import json
+    import sys
+    from pathlib import Path
+    from fastapi.testclient import TestClient
+    import worker.app as wa
+
+    gpu_root = Path(__file__).resolve().parents[1]
+    repo_root = gpu_root / "external" / "multicam-2d-floorplan-tracker"
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+
+    from exhibitflow_gpu.floorplan import site_driver
+
+    # Off-wall detection at Y=10.95 (within 1.0m margin) should be kept and clamped to 10.40 (10.6 - 0.20)
+    records = [
+        {
+            "time_seconds": float(i) * 0.25,
+            "detections": [{
+                "camera": "C1",
+                "detection_id": f"{i}:C1:0",
+                "display_accepted": True,
+                "xy": [8.40, 10.95],
+            }],
+            "fused_people": [],
+        }
+        for i in range(4)
+    ]
+    frames = site_driver.collect_people(
+        records,
+        cam_polys={"C1": [[0.0, 0.0], [9.2, 0.0], [9.2, 10.6], [0.0, 10.6]]},
+        room_bounds=[0.0, 0.0, 9.2, 10.6],
+    )
+    assert len(frames) == 4
+    assert all(len(fr["people"]) == 1 for fr in frames)
+    assert math.isclose(frames[0]["people"][0]["y"], 10.40, abs_tol=1e-6)
+
+    # Verify create_site_job extracts floor_elevation from calib_0
+    captured = {}
+
+    class _FakeRuntime:
+        def __init__(self, root, **_kw):
+            self.root = root
+
+        @staticmethod
+        def health_info():
+            return {"models": {"state": "ready"}, "busy": False}
+
+        @staticmethod
+        def normalize_custom_cam(k, label, filename, raw, allcal, pos):
+            return {
+                "K": raw["K"],
+                "R_world_to_camera": raw["R"],
+                "t_world_to_camera": raw["t"],
+                "width": 960,
+                "height": 540,
+                "label": label,
+            }
+
+        @staticmethod
+        def extract_room_bounds(raw):
+            rb = raw.get("room_bounds") if isinstance(raw, dict) else None
+            return [float(v) for v in rb] if rb else None
+
+        @staticmethod
+        def extract_floor_elevation(raw):
+            return raw.get("floor_elevation") if isinstance(raw, dict) else None
+
+        @staticmethod
+        def submit_site_job(jid, sid, site_def, videos, events_enabled, live_mode=False):
+            captured["site_def"] = site_def
+            return {"job_id": jid, "cameras": list(videos.keys()), "events": events_enabled}
+
+    monkeypatch.setattr(wa, "DemoRuntime", _FakeRuntime)
+    app = wa.create_worker_app(data_dir=tmp_path, demo=True, preload=False, token="test-tok")
+    client = TestClient(app)
+
+    calib = {
+        "room_bounds": [0.0, 0.0, 9.2, 10.6],
+        "floor_elevation": {"type": "piecewise_x", "points": [[3.0, -0.665], [8.5, 0.2]]},
+        "cameras": {
+            "camera_1": {
+                "K": [[688.74, 0.0, 480.0], [0.0, 688.74, 270.0], [0.0, 0.0, 1.0]],
+                "R": [[0.9805, 0.1883, 0.0554], [0.1073, -0.2780, -0.9546], [-0.1644, 0.9419, -0.2928]],
+                "t": [-7.6778, 1.3692, 1.9382],
+                "image_width": 960,
+                "image_height": 540,
+            }
+        },
+    }
+    resp = client.post(
+        "/internal/site-jobs",
+        headers={"X-GPU-Token": "test-tok"},
+        data={"site": "__custom__", "label_0": "CAM 1"},
+        files={
+            "cam_0": ("cam1.mp4", io.BytesIO(b"\x00\x00\x00\x18ftypmp42"), "video/mp4"),
+            "calib_0": ("calib.json", io.BytesIO(json.dumps(calib).encode("utf-8")), "application/json"),
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    assert captured["site_def"]["floor_elevation"] == {"type": "piecewise_x", "points": [[3.0, -0.665], [8.5, 0.2]]}
