@@ -171,14 +171,13 @@ class Engine:
         self.M.load_times['vlm'] = dict(load_s=self.vlm.load_s, warmup_s=None)
 
     def _warmup_floorplan(self):
-        """Kiểm tra trọng số map 2D (Depth-Anything V2, SegFormer, YOLO11n-pose) trước khi báo READY."""
+        """Kiểm tra trọng số phát hiện người của Floorplan 2D (YOLO11n-pose) trước khi báo READY."""
         try:
             from .floorplan import single_cam
             tool = single_cam.find_tool()
             if tool is None:
                 return
             self.set_stage('Kiểm tra & warm-up trọng số Floorplan 2D')
-            single_cam.ensure_models(tool)
             pose_pt = tool / 'models' / 'yolo11n-pose.pt'
             if pose_pt.is_file():
                 try:

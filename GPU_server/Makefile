@@ -80,7 +80,7 @@ $(STAMP)/llama:
 mapmodels: $(STAMP)/mapmodels | externals
 $(STAMP)/mapmodels:
 	@mkdir -p $(STAMP)
-	cd $(EXT)/multicam-2d-floorplan-tracker && "$(PY)" scripts/download_structural_models.py
+	cd $(EXT)/multicam-2d-floorplan-tracker && "$(PY)" scripts/download_person_models.py
 	@touch $@
 
 vast:

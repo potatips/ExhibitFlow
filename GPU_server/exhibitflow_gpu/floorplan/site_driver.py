@@ -84,8 +84,24 @@ def clip_rect(poly, b):
     return np.array(poly) if poly else np.zeros((0, 2))
 
 
+def _rect_walls(x0, y0, x1, y1, kind='observed_wall', prefix='room'):
+    """Tạo 4 tường hình chữ nhật [x0, y0, x1, y1] theo schema của render_clean_floorplan."""
+    dx, dy = float(x1 - x0), float(y1 - y0)
+    specs = [
+        (f'{prefix}_wall_0', [x0, y0], [x1, y0], dx, [0.0, -1.0]),
+        (f'{prefix}_wall_1', [x1, y0], [x1, y1], dy, [1.0, 0.0]),
+        (f'{prefix}_wall_2', [x1, y1], [x0, y1], dx, [0.0, 1.0]),
+        (f'{prefix}_wall_3', [x0, y1], [x0, y0], dy, [-1.0, 0.0]),
+    ]
+    return [
+        dict(id=wid, start=[float(s[0]), float(s[1])], end=[float(e[0]), float(e[1])],
+             length_m=float(length), outward_normal=norm, thickness_m=0.16, openings=[], kind=kind)
+        for wid, s, e, length, norm in specs
+    ]
+
+
 def build_inputs(dataset, output):
-    """transforms.json, map_config.json, dataset_profile.json tối thiểu mà collect/process của repo đọc."""
+    """transforms.json, map_config.json, dataset_profile.json dựng trực tiếp từ hiệu chuẩn (K, R, t) + room_bounds."""
     cams, polys = {}, []
     rb = dataset.manifest.get('room_bounds')
     for c in dataset.cameras:
@@ -100,27 +116,43 @@ def build_inputs(dataset, output):
         axis = R.T @ np.array([0.0, 0.0, 1.0])
         cams[c['id']] = dict(
             room_id=c['room_id'], H_image_to_map=h.tolist(), H_map_to_image=np.linalg.inv(h).tolist(), K=K.tolist(),
-            R_world_to_camera=R.tolist(), t_world_to_camera=t.tolist(), camera_center_world=center.tolist(),
-            camera_xy_estimate=center[:2].tolist(), optical_axis_world=axis.tolist(), extrinsics_available=True,
+            K_estimated=K.tolist(), R_world_to_camera=R.tolist(), t_world_to_camera=t.tolist(),
+            camera_center_world=center.tolist(), camera_xy_estimate=center[:2].tolist(),
+            optical_axis_world=axis.tolist(), extrinsics_available=True,
             calibration_image_size=[c['width'], c['height']], calibration_source='site calibration (K, R, t)',
             camera_position_status='calibrated', visibility_polygon=poly.tolist())
     allp = np.vstack(polys + [np.array([v['camera_center_world'][:2] for v in cams.values()])])
+    room_id = dataset.manifest['room_id']
     if rb:
-        m = 0.3
-        x0, y0, x1, y1 = rb[0] - m, rb[1] - m, rb[2] + m, rb[3] + m
+        rx0, ry0, rx1, ry1 = [float(v) for v in rb]
+        room_poly = [[rx0, ry0], [rx1, ry0], [rx1, ry1], [rx0, ry1]]
+        walls = _rect_walls(rx0, ry0, rx1, ry1, kind='observed_wall', prefix=room_id)
+        m = max(0.6, 0.08 * max(rx1 - rx0, ry1 - ry0))
+        cam_xs = [v['camera_center_world'][0] for v in cams.values()]
+        cam_ys = [v['camera_center_world'][1] for v in cams.values()]
+        x0 = min(rx0, *cam_xs) - m
+        y0 = min(ry0, *cam_ys) - m
+        x1 = max(rx1, *cam_xs) + m
+        y1 = max(ry1, *cam_ys) + m
     else:
-        pad = 12.0
-        x0, y0 = allp.min(0) - pad
-        x1, y1 = allp.max(0) + pad
-    polygon = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
-    ppm = 20.0
-    T = np.array([[ppm, 0, -x0 * ppm], [0, -ppm, y1 * ppm], [0, 0, 1.0]])
+        rx0, ry0 = [float(v) for v in allp.min(0)]
+        rx1, ry1 = [float(v) for v in allp.max(0)]
+        room_poly = [[rx0, ry0], [rx1, ry0], [rx1, ry1], [rx0, ry1]]
+        walls = _rect_walls(rx0, ry0, rx1, ry1, kind='open_scene_limit', prefix=room_id)
+        m = max(1.0, 0.08 * max(rx1 - rx0, ry1 - ry0, 4.0))
+        x0, y0, x1, y1 = rx0 - m, ry0 - m, rx1 + m, ry1 + m
+    ppm = round(900.0 / max(x1 - x0, y1 - y0, 1.0), 4)
+    cw = max(360, int(round((x1 - x0) * ppm)))
+    ch = max(360, int(round((y1 - y0) * ppm)))
+    T = np.array([[ppm, 0.0, -x0 * ppm], [0.0, -ppm, y1 * ppm], [0.0, 0.0, 1.0]])
     transforms = dict(schema_version=2, dataset='site', units='meters', convention='world X,Y metres, Z up; img->ground via K[r1 r2 t]',
                       gauge=dict(method='site calibration (no recentring)'), cameras=cams)
-    room = dict(id=dataset.manifest['room_id'], polygon=polygon, corners=polygon, walls=[], doors=[], geometry_source='open space bounds',
-                area_m2=float((x1 - x0) * (y1 - y0)))
-    config = dict(schema_version=2, units='meters', rooms=[room], minimum_display_clearance_m=0.0, canvas_size=[int((x1 - x0) * ppm), int((y1 - y0) * ppm)],
-                  T_map_to_canvas=T.tolist(), pixels_per_meter=ppm, source='site calibration')
+    room = dict(id=room_id, polygon=room_poly, corners=room_poly, walls=walls, doors=[],
+                geometry_source='site calibration room_bounds' if rb else 'calibrated visibility bounds',
+                area_m2=float((rx1 - rx0) * (ry1 - ry0)))
+    config = dict(schema_version=2, units='meters', rooms=[room], minimum_display_clearance_m=-0.35,
+                  canvas_size=[cw, ch], T_map_to_canvas=T.tolist(), pixels_per_meter=ppm,
+                  metric_status='calibrated', source='site calibration')
     save_json(output / 'transforms.json', transforms)
     save_json(output / 'map_config.json', config)
     save_json(output / 'dataset_profile.json', dataset.profile())
@@ -188,14 +220,6 @@ def collect_people(records, cam_polys=None, gate_m=1.6, keep_frames=8, room_boun
     return frames
 
 
-def ensure_structural_models():
-    m = REPO / 'models'
-    if (m / 'depth_anything_v2_metric_hypersim_vits.pth').is_file() and (m / 'segformer-b2').exists() and (m / 'Depth-Anything-V2').exists():
-        return
-    print('Tải model dựng mặt bằng của repo...', flush=True)
-    subprocess.run([sys.executable, str(REPO / 'scripts' / 'download_structural_models.py')], check=True, cwd=str(REPO))
-
-
 def ensure_person_models(weights):
     if Path(weights).is_file() and (REPO / 'models' / 'resnet18-f37072fd.pth').is_file():
         return
@@ -203,101 +227,69 @@ def ensure_person_models(weights):
     subprocess.run([sys.executable, str(REPO / 'scripts' / 'download_person_models.py')], check=True, cwd=str(REPO))
 
 
-def repo_pipeline(dataset, out, weights, frames, device):
-    import cv2
-    ensure_structural_models()
-    try:
-        from exhibitflow_gpu.floorplan._repo_patch import patch_structural_backends, render_clean_floorplan
-    except ImportError:
-        from _repo_patch import patch_structural_backends, render_clean_floorplan
-    patch_structural_backends(device)
-    from main import build
-    from src.observations import collect
-    from src.projection_pipeline import process
-    build(dataset, out)
-    collect(dataset, out, weights, dataset.manifest.get('pose_scales', [1280]), device, frame_count=frames)
-    records = process(out)
-    config = json.loads((out / 'map_config.json').read_text())
-    transforms = json.loads((out / 'transforms_refined.json').read_text())
-    if not cv2.imwrite(str(out / 'global_2d_map.png'), render_clean_floorplan(config)):
-        raise RuntimeError('Không ghi được global_2d_map.png')
-    return records, config, transforms
-
-
-def map_polygons(transforms, config, dataset):
-    polys = {}
-    try:
-        from shapely.geometry import Polygon
-        room = Polygon(config['rooms'][0]['polygon'])
-    except Exception:
-        room = None
-    for c in dataset.cameras:
-        cam = transforms['cameras'][c['id']]
-        try:
-            P = visible_polygon(np.asarray(cam['K_estimated'], float), np.asarray(cam['R_world_to_camera'], float),
-                                np.asarray(cam['t_world_to_camera'], float), c['width'], c['height'])
-            if room is not None:
-                g = Polygon(P).buffer(0).intersection(room)
-                if g.is_empty:
-                    continue
-                P = np.asarray(g.exterior.coords) if g.geom_type == 'Polygon' else np.asarray(max(g.geoms, key=lambda q: q.area).exterior.coords)
-            polys[c['id']] = np.asarray(P, float)
-        except Exception:
-            continue
-    return polys
-
-
 def main():
+    import cv2
+
     ap = argparse.ArgumentParser()
     ap.add_argument('--data-dir', type=Path, required=True)
     ap.add_argument('--output-dir', type=Path, required=True)
     ap.add_argument('--frames', type=int, required=True)
     ap.add_argument('--weights', type=Path, default=REPO / 'models' / 'yolo11n-pose.pt')
     ap.add_argument('--device', default='cpu')
-    ap.add_argument('--map', choices=['repo', 'fallback'], default='repo')
+    ap.add_argument('--map', choices=['calibrated', 'fallback', 'repo'], default='calibrated')
     a = ap.parse_args()
     out = a.output_dir
     out.mkdir(parents=True, exist_ok=True)
     dataset = RoomDataset(a.data_dir)
     ensure_person_models(a.weights)
     fps = dataset.cameras[0]['fps']
-    records = config = transforms = None
-    note = None
-    if a.map == 'repo':
-        try:
-            records, config, transforms = repo_pipeline(dataset, out, a.weights, a.frames, a.device)
-        except Exception as e:
-            note = f'{type(e).__name__}: {e}'
-            print('REPO_MAP_FAILED:', note[:300], flush=True)
-    if records is not None:
-        polys = map_polygons(transforms, config, dataset)
-        frames = site_events.stitch_ids(collect_people(records, polys))
-        T = config['T_map_to_canvas']
-        cw, ch = config['canvas_size']
-        if abs(T[0][1]) > 1e-6 or abs(T[1][0]) > 1e-6:
-            raise RuntimeError('Phép biến đổi map->ảnh của repo có xoay, web chưa vẽ được')
-        bounds = [(0 - T[0][2]) / T[0][0], (ch - T[1][2]) / T[1][1], (cw - T[0][2]) / T[0][0], (0 - T[1][2]) / T[1][1]]
-        cams = [dict(id=c['id'], center=transforms['cameras'][c['id']]['camera_xy_estimate'], H=transforms['cameras'][c['id']]['H_image_to_map'],
-                     fov=(polys[c['id']].tolist() if c['id'] in polys else []), K_map=transforms['cameras'][c['id']].get('K_estimated'))
-                for c in dataset.cameras]
-        result = dict(room_id=config['rooms'][0]['id'], bounds=bounds, cameras=cams, fps=fps, frames=frames, map_source='repo',
-                      map=dict(file='global_2d_map.png', T=T, canvas=[cw, ch], metric=config.get('metric_status')))
-    else:
-        from src.observations import collect
-        from src.projection_pipeline import process
-        transforms, config = build_inputs(dataset, out)
-        collect(dataset, out, a.weights, dataset.manifest.get('pose_scales', [1280]), a.device, frame_count=a.frames)
-        records = process(out)
-        cams = []
-        for c in dataset.cameras:
-            cam = transforms['cameras'][c['id']]
-            cams.append(dict(id=c['id'], center=cam['camera_center_world'][:2], fov=cam['visibility_polygon'], H=cam['H_image_to_map']))
-        room = config['rooms'][0]
-        xs, ys = [p[0] for p in room['polygon']], [p[1] for p in room['polygon']]
-        frames = site_events.stitch_ids(collect_people(records, {cid: c['visibility_polygon'] for cid, c in transforms['cameras'].items()},
-                                                       room_bounds=dataset.manifest.get('room_bounds')))
-        result = dict(room_id=room['id'], bounds=[min(xs), min(ys), max(xs), max(ys)], cameras=cams, fps=fps, frames=frames,
-                      map_source='fallback', map=None, map_note=note)
+
+    from src.observations import collect
+    from src.projection_pipeline import process
+    try:
+        from exhibitflow_gpu.floorplan._repo_patch import render_clean_floorplan
+    except ImportError:
+        from _repo_patch import render_clean_floorplan
+
+    transforms, config = build_inputs(dataset, out)
+    map_img = render_clean_floorplan(config)
+    for name in ('global_2d_map.png', 'global_map.png'):
+        if not cv2.imwrite(str(out / name), map_img):
+            raise RuntimeError(f'Không ghi được {name}')
+
+    collect(dataset, out, a.weights, dataset.manifest.get('pose_scales', [1280]), a.device, frame_count=a.frames)
+    records = process(out)
+    refined_path = out / 'transforms_refined.json'
+    active_transforms = json.loads(refined_path.read_text(encoding='utf-8')) if refined_path.is_file() else transforms
+
+    cams = []
+    for c in dataset.cameras:
+        base_cam = transforms['cameras'][c['id']]
+        ref_cam = active_transforms['cameras'][c['id']]
+        cams.append(dict(
+            id=c['id'],
+            center=base_cam['camera_center_world'][:2],
+            fov=base_cam['visibility_polygon'],
+            H=ref_cam['H_image_to_map'],
+            K_map=base_cam['K'],
+        ))
+    T = config['T_map_to_canvas']
+    cw, ch = config['canvas_size']
+    bounds = [(0 - T[0][2]) / T[0][0], (ch - T[1][2]) / T[1][1], (cw - T[0][2]) / T[0][0], (0 - T[1][2]) / T[1][1]]
+    frames = site_events.stitch_ids(collect_people(
+        records,
+        {cid: c['visibility_polygon'] for cid, c in transforms['cameras'].items()},
+        room_bounds=dataset.manifest.get('room_bounds'),
+    ))
+    result = dict(
+        room_id=config['rooms'][0]['id'],
+        bounds=bounds,
+        cameras=cams,
+        fps=fps,
+        frames=frames,
+        map_source='calibrated',
+        map=dict(file='global_2d_map.png', T=T, canvas=[cw, ch], metric='calibrated'),
+    )
     save_json(out / 'site_result.json', result)
     print('SITE_RESULT_OK', len(frames), 'mau', result['map_source'], flush=True)
 
