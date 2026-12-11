@@ -1160,6 +1160,7 @@ class RealRuntime:
                         spec=spec,
                         H=H,
                         floor_elevation=fe,
+                        room_bounds=site.get("room_bounds"),
                         frames=result.get("frames", []),
                         fps=vi["fps"],
                         wh=(vi["width"], vi["height"]),
@@ -1255,6 +1256,7 @@ class RealRuntime:
                                 vi["fps"],
                                 (vi["width"], vi["height"]),
                                 gallery=gallery,
+                                room_bounds=site.get("room_bounds"),
                             )
                             self.runner.frame_projector = make_site_frame_projector(
                                 mp0, (vi["width"], vi["height"]), lambda: self._app_site_ids.get("map") or {}

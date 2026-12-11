@@ -302,6 +302,27 @@ def project_rays_to_floor(pts, K, R, t, dist=None, floor_elevation=None):
     return project_rays_to_floor(p, K, R, t, dist=None, floor_elevation=None)
 
 
+def offset_floor_elevation(floor_elevation, dz):
+    """Dịch mặt sàn floor_elevation lên theo trục Z một khoảng dz (m) để chiếu khớp gối/hông/vai."""
+    dz = float(dz)
+    if not isinstance(floor_elevation, dict):
+        return {'type': 'plane', 'a': 0.0, 'b': 0.0, 'c': dz}
+    kind = floor_elevation.get('type')
+    if kind == 'plane':
+        return {
+            'type': 'plane',
+            'a': float(floor_elevation.get('a', 0.0)),
+            'b': float(floor_elevation.get('b', 0.0)),
+            'c': float(floor_elevation.get('c', 0.0)) + dz,
+        }
+    if kind == 'piecewise_x':
+        return {
+            'type': 'piecewise_x',
+            'points': [[float(x), float(z) + dz] for x, z in floor_elevation.get('points', [])],
+        }
+    return {'type': 'plane', 'a': 0.0, 'b': 0.0, 'c': dz}
+
+
 def floor_mapper(spec, floor_elevation=None):
     """Hàm (N,2) điểm ảnh của video GỐC -> (N,2) toạ độ sàn (X, Y mét)."""
     K = np.asarray(spec['K'], float)
@@ -358,13 +379,14 @@ def appearance_embedding(img, box):
 class GlobalIdLabeler:
     """Ánh xạ ID cục bộ theo từng camera sang ID chung của map ghép dựa trên vị trí sàn và đặc trưng ngoại hình chia sẻ."""
 
-    def __init__(self, frames, to_floor, fps, video_wh, gate_m=1.5, max_dt=1.0, gallery=None, app_weight=0.8, app_max=0.6):
+    def __init__(self, frames, to_floor, fps, video_wh, gate_m=1.5, max_dt=1.0, gallery=None, app_weight=0.8, app_max=0.6, room_bounds=None):
         self.frames = [f for f in frames if f.get('people')]
         self.times = np.array([f['t'] for f in self.frames], float)
         self.to_floor, self.fps, self.vw, self.vh = to_floor, float(fps or 25.0), float(video_wh[0]), float(video_wh[1])
         self.gate, self.max_dt, self.last = gate_m, max_dt, {}
         self.gallery = gallery if gallery is not None else {}
         self.app_weight, self.app_max = app_weight, app_max
+        self.room_bounds = room_bounds
 
     def labels(self, idx, recs, work_wh, image=None):
         """Trả {id cục bộ: ID chung} cho một khung hình."""
@@ -376,6 +398,16 @@ class GlobalIdLabeler:
         sx, sy = self.vw / float(work_wh[0]), self.vh / float(work_wh[1])
         feet = [(((r['box'][0] + r['box'][2]) / 2) * sx, r['box'][3] * sy) for r in recs]
         xy = np.asarray(self.to_floor(feet), float).reshape(-1, 2)
+        if self.room_bounds is not None:
+            for i, r in enumerate(recs):
+                if not np.isfinite(xy[i]).all():
+                    continue
+                bw = max(float(r['box'][2] - r['box'][0]), 1.0)
+                bh = max(float(r['box'][3] - r['box'][1]), 1.0)
+                rx0, ry0, rx1, ry1 = self.room_bounds[:4]
+                outside = xy[i, 0] < rx0 or xy[i, 0] > rx1 or xy[i, 1] < ry0 or xy[i, 1] > ry1
+                if (bh / bw < 1.65) or outside:
+                    xy[i] = clamp_to_room(xy[i, 0], xy[i, 1], self.room_bounds, inset=0.20)
         embs = [appearance_embedding(image, r['box']) if image is not None else None for r in recs]
         pairs = []
         for i, r in enumerate(recs):
@@ -493,6 +525,110 @@ def _smooth(a, k=5):
     return np.stack([np.median(p[i:i + k], axis=0) for i in range(len(a))])
 
 
+def smooth_tracks(frames, room_bounds=None, wall_inset=0.20, max_speed_mps=2.2, spike_m=0.45, sigma_s=0.35, gap_s=1.5, deadband_m=0.12):
+    """Làm mượt quỹ đạo không trễ pha: triệt spike, giới hạn vận tốc, làm mượt Gaussian hai chiều và giữ yên người đứng/ngồi."""
+    if not frames:
+        return frames
+    tracks = {}
+    for fi, fr in enumerate(frames):
+        t = float(fr.get('t', 0.0))
+        for p in fr.get('people') or []:
+            tracks.setdefault(int(p['id']), []).append([fi, t, float(p['x']), float(p['y'])])
+
+    updates = {}
+    for pid, pts in tracks.items():
+        pts.sort(key=lambda item: item[1])
+        if len(pts) < 3:
+            for fi, _t, x, y in pts:
+                cx, cy = clamp_to_room(x, y, room_bounds, inset=wall_inset)
+                updates[(fi, pid)] = (round(cx, 3), round(cy, 3))
+            continue
+
+        segs = []
+        cur = [pts[0]]
+        for item in pts[1:]:
+            if item[1] - cur[-1][1] > gap_s:
+                segs.append(cur)
+                cur = [item]
+            else:
+                cur.append(item)
+        segs.append(cur)
+
+        for seg in segs:
+            n = len(seg)
+            if n < 3:
+                for fi, _t, x, y in seg:
+                    cx, cy = clamp_to_room(x, y, room_bounds, inset=wall_inset)
+                    updates[(fi, pid)] = (round(cx, 3), round(cy, 3))
+                continue
+
+            ts = np.array([q[1] for q in seg], float)
+            xy = np.array([[q[2], q[3]] for q in seg], float)
+
+            clean = xy.copy()
+            for i in range(n):
+                lo, hi = max(0, i - 2), min(n, i + 3)
+                med = np.median(xy[lo:hi], axis=0)
+                if float(np.hypot(*(xy[i] - med))) > spike_m:
+                    clean[i] = med
+
+            fwd = clean.copy()
+            for i in range(1, n):
+                dt = max(float(ts[i] - ts[i - 1]), 0.05)
+                max_d = max_speed_mps * dt + 0.15
+                dv = fwd[i] - fwd[i - 1]
+                d = float(np.hypot(*dv))
+                if d > max_d:
+                    fwd[i] = fwd[i - 1] + dv * (max_d / d)
+
+            bwd = clean.copy()
+            for i in range(n - 2, -1, -1):
+                dt = max(float(ts[i + 1] - ts[i]), 0.05)
+                max_d = max_speed_mps * dt + 0.15
+                dv = bwd[i] - bwd[i + 1]
+                d = float(np.hypot(*dv))
+                if d > max_d:
+                    bwd[i] = bwd[i + 1] + dv * (max_d / d)
+
+            vel_clamped = 0.5 * (fwd + bwd)
+
+            sm = np.empty_like(vel_clamped)
+            win = 2.5 * max(float(sigma_s), 1e-3)
+            for i in range(n):
+                dt_arr = np.abs(ts - ts[i])
+                mask = dt_arr <= win
+                w = np.exp(-0.5 * (dt_arr[mask] / max(float(sigma_s), 1e-3)) ** 2)
+                w_sum = float(w.sum())
+                sm[i] = (w[:, None] * vel_clamped[mask]).sum(axis=0) / max(w_sum, 1e-9)
+
+            locked = sm.copy()
+            for i in range(n):
+                lo, hi = max(0, i - 4), min(n, i + 5)
+                w_pts = sm[lo:hi]
+                w_med = np.median(w_pts, axis=0)
+                spread = float(np.max(np.hypot(w_pts[:, 0] - w_med[0], w_pts[:, 1] - w_med[1])))
+                d_med = float(np.hypot(*(sm[i] - w_med)))
+                if spread <= 0.25 and d_med < deadband_m:
+                    locked[i] = 0.3 * sm[i] + 0.7 * w_med
+
+            for i, (fi, _t, _x, _y) in enumerate(seg):
+                cx, cy = clamp_to_room(locked[i, 0], locked[i, 1], room_bounds, inset=wall_inset)
+                updates[(fi, pid)] = (round(cx, 3), round(cy, 3))
+
+    out = []
+    for fi, fr in enumerate(frames):
+        people = []
+        for p in fr.get('people') or []:
+            pid = int(p['id'])
+            np_xy = updates.get((fi, pid))
+            if np_xy is not None:
+                people.append(dict(p, x=np_xy[0], y=np_xy[1]))
+            else:
+                people.append(dict(p))
+        out.append(dict(fr, people=people))
+    return out
+
+
 def engine_summary(timeline, run=None):
     """Tóm tắt kết quả engine ở một camera."""
     fps = float(timeline.get('fps') or 25.0)
@@ -608,7 +744,7 @@ def clip_rect(poly, b):
     return np.array(poly, float) if poly else np.zeros((0, 2), float)
 
 
-def backfill_site_frames_from_engine(frames, timelines, id_maps, mappers, room_bounds=None, wall_inset=0.20, margin=1.0, max_dt=0.35):
+def backfill_site_frames_from_engine(frames, timelines, id_maps, mappers, room_bounds=None, wall_inset=0.20, margin=1.0, max_dt=0.35, dedup_m=1.0, max_jump_m=1.5):
     """Lấp khoảng trống trên map 2D bằng track từ Engine (timeline.json) khi yolo11n-pose bỏ sót người ngồi/bị che."""
     if not frames or not timelines or not id_maps:
         return frames
@@ -620,6 +756,7 @@ def backfill_site_frames_from_engine(frames, timelines, id_maps, mappers, room_b
     for pts in known.values():
         pts.sort(key=lambda item: item[0])
 
+    # Thu thập track theo thời gian từ từng camera Engine: {gid: [(t_cam, cam, cx_px, cy_px, foot_u, foot_v), ...]}
     eng_obs = {}
     for cam, tl in timelines.items():
         imap = id_maps.get(cam) or {}
@@ -648,6 +785,7 @@ def backfill_site_frames_from_engine(frames, timelines, id_maps, mappers, room_b
     if not eng_obs:
         return frames
 
+    # Với mỗi gid, tìm các mẫu Engine trùng thời điểm với Stage 1 để biết vị trí tâm bbox lúc còn thấy pose
     ref_centers = {}
     for gid, obs in eng_obs.items():
         obs.sort(key=lambda item: item[0])
@@ -677,28 +815,37 @@ def backfill_site_frames_from_engine(frames, timelines, id_maps, mappers, room_b
         for gid, obs in eng_obs.items():
             if gid in present:
                 continue
+            kpts = known.get(gid) or []
+            if not kpts:
+                continue
             near = [o for o in obs if abs(o[0] - t) <= max_dt]
             if not near:
                 continue
             best_o = min(near, key=lambda o: abs(o[0] - t))
             active_cams = sorted({o[1] for o in near})
+
+            in_span = (kpts[0][0] <= t <= kpts[-1][0])
+            refs = [r for r in (ref_centers.get(gid) or []) if r[1] == best_o[1]]
+            nearest_ref = min(refs, key=lambda r: abs(r[0] - t)) if refs else None
+            is_stationary_ext = (
+                nearest_ref is not None
+                and abs(t - nearest_ref[0]) <= 10.0
+                and math.hypot(best_o[2] - nearest_ref[2], best_o[3] - nearest_ref[3]) < 20.0
+            )
+            if not in_span and not is_stationary_ext:
+                continue
+
             pos = None
-            kpts = known.get(gid) or []
-            if kpts:
-                prev_k = [k for k in kpts if k[0] <= t]
-                next_k = [k for k in kpts if k[0] >= t]
-                if prev_k and next_k:
-                    pk, nk = prev_k[-1], next_k[0]
-                    if math.hypot(nk[1] - pk[1], nk[2] - pk[2]) <= 0.8:
-                        span = nk[0] - pk[0]
-                        alpha = (t - pk[0]) / span if span > 1e-6 else 0.0
-                        pos = (pk[1] + alpha * (nk[1] - pk[1]), pk[2] + alpha * (nk[2] - pk[2]))
-                if pos is None:
-                    refs = [r for r in (ref_centers.get(gid) or []) if r[1] == best_o[1]]
-                    if refs:
-                        nearest_ref = min(refs, key=lambda r: abs(r[0] - t))
-                        if math.hypot(best_o[2] - nearest_ref[2], best_o[3] - nearest_ref[3]) < 25.0:
-                            pos = (nearest_ref[4], nearest_ref[5])
+            prev_k = [k for k in kpts if k[0] <= t]
+            next_k = [k for k in kpts if k[0] >= t]
+            if prev_k and next_k:
+                pk, nk = prev_k[-1], next_k[0]
+                if math.hypot(nk[1] - pk[1], nk[2] - pk[2]) <= 0.8:
+                    span = nk[0] - pk[0]
+                    alpha = (t - pk[0]) / span if span > 1e-6 else 0.0
+                    pos = (pk[1] + alpha * (nk[1] - pk[1]), pk[2] + alpha * (nk[2] - pk[2]))
+            if pos is None and is_stationary_ext:
+                pos = (nearest_ref[4], nearest_ref[5])
             if pos is None:
                 mp = mappers.get(best_o[1])
                 if mp is not None:
@@ -707,8 +854,16 @@ def backfill_site_frames_from_engine(frames, timelines, id_maps, mappers, room_b
                         pos = (float(xy[0]), float(xy[1]))
             if pos is None:
                 continue
+
             cx, cy = clamp_to_room(pos[0], pos[1], rb, inset=wall_inset)
+            # Chặn nhảy cóc > max_jump_m so với điểm biết gần nhất trong vòng 1.0s
+            near_known = min(kpts, key=lambda k: abs(k[0] - t))
+            if abs(near_known[0] - t) <= 1.0 and math.hypot(cx - near_known[1], cy - near_known[2]) > max_jump_m:
+                continue
+            # Chặn trùng chấm (bóng ma) nếu đã có người khác trong bán kính dedup_m
+            if any(math.hypot(cx - float(p['x']), cy - float(p['y'])) < dedup_m for p in people):
+                continue
             people.append(dict(id=int(gid), x=round(float(cx), 3), y=round(float(cy), 3), cams=active_cams))
             present.add(gid)
         out.append(dict(fr, people=people))
-    return out
+    return smooth_tracks(out, room_bounds=rb, wall_inset=wall_inset)

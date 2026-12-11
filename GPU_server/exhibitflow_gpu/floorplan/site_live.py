@@ -35,7 +35,9 @@ def setup(args, cam):
         mapper = site_events.homography_mapper(args['H'], args['spec']['K'], args['spec'].get('dist'))
     else:
         mapper = site_events.floor_mapper(args['spec'])
-    lab = site_events.GlobalIdLabeler(args.get('frames') or [], mapper, args['fps'], tuple(args['wh']), gallery={})
+    lab = site_events.GlobalIdLabeler(
+        args.get('frames') or [], mapper, args['fps'], tuple(args['wh']), gallery={}, room_bounds=args.get('room_bounds')
+    )
     ids = dict(map={}, votes={})
     root = Path(args['root'])
 

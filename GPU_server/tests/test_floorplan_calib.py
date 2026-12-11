@@ -414,3 +414,145 @@ def test_site_driver_floor_elevation_and_wall_clamping(tmp_path, monkeypatch) ->
     )
     assert resp.status_code == 200, resp.text
     assert captured["site_def"]["floor_elevation"] == {"type": "piecewise_x", "points": [[3.0, -0.665], [8.5, 0.2]]}
+
+def test_smooth_tracks_removes_spikes_clamps_velocity_and_locks_stationary() -> None:
+    from exhibitflow_gpu.floorplan import smooth_tracks
+
+    # Stationary visitor at (2.0, 5.0) with a 1.3m single-frame spike at t=0.75
+    frames = [
+        {"t": 0.00, "people": [{"id": 1, "x": 2.00, "y": 5.00, "cams": ["C1"]}]},
+        {"t": 0.25, "people": [{"id": 1, "x": 2.04, "y": 5.02, "cams": ["C1"]}]},
+        {"t": 0.50, "people": [{"id": 1, "x": 1.98, "y": 4.99, "cams": ["C1"]}]},
+        {"t": 0.75, "people": [{"id": 1, "x": 3.30, "y": 5.05, "cams": ["C1"]}]},
+        {"t": 1.00, "people": [{"id": 1, "x": 2.01, "y": 5.01, "cams": ["C1"]}]},
+        {"t": 1.25, "people": [{"id": 1, "x": 1.99, "y": 4.98, "cams": ["C1"]}]},
+        {"t": 1.50, "people": [{"id": 1, "x": 2.02, "y": 5.00, "cams": ["C1"]}]},
+    ]
+    sm = smooth_tracks(frames, room_bounds=[0.0, 0.0, 9.2, 10.6])
+    xs = [fr["people"][0]["x"] for fr in sm]
+    assert max(abs(x - 2.0) for x in xs) < 0.15
+
+
+def test_occluded_foot_3d_knee_hip_projection_and_height_calibration() -> None:
+    import sys
+    from pathlib import Path
+    np = pytest.importorskip("numpy")
+
+    gpu_root = Path(__file__).resolve().parents[1]
+    repo_root = gpu_root / "external" / "multicam-2d-floorplan-tracker"
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+
+    from exhibitflow_gpu.floorplan import site_driver
+
+    # Side-angled camera at (5.0, 0.0, 3.0) looking toward +Y, pitched down ~25 deg
+    pitch = math.radians(-25.0)
+    R = np.array([
+        [1.0, 0.0, 0.0],
+        [0.0, math.sin(pitch), -math.cos(pitch)],
+        [0.0, math.cos(pitch), math.sin(pitch)],
+    ])
+    C = np.array([5.0, 0.0, 3.0])
+    t = -R @ C
+    K = np.array([[800.0, 0.0, 480.0], [0.0, 800.0, 270.0], [0.0, 0.0, 1.0]])
+
+    def proj_world(X, Y, Z):
+        p = K @ (R @ np.array([X, Y, Z]) + t)
+        return [float(p[0] / p[2]), float(p[1] / p[2])]
+
+    # Tall person standing at (5.0, 6.0) whose hip height is 1.05m (above default 0.90m)
+    ank_uv = proj_world(5.0, 6.0, 0.0)
+    hip_uv = proj_world(5.0, 6.0, 1.05)
+
+    def make_kp(ank_vis=True):
+        kp = [[480.0, 200.0, 0.0] for _ in range(17)]
+        kp[11] = [hip_uv[0], hip_uv[1], 0.9]
+        kp[12] = [hip_uv[0], hip_uv[1], 0.9]
+        if ank_vis:
+            kp[15] = [ank_uv[0], ank_uv[1], 0.95]
+            kp[16] = [ank_uv[0], ank_uv[1], 0.95]
+        return kp
+
+    records = []
+    kp_by_id = {}
+    for i in range(4):
+        did = f"{i}:C1:0"
+        clear = i < 3
+        kp = make_kp(ank_vis=clear)
+        kp_by_id[did] = kp
+        records.append({
+            "time_seconds": i * 0.25,
+            "detections": [{
+                "camera": "C1",
+                "detection_id": did,
+                "method": "ankles" if clear else "shoulders_x5",
+                "uv": ank_uv if clear else [ank_uv[0], 900.0],
+                "bbox": [460.0, 140.0, 500.0, 400.0],
+                "ankle_confidence": 0.95 if clear else 0.0,
+                "ankle_censored": False,
+                "xy": [5.0, 6.0],
+            }],
+        })
+
+    transforms = {
+        "cameras": {
+            "C1": {
+                "K": K.tolist(),
+                "R_world_to_camera": R.tolist(),
+                "t_world_to_camera": t.tolist(),
+                "calibration_image_size": [960, 540],
+            }
+        }
+    }
+    poly = [[0.0, 0.0], [10.0, 0.0], [10.0, 12.0], [0.0, 12.0]]
+    site_driver._reproject_detections(records, transforms, poly, min_clearance=-1.0, keypoints_by_id=kp_by_id)
+    site_driver._calibrate_track_joint_heights(records, transforms, room_bounds=[0.0, 0.0, 10.0, 12.0])
+
+    occ_xy = records[3]["detections"][0]["xy"]
+    assert math.isclose(occ_xy[0], 5.0, abs_tol=0.10)
+    assert math.isclose(occ_xy[1], 6.0, abs_tol=0.15)
+
+
+def test_global_id_labeler_matches_seated_desk_person_and_backfill_prevents_ghosts() -> None:
+    from exhibitflow_gpu.floorplan import GlobalIdLabeler, backfill_site_frames_from_engine, floor_mapper
+
+    R = [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]]
+    spec = {
+        "K": [[800.0, 0.0, 480.0], [0.0, 800.0, 270.0], [0.0, 0.0, 1.0]],
+        "R_world_to_camera": R,
+        "t_world_to_camera": [0.0, 0.0, 4.0],
+    }
+    mp = floor_mapper(spec)
+    rb = [-2.0, -2.0, 2.0, 2.0]
+
+    # Seated person in Stage 1 clamped at (0.0, 1.8). Engine short bbox projects to (0.0, 2.3) outside wall -> clamped to (0.0, 1.8)
+    frames = [{"t": 0.0, "people": [{"id": 2, "x": 0.0, "y": 1.8, "cams": ["C1"]}]}]
+    lab = GlobalIdLabeler(frames, mp, 10.0, (960, 540), room_bounds=rb)
+    # u=480->X=0, v=270 - 0.575*800? Wait: y_world = 4.0 * (270 - v)/800 = 2.3 => v = 270 - 460 = -190? Let's use valid v inside image and rb=[0,0,2,2]
+    rb2 = [0.0, 0.0, 2.0, 2.0]
+    frames2 = [{"t": 0.0, "people": [{"id": 2, "x": 0.2, "y": 1.8, "cams": ["C1"]}]}]
+    lab2 = GlobalIdLabeler(frames2, mp, 10.0, (960, 540), room_bounds=rb2)
+    # v=150 -> Y = 4*(270-150)/800 = 0.6; wait Y=-4*(v-270)/800: at v=270, Y=0. At v=70, Y=+1.0. At X=0.2 -> u=480+40=520.
+    # For outside wall Y=2.4 -> v = 270 - 2.4*200 = -210; wait if Z=8m, scale is 100px/m. With K/R/t above, use rb3=[0, 0, 1, 0.8] and v=70 (Y=1.0 > 0.8)
+    rb3 = [0.0, 0.0, 1.0, 0.8]
+    frames3 = [{"t": 0.0, "people": [{"id": 2, "x": 0.2, "y": 0.6, "cams": ["C1"]}]}]
+    lab3 = GlobalIdLabeler(frames3, mp, 10.0, (960, 540), room_bounds=rb3)
+    matched = lab3.labels(0, [{"id": 99, "box": [500, 10, 540, 70]}], (960, 540))
+    assert matched.get(99) == 2
+
+    # Backfill must NOT duplicate a person already present within 1.0m (ID 5 present at (8.5, 4.0))
+    bf_frames = [
+        {"t": 0.0, "people": [{"id": 5, "x": 8.5, "y": 4.0, "cams": ["C1"]}]},
+        {"t": 0.25, "people": [{"id": 6, "x": 8.55, "y": 4.2, "cams": ["C1"]}]},
+    ]
+    tl = {
+        "fps": 4.0,
+        "width": 960,
+        "height": 540,
+        "frames": {
+            "0": [[[5, 0.6, 0.2, 0.7, 0.6, 0]]],
+            "1": [[[5, 0.6, 0.2, 0.7, 0.6, 0]]],
+        },
+    }
+    filled = backfill_site_frames_from_engine(bf_frames, {"C1": tl}, {"C1": {5: 5}}, {"C1": mp}, room_bounds=[0.0, 0.0, 9.2, 10.6])
+    assert [p["id"] for p in filled[1]["people"]] == [6]

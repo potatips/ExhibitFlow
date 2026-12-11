@@ -162,29 +162,88 @@ def build_inputs(dataset, output):
     return transforms, config
 
 
-def _apply_floor_elevation(records, transforms, room_polygon, min_clearance=-1.0):
-    """Chiếu lại toạ độ người bằng giao tia 3D nếu calibration có floor_elevation (sàn giật cấp/dốc)."""
+def _project_occluded_detection(det, K, R, t, fe_base, img_h, kp=None, dz_knee=0.48, dz_hip=0.90):
+    """Ưu tiên cổ chân khi thấy rõ; khi chân bị che/cắt mép thì chiếu tia 3D qua gối/hông/vai."""
+    bbox = det.get('bbox') or [0.0, 0.0, 0.0, 0.0]
+    ank_conf = float(det.get('ankle_confidence') or 0.0)
+    ank_cens = bool(det.get('ankle_censored'))
+    method = str(det.get('method') or '')
+    if method == 'ankles' and ank_conf >= 0.50 and not ank_cens and bbox[3] < img_h - 8:
+        xy = site_events.project_rays_to_floor([det['uv']], K, R, t, dist=None, floor_elevation=fe_base)[0]
+        if np.isfinite(xy).all():
+            return xy, 'ankles_clear'
+
+    kp_arr = np.asarray(kp if kp is not None else (det.get('keypoints') or []), float)
+    if kp_arr.shape == (17, 3):
+        bw = max(float(bbox[2] - bbox[0]), 1.0)
+        bh = max(float(bbox[3] - bbox[1]), 1.0)
+        is_seated = (bh / bw < 1.65) and (bbox[3] < img_h - 15)
+        if is_seated:
+            if method in ('ankles', 'hips_x2') and det.get('uv'):
+                xy = site_events.project_rays_to_floor([det['uv']], K, R, t, dist=None, floor_elevation=fe_base)[0]
+                if np.isfinite(xy).all():
+                    return xy, 'seated_pose'
+            vis_h = [i for i in (11, 12) if kp_arr[i, 2] >= 0.45 and kp_arr[i, 1] < img_h - 6]
+            if vis_h:
+                uv = kp_arr[vis_h, :2].mean(0)
+                fe_h = site_events.offset_floor_elevation(fe_base, 0.55)
+                xy = site_events.project_rays_to_floor([uv], K, R, t, dist=None, floor_elevation=fe_h)[0]
+                if np.isfinite(xy).all():
+                    return xy, 'seated_hips3d'
+        else:
+            for name, ids, dz in (('knees3d', (13, 14), dz_knee), ('hips3d', (11, 12), dz_hip)):
+                vis = [i for i in ids if kp_arr[i, 2] >= 0.45 and kp_arr[i, 1] < img_h - 6]
+                if vis:
+                    uv = kp_arr[vis, :2].mean(0)
+                    fe_j = site_events.offset_floor_elevation(fe_base, dz)
+                    xy = site_events.project_rays_to_floor([uv], K, R, t, dist=None, floor_elevation=fe_j)[0]
+                    if np.isfinite(xy).all():
+                        return xy, name
+            vis_s = [i for i in (5, 6) if kp_arr[i, 2] >= 0.45]
+            if vis_s and bbox[3] >= img_h - 15:
+                uv = kp_arr[vis_s, :2].mean(0)
+                fe_s = site_events.offset_floor_elevation(fe_base, 1.38)
+                xy = site_events.project_rays_to_floor([uv], K, R, t, dist=None, floor_elevation=fe_s)[0]
+                C = -R.T @ t
+                if np.isfinite(xy).all() and np.hypot(xy[0] - C[0], xy[1] - C[1]) < 5.0:
+                    return xy, 'shl3d_near'
+
+    xy = site_events.project_rays_to_floor([det['uv']], K, R, t, dist=None, floor_elevation=fe_base)[0]
+    return xy, 'fallback'
+
+
+def _reproject_detections(records, transforms, room_polygon, min_clearance=-1.0, keypoints_by_id=None):
+    """Chiếu lại toạ độ người bằng giao tia 3D (hỗ trợ floor_elevation + fallback gối/hông khi chân bị che)."""
     import cv2
 
     fe = site_events.floor_elevation_from(transforms)
-    if fe is None:
+    if fe is None and not keypoints_by_id:
         return records
     cam_models = {
         cid: (
             np.asarray(c['K'], float),
             np.asarray(c['R_world_to_camera'], float),
             np.asarray(c['t_world_to_camera'], float),
+            float((c.get('calibration_image_size') or [960, 540])[1]),
         )
         for cid, c in (transforms.get('cameras') or {}).items()
     }
     poly = np.asarray(room_polygon, np.float32)
+    kp_map = keypoints_by_id or {}
     for rec in records:
         for d in rec.get('detections') or []:
             model = cam_models.get(d.get('camera'))
             if model is None or not d.get('uv'):
                 continue
-            K, R, t = model
-            xy = site_events.project_rays_to_floor([d['uv']], K, R, t, dist=None, floor_elevation=fe)[0]
+            K, R, t, img_h = model
+            kp = kp_map.get(d.get('detection_id')) or d.get('keypoints')
+            if kp is not None:
+                d['_kp'] = kp
+                xy, src = _project_occluded_detection(d, K, R, t, fe, img_h, kp=kp)
+                d['_proj_src'] = src
+            else:
+                xy = site_events.project_rays_to_floor([d['uv']], K, R, t, dist=None, floor_elevation=fe)[0]
+                d['_proj_src'] = 'uv_3d'
             if not np.isfinite(xy).all():
                 continue
             d['xy'] = [float(xy[0]), float(xy[1])]
@@ -193,6 +252,112 @@ def _apply_floor_elevation(records, transforms, room_polygon, min_clearance=-1.0
             d['boundary_clearance_m'] = clearance
             d['display_accepted'] = clearance >= float(min_clearance)
     return records
+
+
+def _apply_floor_elevation(records, transforms, room_polygon, min_clearance=-1.0, keypoints_by_id=None):
+    """Alias tương thích ngược cho _reproject_detections."""
+    return _reproject_detections(records, transforms, room_polygon, min_clearance=min_clearance, keypoints_by_id=keypoints_by_id)
+
+
+def _floor_z_at(fe, x, y=0.0):
+    if not isinstance(fe, dict):
+        return 0.0
+    kind = fe.get('type')
+    if kind == 'plane':
+        return float(fe.get('a', 0.0)) * x + float(fe.get('b', 0.0)) * y + float(fe.get('c', 0.0))
+    if kind == 'piecewise_x':
+        pts = fe.get('points') or []
+        if not pts:
+            return 0.0
+        if x <= pts[0][0]:
+            return float(pts[0][1])
+        for i in range(len(pts) - 1):
+            x0, z0 = pts[i]
+            x1, z1 = pts[i + 1]
+            if x0 <= x <= x1:
+                return float(z0 + (z1 - z0) * (x - x0) / max(x1 - x0, 1e-9))
+        return float(pts[-1][1])
+    return 0.0
+
+
+def _calibrate_track_joint_heights(records, transforms, room_bounds=None, wall_inset=0.20):
+    """Tự hiệu chỉnh chiều cao khớp gối/hông theo từng track khi vừa có frame thấy rõ chân vừa có frame bị che chân."""
+    fe = site_events.floor_elevation_from(transforms)
+    cam_models = {
+        cid: (
+            np.asarray(c['K'], float),
+            np.asarray(c['R_world_to_camera'], float),
+            np.asarray(c['t_world_to_camera'], float),
+            -np.asarray(c['R_world_to_camera'], float).T @ np.asarray(c['t_world_to_camera'], float),
+            np.linalg.inv(np.asarray(c['K'], float)),
+        )
+        for cid, c in (transforms.get('cameras') or {}).items()
+    }
+    # Gom mẫu rõ chân theo (camera, gần vị trí) hoặc theo detection_id trong các frame
+    # Vì collect_people chạy trên records theo thứ tự thời gian, dùng stitching đơn giản theo vị trí hoặc chạy trên từng detection nếu đã gán _track_key
+    # Ở đây gom tất cả các cặp (ankles_clear -> dz_knee, dz_hip) theo từng track ID tạm từ collect_people
+    clear_samples = []
+    occl_dets = []
+    for rec in records:
+        for d in rec.get('detections') or []:
+            kp = d.get('_kp')
+            if kp is None or d.get('_proj_src') is None:
+                continue
+            if d['_proj_src'] == 'ankles_clear' and d.get('xy'):
+                clear_samples.append(d)
+            elif d['_proj_src'] in ('knees3d', 'hips3d') and d.get('xy'):
+                occl_dets.append(d)
+    if len(clear_samples) < 3 or not occl_dets:
+        return
+
+    # Nhóm mẫu rõ chân theo track không gian (bán kính 1.2m) để ước lượng dz_knee / dz_hip cho từng người
+    for d_occ in occl_dets:
+        cid = d_occ.get('camera')
+        model = cam_models.get(cid)
+        if model is None:
+            continue
+        K, R, t, C, Ki = model
+        ox, oy = d_occ['xy']
+        nearby = [s for s in clear_samples if s.get('camera') == cid and np.hypot(s['xy'][0] - ox, s['xy'][1] - oy) <= 1.8]
+        if len(nearby) < 3:
+            continue
+        src = d_occ['_proj_src']
+        ids = (13, 14) if src == 'knees3d' else (11, 12)
+        lo_dz, hi_dz = (0.35, 0.65) if src == 'knees3d' else (0.70, 1.15)
+        dz_list = []
+        for s in nearby:
+            kp_arr = np.asarray(s['_kp'], float)
+            if kp_arr.shape != (17, 3):
+                continue
+            vis = [i for i in ids if kp_arr[i, 2] >= 0.45]
+            if not vis:
+                continue
+            uv = kp_arr[vis, :2].mean(0)
+            ray = R.T @ (Ki @ np.array([uv[0], uv[1], 1.0]))
+            horiz_norm2 = float(ray[0] ** 2 + ray[1] ** 2)
+            if horiz_norm2 < 1e-9:
+                continue
+            ax, ay = s['xy']
+            lam = ((ax - C[0]) * ray[0] + (ay - C[1]) * ray[1]) / horiz_norm2
+            if lam <= 0.05:
+                continue
+            z_joint = C[2] + lam * ray[2]
+            dz = z_joint - _floor_z_at(fe, ax, ay)
+            if lo_dz <= dz <= hi_dz:
+                dz_list.append(dz)
+        if len(dz_list) < 3:
+            continue
+        dz_cal = float(np.median(dz_list))
+        kp_occ = np.asarray(d_occ['_kp'], float)
+        vis_occ = [i for i in ids if kp_occ[i, 2] >= 0.45]
+        if not vis_occ:
+            continue
+        uv_occ = kp_occ[vis_occ, :2].mean(0)
+        xy_new = site_events.project_rays_to_floor(
+            [uv_occ], K, R, t, dist=None, floor_elevation=site_events.offset_floor_elevation(fe, dz_cal)
+        )[0]
+        if np.isfinite(xy_new).all():
+            d_occ['xy'] = [float(xy_new[0]), float(xy_new[1])]
 
 
 def collect_people(records, cam_polys=None, gate_m=1.6, keep_frames=8, room_bounds=None, wall_margin=1.0, wall_inset=0.20):
@@ -302,12 +467,29 @@ def main():
     fe = site_events.floor_elevation_from(transforms)
     if fe is not None:
         active_transforms['floor_elevation'] = fe
-        _apply_floor_elevation(records, active_transforms, config['rooms'][0]['polygon'],
-                               min_clearance=config['minimum_display_clearance_m'])
-        if len(active_transforms.get('cameras') or {}) > 1:
-            from src.fusion import fuse_and_track
-            fuse_and_track(records, active_transforms, config['rooms'][0])
-        save_json(out / 'projections.json', records)
+    kp_by_id = {}
+    po_path = out / 'pose_observations.json'
+    if po_path.is_file():
+        for po_rec in json.loads(po_path.read_text(encoding='utf-8')):
+            for d in po_rec.get('detections') or []:
+                if d.get('detection_id') and d.get('keypoints') is not None:
+                    kp_by_id[d['detection_id']] = d['keypoints']
+    _reproject_detections(
+        records,
+        active_transforms,
+        config['rooms'][0]['polygon'],
+        min_clearance=config['minimum_display_clearance_m'],
+        keypoints_by_id=kp_by_id,
+    )
+    _calibrate_track_joint_heights(records, active_transforms, room_bounds=dataset.manifest.get('room_bounds'))
+    if len(active_transforms.get('cameras') or {}) > 1:
+        from src.fusion import fuse_and_track
+        fuse_and_track(records, active_transforms, config['rooms'][0])
+    for rec in records:
+        for d in rec.get('detections') or []:
+            d.pop('_kp', None)
+            d.pop('_proj_src', None)
+    save_json(out / 'projections.json', records)
 
     cams = []
     for c in dataset.cameras:
@@ -323,11 +505,13 @@ def main():
     T = config['T_map_to_canvas']
     cw, ch = config['canvas_size']
     bounds = [(0 - T[0][2]) / T[0][0], (ch - T[1][2]) / T[1][1], (cw - T[0][2]) / T[0][0], (0 - T[1][2]) / T[1][1]]
+    rb = dataset.manifest.get('room_bounds')
     frames = site_events.stitch_ids(collect_people(
         records,
         {cid: c['visibility_polygon'] for cid, c in transforms['cameras'].items()},
-        room_bounds=dataset.manifest.get('room_bounds'),
+        room_bounds=rb,
     ))
+    frames = site_events.smooth_tracks(frames, room_bounds=rb)
     result = dict(
         room_id=config['rooms'][0]['id'],
         bounds=bounds,
