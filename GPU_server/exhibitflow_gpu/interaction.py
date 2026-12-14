@@ -1659,7 +1659,40 @@ class OnlineInteraction:
                         rec['parsed']['label'] = 'normal'
             if is_missing and not is_carry and decision == 'ANOMALY' and behavior == 'stealing' and len(aids) == 1:
                 aid = aids[0]
-                has_self_contact = (tid, aid) in self._track_contact_aids
+                cur_f = max(
+                    0,
+                    int(getattr(self.ctx, 'last_frame', 0) or 0),
+                    int((g or {}).get('end', 0) or 0),
+                )
+                lookback = max(1, int(round(15.0 * max(float(self.fps or 25.0), 1e-3))))
+                min_ev_frames = effective_event_min_frames()
+                open_e = self.open_ev.get((tid, aid))
+                has_open_valid = (
+                    open_e is not None
+                    and (int(open_e.get('end_frame', 0)) - int(open_e.get('start_frame', 0)) + 1) >= min_ev_frames
+                    and (cur_f - int(open_e.get('end_frame', 0))) <= lookback
+                )
+                has_self_contact = (
+                    has_open_valid
+                    or any(
+                        int(e.get('track_id', -1)) == tid
+                        and int(e.get('artifact_id', -1)) == aid
+                        and not e.get('missing')
+                        and not e.get('carry')
+                        and e.get('hand') not in ('suspect_missing', 'suspect_carry')
+                        and (cur_f - int(e.get('end_frame', 0))) <= lookback
+                        for e in self.events
+                    )
+                    or any(
+                        t is not g
+                        and int(t.get('tid', -1)) == tid
+                        and aid in (t.get('artifact_ids') or ())
+                        and not t.get('missing')
+                        and not t.get('carry')
+                        and (cur_f - int(t.get('end', 0))) <= lookback
+                        for t in self.tasks
+                    )
+                )
                 has_self_prior_anomaly = any(
                     t is not g
                     and int(t.get('tid', -1)) == tid
@@ -1668,12 +1701,6 @@ class OnlineInteraction:
                     for t in self.tasks
                 )
                 if not has_self_contact and not has_self_prior_anomaly:
-                    cur_f = max(
-                        0,
-                        int(getattr(self.ctx, 'last_frame', 0) or 0),
-                        int((g or {}).get('end', 0) or 0),
-                    )
-                    lookback = max(1, int(round(15.0 * max(float(self.fps or 25.0), 1e-3))))
                     other_has_anomaly = any(
                         ot != tid and aid in sa
                         for ot, sa in self._track_stealing_aids.items()

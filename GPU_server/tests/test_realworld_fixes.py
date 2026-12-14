@@ -2086,24 +2086,30 @@ def test_bystander_missing_stealing_downgraded_while_real_suspect_promoted(tmp_p
         inter.set_artifacts([{'id': 7, 'box': [100.0, 40.0, 160.0, 100.0]}], {7: mk}, ref_idx=0, ref_frame=img_intact)
         return ctx, inter
 
-    # 1. Job 84920ce74746 scenario: ID 6 has ANOMALY/holding + contact on #7, ID 1 has NO contact on #7
+    def _make_g6_hold():
+        return {
+            'name': 'seg_022_id6_ex7_f695-815',
+            'task_id': 'exp/cam1/seg_022_id6_ex7_f695-815',
+            'tid': 6,
+            'artifact_ids': [7],
+            'start': 673,
+            'end': 815,
+            'peak': 750,
+            'window': [688, 826],
+            'missing': False,
+            'vlm_decision': 'ANOMALY',
+            'vlm_behavior': 'holding',
+            'vlm_conf': 0.9,
+        }
+
+    # 1. Job 84920ce74746 / c9902c24a749 scenario: ID 6 has ANOMALY/holding + contact on #7, ID 1 has only 1-frame noise
     ctx, inter = _make_inter(last_frame=855)
-    g_6_hold = {
-        'name': 'seg_022_id6_ex7_f695-815',
-        'task_id': 'exp/cam1/seg_022_id6_ex7_f695-815',
-        'tid': 6,
-        'artifact_ids': [7],
-        'start': 673,
-        'end': 815,
-        'peak': 750,
-        'window': [688, 826],
-        'missing': False,
-        'vlm_decision': 'ANOMALY',
-        'vlm_behavior': 'holding',
-        'vlm_conf': 0.9,
-    }
+    g_6_hold = _make_g6_hold()
     inter.tasks.append(g_6_hold)
     inter._track_contact_aids[(6, 7)] = 815
+    # Reproduce the 1-frame event_too_short glitch in c9902c24a749: _track_contact_aids[(1, 7)] = 725
+    # with 0 accepted events for (1, 7) -> must STILL downgrade ID 1!
+    inter._track_contact_aids[(1, 7)] = 725
 
     g_6_miss = {'name': 'seg_023', 'task_id': 'exp/cam1/seg_023', 'tid': 6, 'artifact_ids': [7], 'start': 849, 'end': 855, 'missing': True}
     g_1_miss = {'name': 'seg_024', 'task_id': 'exp/cam1/seg_024', 'tid': 1, 'artifact_ids': [7], 'start': 849, 'end': 855, 'missing': True}
@@ -2134,11 +2140,12 @@ def test_bystander_missing_stealing_downgraded_while_real_suspect_promoted(tmp_p
     assert 6 in ctx.board.flagged and ctx.board.flagged[6]['behavior'] == 'stealing'
     assert 1 not in ctx.board.flagged
 
-    # 2. 2-person simultaneous interaction: when ID 1 ALSO has contact with #7, ID 1 is NOT downgraded
+    # 2. 2-person simultaneous interaction: when ID 1 ALSO has an accepted contact event on #7 within 15s, ID 1 is NOT downgraded
     _, inter2 = _make_inter(last_frame=855)
     inter2.tasks.append(dict(g_6_hold))
     inter2._track_contact_aids[(6, 7)] = 815
     inter2._track_contact_aids[(1, 7)] = 820
+    inter2.events.append({'eid': 1, 'track_id': 1, 'artifact_id': 7, 'hand': 'left', 'start_frame': 805, 'end_frame': 820})
     g_1_miss2 = dict(g_1_miss)
     inter2.tasks.append(g_1_miss2)
     inter2._pending_missing_aids[7] = {'exp/cam1/seg_024'}
@@ -2178,6 +2185,25 @@ def test_bystander_missing_stealing_downgraded_while_real_suspect_promoted(tmp_p
         'stealing',
     )
     assert (dec4, beh4) == ('ANOMALY', 'stealing')
+
+    # 5. Stale normal contact >15s ago (e.g. ID 5 touched #7 at f=355-369, >34s before f=855) -> STILL downgraded
+    _, inter5 = _make_inter(last_frame=855)
+    inter5.tasks.append(_make_g6_hold())
+    inter5._track_contact_aids[(6, 7)] = 815
+    inter5._track_contact_aids[(5, 7)] = 369
+    inter5.events.append({'eid': 5, 'track_id': 5, 'artifact_id': 7, 'hand': 'right', 'start_frame': 355, 'end_frame': 369})
+    g_5_miss = {'name': 'seg_026', 'task_id': 'exp/cam1/seg_026', 'tid': 5, 'artifact_ids': [7], 'start': 840, 'end': 855, 'missing': True}
+    inter5.tasks.append(g_5_miss)
+    inter5._pending_missing_aids[7] = {'exp/cam1/seg_026'}
+    dec5, beh5 = inter5.on_vlm_decision(
+        {'task_id': 'exp/cam1/seg_026', 'tid': 5, 'artifact_ids': [7], 'missing': True},
+        {'parsed': {'label': 'stealing'}},
+        'ANOMALY',
+        'stealing',
+    )
+    assert (dec5, beh5) == ('NORMAL', 'normal')
+    assert 7 not in inter5._track_stealing_aids[5]
+    assert 7 in inter5._track_stealing_aids[6]
 
 
 
