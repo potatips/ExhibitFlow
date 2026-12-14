@@ -465,7 +465,7 @@ class LlamaCppVLM:
                  n_gpu_layers=99, ctx=None, ctx_size=None, slot_ctx=4096, max_new_tokens=96, max_pixels=768 * 768,
                  max_side=None, port=8089, startup_timeout=900, extra_args=None, cache_prompt=None, flash_attn='on',
                  server_url=None, raw_jpeg_passthrough=None, measure_gpu_mem=None, early_stop_label=True,
-                 stop_brace=True, assistant_prefill='missing_only', hoist_static_prompt=None,
+                 stop_brace=True, assistant_prefill=False, hoist_static_prompt=None,
                  batch_size=None, ubatch_size=None, threads=None, mtmd_batch_max_tokens=None, n_parallel=1, **_):
         vcfg = getattr(settings, 'VLM_CFG', None) or {}
         self.cache_prompt = bool(vcfg.get('cache_prompt', True) if cache_prompt is None else cache_prompt)
@@ -664,7 +664,7 @@ class LlamaCppVLM:
                 msgs.append({'role': 'assistant', 'content': '{"label": "'})
                 req_kw['max_tokens'] = 6
                 req_kw['stop'] = ['"', '\n', '}']
-            elif self.early_stop_label and not task.get('missing'):
+            elif self.early_stop_label:
                 req_kw['stop'] = ['", "confidence"', ',"confidence"', '}']
             elif self.stop_brace:
                 req_kw['stop'] = ['}']
@@ -911,12 +911,17 @@ class VLMWorker(threading.Thread):
 def _short_template(missing=False, early_stop_label=True):
     tmpl = getattr(settings, 'MISSING_PROMPT_TEMPLATE', settings.PROMPT_TEMPLATE) if missing else settings.PROMPT_TEMPLATE
     prefix = tmpl.split('Answer JSON only:')[0]
-    if early_stop_label and not missing:
+    reason_hint = (
+        'reason <= 15 words comparing whether the blue-outlined exhibit from BEFORE is still intact or missing/carried'
+        if missing else
+        'reason <= 15 words describing hand position vs blue-outlined exhibit surface'
+    )
+    if early_stop_label:
         return (prefix
-                + 'Answer JSON only (reason <= 15 words describing hand position vs blue-outlined exhibit surface):\n'
+                + f'Answer JSON only ({reason_hint}):\n'
                 + '{{"reason": "...", "label": "..."}}')
     return (prefix
-            + 'Answer JSON only (reason <= 15 words describing hand position vs blue-outlined exhibit surface):\n'
+            + f'Answer JSON only ({reason_hint}):\n'
             + '{{"reason": "...", "label": "...", "confidence": 0.0}}')
 
 
@@ -988,7 +993,8 @@ def adapt_task(task, spec):
     imgs = ([before_img] + seq_imgs) if has_before else seq_imgs
     times = ([before_time] + seq_times) if has_before else seq_times
     need_resize = bool(side or align > 1 or jq != 92)
-    if has_before and before_side:
+    is_missing = bool(task.get('missing'))
+    if has_before and before_side and not is_missing:
         b_img = _resized(imgs[0], int(before_side), align=align, jpeg_quality=jq)
         rest = [_resized(p, side, align=align, jpeg_quality=jq) for p in imgs[1:]] if need_resize else imgs[1:]
         imgs = [b_img] + rest
@@ -996,7 +1002,6 @@ def adapt_task(task, spec):
         imgs = [_resized(p, side, align=align, jpeg_quality=jq) for p in imgs]
     prompt = task['prompt']
     system = task.get('system') or ''
-    is_missing = bool(task.get('missing'))
     if n or short:
         m = re.search(r'about ([\d.]+)s apart', prompt)
         step = float(np.mean(np.diff(idx))) if len(idx) > 1 else 1.0

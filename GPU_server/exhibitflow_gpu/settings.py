@@ -128,7 +128,7 @@ MODELS = dict(
     vlm=dict(backend='llama_cpp', repo_id='unsloth/Qwen3-VL-8B-Instruct-GGUF', quant_file='Q4_K_M', mmproj='F16',
              device=GPU_B, n_gpu_layers=99, ctx='auto', slot_ctx=4096, max_new_tokens=96, max_pixels=768 * 768,
              flash_attn='on', n_images=5, max_side=512, short_json=True,
-             early_stop_label=True, stop_brace=True, assistant_prefill='missing_only',
+             early_stop_label=True, stop_brace=True, assistant_prefill=False,
              **read_vlm_env_overrides()),
 )
 VLM_CFG = MODELS['vlm']
@@ -217,6 +217,7 @@ RT = dict(
         restore_thr=0.22,
         restore_sustain_sec=1.0,
         max_suspect_tids=3,
+        vlm_reject_fallback_cycles=2,
     ),
     limit_cpu_threads=False,
     render_live=False,
@@ -347,7 +348,17 @@ SYSTEM_PROMPT = ('You are a careful CCTV analyst for a museum. Judge only what i
                  'with hand or fingers clearly resting on, pressing, or contacting the surface or edge of the '
                  'blue-outlined exhibit or its pedestal. Always answer with a single JSON object and nothing else.')
 
+MISSING_SYSTEM_PROMPT = (
+    'You are a careful CCTV analyst for a museum checking whether the ONE blue-outlined exhibit is missing or stolen. '
+    'Compare Image 1 (BEFORE, exhibit intact on the wall/pedestal) against the later frames for ONLY the blue-outlined spot. '
+    'If the exhibit that was inside the blue outline in Image 1 is now missing/empty wall in later frames, or the red-box '
+    'visitor is holding/carrying/removing it — even if the visitor has already stepped away from the wall — answer "stealing". '
+    'If the exhibit is still intact in place or only temporarily occluded by a person without being removed, answer "normal". '
+    'Always answer with a single JSON object and nothing else.'
+)
+
 DEFAULT_PROMPT_TEMPLATE, DEFAULT_SYSTEM_PROMPT = PROMPT_TEMPLATE, SYSTEM_PROMPT
+DEFAULT_MISSING_SYSTEM_PROMPT = MISSING_SYSTEM_PROMPT
 PROMPT_FIELDS = ('n', 'dt', 'tid', 'before_note')
 
 ANOMALY_LABELS = ('touching', 'holding', 'stealing')
@@ -356,7 +367,7 @@ ALARM_ONSET = 'vlm'
 
 # ---------------- Ghi đè cấu hình ----------------
 _DICTS = ('MODELS', 'VLM_CFG', 'RT', 'RUN', 'CFG', 'SEGMENTATION_CFG', 'EXPORT', 'EXCLUDE_ARTIFACTS', 'MANUAL_ARTIFACTS', 'SEG_REF_FRAMES')
-_SCALARS = ('ALARM_ONSET', 'VLM_MIN_CONF', 'VLM_IMAGE_SET', 'MASK_REGIONS', 'ANOMALY_LABELS', 'PROMPT_TEMPLATE', 'MISSING_PROMPT_TEMPLATE', 'SYSTEM_PROMPT')
+_SCALARS = ('ALARM_ONSET', 'VLM_MIN_CONF', 'VLM_IMAGE_SET', 'MASK_REGIONS', 'ANOMALY_LABELS', 'PROMPT_TEMPLATE', 'MISSING_PROMPT_TEMPLATE', 'SYSTEM_PROMPT', 'MISSING_SYSTEM_PROMPT')
 
 
 def _merge_inplace(dst, over):

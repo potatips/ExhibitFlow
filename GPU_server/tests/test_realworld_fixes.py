@@ -804,13 +804,13 @@ def test_peak_samples_and_small_exhibit_upper_body_crop(tmp_path: Path):
     assert len(samples) == 5
     assert sum(1 for f in samples if f >= 26) >= 4
 
-    # 2. plan_crop zooms into upper body when small exhibit (<2.5% of full crop)
+    # 2. plan_crop zooms into upper body when small exhibit (<2.5% of full crop) for both normal and missing tasks
     g['samples'] = samples
     crop_zoom, _ = ei.plan_crop(g, ctx)
     g_miss = dict(g, missing=True)
-    crop_full, _ = ei.plan_crop(g_miss, ctx)
-    assert (crop_zoom[2] - crop_zoom[0]) * (crop_zoom[3] - crop_zoom[1]) < (crop_full[2] - crop_full[0]) * (crop_full[3] - crop_full[1])
-    assert crop_zoom[3] < crop_full[3]
+    crop_miss, _ = ei.plan_crop(g_miss, ctx)
+    assert crop_zoom == crop_miss
+    assert crop_zoom[3] < 704
 
     # Floor/pedestal exhibit below upper-body cutoff is NOT clipped
     g_floor = dict(g, artifact_ids=[99], missing=False)
@@ -1694,7 +1694,7 @@ def test_ported_vlm_perf_optimizations_preserve_reason_first(tmp_path: Path, mon
     assert env_defs['batch_size'] == 4096
     assert env_defs['ubatch_size'] == 2048
     assert env_defs['mtmd_batch_max_tokens'] == 4096
-    assert es.VLM_CFG['assistant_prefill'] == 'missing_only'
+    assert es.VLM_CFG['assistant_prefill'] is False
     assert es.VLM_CFG['n_images'] == 5
 
     # 2. before_max_side=320 + align_side=32 resizes BEFORE to <=320 (divisible by 32) and seq to <=512 (divisible by 32)
@@ -1901,6 +1901,154 @@ def test_carry_detect_stops_after_artifact_removed(tmp_path: Path):
     }
     inter._submit(g_miss)
     assert len(submitted) == 1
+
+
+def test_missing_vlm_prompt_crop_deadlock_cooldown_and_fallback(tmp_path: Path):
+    from PIL import Image
+    import exhibitflow_gpu.engine as ee
+    import exhibitflow_gpu.interaction as ei
+    import exhibitflow_gpu.settings as es
+    import exhibitflow_gpu.vlm as ev
+
+    # 1. prepare_task_for_vlm uses MISSING_SYSTEM_PROMPT for missing=True
+    img_intact = _painting_frame(has_painting=True)
+    img_empty = _painting_frame(has_painting=False)
+    mk = np.zeros((180, 320), bool)
+    mk[40:100, 100:160] = True
+    submitted = []
+    ctx = types.SimpleNamespace(
+        dir=tmp_path / 'run',
+        exp='exp',
+        key='cam1',
+        Sst=1.0,
+        fps=10.0,
+        n=400,
+        cur_scene=0,
+        last_frame=10,
+        store=types.SimpleNamespace(size=(320, 180), oldest=lambda: 0, get=lambda _f: img_empty),
+        tracks={10: [{'id': 1, 'box': [90.0, 20.0, 220.0, 170.0]}]},
+        artifact_by_id={0: {'id': 0, 'box': [100.0, 40.0, 160.0, 100.0]}},
+        art=types.SimpleNamespace(contours={0: []}),
+        get_ref_frame=lambda _idx: (0, img_intact),
+        board=ee.AlarmBoard(),
+        vlm=types.SimpleNamespace(results={}, async_export=False, is_null=False, submit=lambda t, _cb: submitted.append(t)),
+        on_vlm_result=lambda *a, **k: None,
+        d={'H': 180, 'W': 320},
+        scenes=[{'start': 0, 'ref_idx': 0, 'artifacts': [{'id': 0}], 'masks': {0: mk}, 'union': mk.copy(), 'dist': None}],
+        _scene_mask_lock=__import__('threading').Lock(),
+    )
+    ctx.update_scene_masks = types.MethodType(ee.VideoRun.update_scene_masks, ctx)
+
+    g_m = {
+        'name': 'seg_000_id1_ex0_f8-12',
+        'tid': 1,
+        'artifact_ids': [0],
+        'start': 8,
+        'end': 12,
+        'peak': 10,
+        'window': [5, 12],
+        'missing': True,
+        'event_type': 'suspect_missing',
+    }
+    task_m = ei.prepare_task_for_vlm(ctx, g_m, async_export=False)
+    assert task_m['system'] == es.MISSING_SYSTEM_PROMPT
+
+    # 2. adapt_task preserves full max_side=512 for BEFORE on missing=True, but <=320 on missing=False
+    src_dir = tmp_path / 'marked_miss'
+    src_dir.mkdir(parents=True, exist_ok=True)
+    b_path = src_dir / '00_before_f00000.jpg'
+    s_path = src_dir / '01_f00010.jpg'
+    Image.new('RGB', (640, 480), (30, 60, 90)).save(b_path, format='JPEG', quality=95)
+    Image.new('RGB', (640, 480), (90, 60, 30)).save(s_path, format='JPEG', quality=95)
+    ad_miss = ev.adapt_task(
+        {
+            'tid': 1,
+            'images': [str(b_path), str(s_path)],
+            'times': [None, 0.4],
+            'has_before': True,
+            'missing': True,
+            'prompt': es.MISSING_PROMPT_TEMPLATE.format(n=2, dt=0.4, tid=1, before_note=es.BEFORE_NOTE),
+            'system': es.MISSING_SYSTEM_PROMPT,
+        },
+        {'n_images': 5, 'max_side': 512, 'before_max_side': 320, 'align_side': 32, 'jpeg_quality': 82, 'short_json': True},
+    )
+    with Image.open(ad_miss['images'][0]) as bi:
+        assert max(bi.size) > 320 and max(bi.size) <= 512
+    assert '"reason"' in ad_miss['prompt'] and '"label"' in ad_miss['prompt']
+    assert ad_miss['prompt'].index('"reason"') < ad_miss['prompt'].index('"label"')
+    assert 'BEFORE' in ad_miss['prompt'].split('Answer JSON only')[1]
+
+    # 3. plan_crop applies small_art_crop_frac tightening when missing=True
+    ctx_crop = types.SimpleNamespace(
+        Sst=1.0,
+        store=types.SimpleNamespace(size=(960, 540)),
+        tracks={10: [{'id': 1, 'box': [550.0, 80.0, 650.0, 480.0]}]},
+        artifact_by_id={0: {'id': 0, 'box': [590.0, 90.0, 615.0, 120.0]}},
+    )
+    crop_miss, _ = ei.plan_crop(
+        {'tid': 1, 'artifact_ids': [0], 'window': [10, 10], 'missing': True},
+        ctx_crop,
+    )
+    crop_norm, _ = ei.plan_crop(
+        {'tid': 1, 'artifact_ids': [0], 'window': [10, 10], 'missing': False},
+        ctx_crop,
+    )
+    assert crop_miss == crop_norm
+    assert (crop_miss[3] - crop_miss[1]) < 540
+
+    # 4. _reason_negates_target does NOT downgrade missing=True + stealing
+    inter = ei.OnlineInteraction(ctx)
+    inter.set_artifacts([{'id': 0, 'box': [100.0, 40.0, 160.0, 100.0]}], {0: mk}, ref_idx=0, ref_frame=img_intact)
+    g_neg = {'task_id': 'exp/cam1/seg_miss_steal', 'tid': 1, 'artifact_ids': [0], 'start': 10, 'end': 20, 'window': [10, 25], 'samples': [25]}
+    inter.tasks.append(g_neg)
+    dec_ms, beh_ms = inter.on_vlm_decision(
+        {'task_id': g_neg['task_id'], 'tid': 1, 'artifact_ids': [0], 'missing': True},
+        {'task_id': g_neg['task_id'], 'label': 'stealing', 'parsed': {'label': 'stealing', 'reason': 'Visitor is not touching blue-outlined spot, exhibit is missing.'}},
+        'ANOMALY',
+        'stealing',
+    )
+    assert dec_ms == 'ANOMALY' and beh_ms == 'stealing'
+    # Reactivate for deadlock/cooldown/fallback test below
+    inter.missing_detector.mark_restored(0, reset_cooldown=True)
+    inter.reactivate_artifact(0)
+    inter._track_stealing_aids.clear()
+
+    # 5. Deadlock & cooldown: touching/uncertain clears _pending_missing_aids & removed_aids while keeping last_emit_aid
+    md = inter.missing_detector
+    md.last_emit_aid[0] = 30
+    md.removed_aids.add(0)
+    inter._pending_missing_aids[0] = {'exp/cam1/m1', 'exp/cam1/m2'}
+    inter.on_vlm_decision({'task_id': 'exp/cam1/m1', 'tid': 1, 'artifact_ids': [0], 'missing': True}, {'parsed': {'label': 'touching'}}, 'ANOMALY', 'touching')
+    assert 0 in inter._pending_missing_aids
+    inter.on_vlm_decision({'task_id': 'exp/cam1/m2', 'tid': 2, 'artifact_ids': [0], 'missing': True}, {'parsed': {'label': 'uncertain'}}, 'CANDIDATE', 'uncertain')
+    assert 0 not in inter._pending_missing_aids
+    assert 0 in inter.active_aids and 0 not in md.removed_aids
+    assert md.last_emit_aid[0] == 30
+    assert md.reject_cycles.get(0) == 1
+
+    # Stepping missing_detector within cooldown (cooldown_sec=4.0 -> 40 frames at 10fps) must NOT add to removed_aids
+    for fi in range(35, 65, 3):
+        hits = md.step(fi, [], work=img_empty, dist_maps=inter.dist_maps)
+        assert hits == []
+        rem, _ = md.consume_mask_updates()
+        assert 0 not in rem and 0 not in md.removed_aids
+
+    # 6. Reset on intact: unoccluded intact frame clears reject_cycles
+    md.step(66, [], work=img_intact, dist_maps=inter.dist_maps)
+    assert md.reject_cycles.get(0, 0) == 0
+
+    # 7. Continuous-missing fallback: 2 consecutive VLM-rejected cycles -> auto-deactivate without promoting stealing
+    inter._pending_missing_aids[0] = {'exp/cam1/m3'}
+    inter.on_vlm_decision({'task_id': 'exp/cam1/m3', 'tid': 1, 'artifact_ids': [0], 'missing': True}, {'parsed': {'label': 'normal'}}, 'NORMAL', 'normal')
+    assert 0 in inter.active_aids and md.reject_cycles.get(0) == 1
+
+    inter._pending_missing_aids[0] = {'exp/cam1/m4'}
+    inter.on_vlm_decision({'task_id': 'exp/cam1/m4', 'tid': 1, 'artifact_ids': [0], 'missing': True}, {'parsed': {'label': 'normal'}}, 'NORMAL', 'normal')
+    assert 0 not in inter.active_aids
+    assert 0 in inter.removed_aids and 0 in md.removed_aids
+    assert len(inter._track_stealing_aids) == 0
+    assert len(ctx.board.alarms) == 0
+
 
 
 

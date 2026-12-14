@@ -299,7 +299,7 @@ class SharedVLMServer:
             ubatch_size = spec.get('ubatch_size') if spec.get('ubatch_size') is not None else vlm_defaults.get('ubatch_size', DEFAULT_VLM_UBATCH_SIZE)
             threads = spec.get('threads') if spec.get('threads') is not None else vlm_defaults.get('threads')
             mtmd_batch_max_tokens = spec.get('mtmd_batch_max_tokens') if spec.get('mtmd_batch_max_tokens') is not None else vlm_defaults.get('mtmd_batch_max_tokens')
-            assistant_prefill = spec.get('assistant_prefill') if 'assistant_prefill' in spec else vlm_defaults.get('assistant_prefill', 'missing_only')
+            assistant_prefill = spec.get('assistant_prefill') if 'assistant_prefill' in spec else vlm_defaults.get('assistant_prefill', False)
             n_gpu_layers = int(spec.get('n_gpu_layers', vlm_defaults.get('n_gpu_layers', 99)))
             device = spec.get('device', vlm_defaults.get('device', settings.GPU_B))
             flash_attn = spec.get('flash_attn', vlm_defaults.get('flash_attn', 'on'))

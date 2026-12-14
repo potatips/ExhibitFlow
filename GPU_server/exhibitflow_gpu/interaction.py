@@ -317,7 +317,7 @@ def plan_crop(g, ctx):
         return [int(max(0, bx[0])), int(max(0, bx[1])), int(min(sw, bx[2])), int(min(sh, bx[3]))]
 
     b = _pad_and_clamp(boxes, pad_scale=1.0)
-    if not g.get('missing') and len(art_boxes) == 1 and person_boxes:
+    if len(art_boxes) == 1 and person_boxes:
         ab = art_boxes[0]
         art_area = max(0.0, (ab[2] - ab[0]) * Ss) * max(0.0, (ab[3] - ab[1]) * Ss)
         crop_area = max(1.0, (b[2] - b[0]) * (b[3] - b[1]))
@@ -735,7 +735,7 @@ def prepare_task_for_vlm(ctx, g, async_export=False):
         has_before=has_before,
         before_frame=ref_idx if has_before else None,
         prompt=prompt,
-        system=settings.SYSTEM_PROMPT,
+        system=getattr(settings, 'MISSING_SYSTEM_PROMPT', settings.SYSTEM_PROMPT) if is_missing else settings.SYSTEM_PROMPT,
         t_emit=time.perf_counter(),
     )
     if async_export:
@@ -910,6 +910,7 @@ class MissingArtifactDetector:
         self.last_unoccluded = {}
         self._newly_removed = []
         self._newly_restored = []
+        self.reject_cycles = {}
         if ref_frame is not None:
             self._init_from_ref_frame(ref_frame)
 
@@ -939,14 +940,26 @@ class MissingArtifactDetector:
         self.removed_aids.add(aid)
         self.streaks.pop(aid, None)
         self.restore_streaks.pop(aid, None)
+        self.reject_cycles.pop(aid, None)
         self._clear_carry_anchor_for_aid(aid)
 
-    def mark_restored(self, aid):
+    def mark_restored(self, aid, reset_cooldown=False):
         aid = int(aid)
         self.removed_aids.discard(aid)
         self.streaks.pop(aid, None)
         self.restore_streaks.pop(aid, None)
-        self.last_emit_aid.pop(aid, None)
+        self.reject_cycles.pop(aid, None)
+        if reset_cooldown:
+            self.last_emit_aid.pop(aid, None)
+
+    def record_vlm_reject(self, aid):
+        aid = int(aid)
+        self.removed_aids.discard(aid)
+        self.streaks.pop(aid, None)
+        self.restore_streaks.pop(aid, None)
+        cnt = int(self.reject_cycles.get(aid, 0)) + 1
+        self.reject_cycles[aid] = cnt
+        return cnt
 
     def check_artifact_intact(self, aid, frame_img, recs=None, cfg=None):
         """Kiểm tra nhanh hiện vật còn nguyên trên tường hay đã đổi/bị che tại frame_img."""
@@ -1309,12 +1322,17 @@ class MissingArtifactDetector:
                     if (frame_idx - rst['start_frame']) >= restore_sustain_frames and (rst['checks'] >= 2 or restore_sustain_frames <= 1):
                         self.removed_aids.discard(aid)
                         self.restore_streaks.pop(aid, None)
+                        self.reject_cycles.pop(aid, None)
                         self._newly_restored.append(aid)
                 else:
                     self.restore_streaks.pop(aid, None)
                 continue
 
             if score > change_thr:
+                last_aid = self.last_emit_aid.get(aid)
+                if last_aid is not None and (frame_idx - last_aid) < cooldown_frames:
+                    self.streaks.pop(aid, None)
+                    continue
                 st = self.streaks.get(aid)
                 if st is None:
                     st = self.streaks[aid] = dict(
@@ -1358,6 +1376,7 @@ class MissingArtifactDetector:
                             self.last_emit_aid[aid] = frame_idx
             else:
                 self.streaks.pop(aid, None)
+                self.reject_cycles.pop(aid, None)
 
         if cfg.get('carry_detect', True):
             carry_thr = float(cfg.get('carry_change_thr', 0.42))
@@ -1605,11 +1624,11 @@ class OnlineInteraction:
         aids = [int(a) for a in (task.get('artifact_ids') or []) if int(a) >= 0]
         deact_aid = None
         promote_aid = None
-        restore_aid = None
+        reject_aid = None
         is_missing = bool(task.get('missing'))
         with self._state_lock:
             g = next((t for t in self.tasks if t.get('task_id') == task.get('task_id')), None)
-            if decision == 'ANOMALY' and _reason_negates_target(rec):
+            if not (is_missing and behavior == 'stealing') and decision == 'ANOMALY' and _reason_negates_target(rec):
                 decision = 'NORMAL'
                 behavior = 'normal'
                 rec['label'] = 'normal'
@@ -1693,9 +1712,9 @@ class OnlineInteraction:
                     if decision == 'ANOMALY' and behavior == 'stealing':
                         self._pending_missing_aids.pop(aid, None)
                         promote_aid = aid
-                    elif decision == 'NORMAL' and not pend:
+                    elif not pend:
                         self._pending_missing_aids.pop(aid, None)
-                        restore_aid = aid
+                        reject_aid = aid
             if decision == 'ANOMALY' and behavior == 'stealing':
                 for a in aids:
                     self._track_stealing_aids[tid].add(a)
@@ -1711,9 +1730,14 @@ class OnlineInteraction:
                 self._promote_existing_to_stealing(
                     promote_aid, frame_idx=max(0, int(getattr(self.ctx, 'last_frame', 0) or 0))
                 )
-        elif restore_aid is not None:
-            self.missing_detector.mark_restored(restore_aid)
-            self.reactivate_artifact(restore_aid)
+        elif reject_aid is not None:
+            rej_cnt = self.missing_detector.record_vlm_reject(reject_aid)
+            fallback_cycles = int(_missing_detect_cfg().get('vlm_reject_fallback_cycles', 2))
+            if fallback_cycles > 0 and rej_cnt >= fallback_cycles:
+                self.missing_detector.mark_removed(reject_aid)
+                self.deactivate_artifact(reject_aid, force_flush_others=False)
+            else:
+                self.reactivate_artifact(reject_aid)
         return decision, behavior
 
     def frame_states(self, i, recs):
