@@ -19,7 +19,7 @@ from backend.app.artifacts import (
 )
 from backend.app.config import Settings
 from backend.app.dispatcher import JobDispatcher
-from backend.app.gpu_client import GPUClient
+from backend.app.gpu_client import GPUClient, GPUClientError
 from backend.app.sse import EventBroker
 from backend.app.store import SQLiteStore
 
@@ -278,6 +278,125 @@ def test_dispatcher_sync_job_artifacts_archive_fallback(tmp_path: Path) -> None:
             await disp._sync_job_artifacts("j-fallback", is_site=False, gpu_status={"result": {"ok": True}})
             for k, expected in files.items():
                 assert artifacts.get_bytes(f"jobs/j-fallback/{k}") == expected
+        finally:
+            await gpu.aclose()
+
+    asyncio.run(_run())
+
+
+def test_gpu_client_streaming_error_reads_body(tmp_path: Path) -> None:
+    async def _run() -> None:
+        store = LocalArtifactStore(tmp_path / "artifacts")
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            if req.url.path == "/internal/jobs/j-524/artifacts-archive":
+                return httpx.Response(
+                    524,
+                    content=b"<html><title>524: A timeout occurred</title><body>Cloudflare Tunnel errorCode: 524</body></html>",
+                    headers={"content-type": "text/html"},
+                )
+            if req.url.path == "/internal/jobs/j-500/artifacts-archive":
+                return httpx.Response(500, json={"detail": "zip failed"})
+            if req.url.path == "/internal/jobs/j-file-500/artifacts/result.json":
+                return httpx.Response(500, json={"detail": "file read error"})
+            return httpx.Response(404)
+
+        gpu = GPUClient(
+            base_url="http://gpu.test",
+            token="tok",
+            transport=httpx.MockTransport(handler),
+        )
+        try:
+            with pytest.raises(GPUClientError) as exc_524:
+                await gpu.download_artifacts_archive_to_store("j-524", store, "jobs/j-524", is_site=False)
+            assert exc_524.value.status_code == 524
+            assert "524" in exc_524.value.detail
+
+            with pytest.raises(GPUClientError) as exc_500:
+                await gpu.download_artifacts_archive_to_store("j-500", store, "jobs/j-500", is_site=False)
+            assert exc_500.value.status_code == 500
+            assert "zip failed" in exc_500.value.detail
+
+            with pytest.raises(GPUClientError) as exc_file:
+                await gpu.download_artifact_to_store(
+                    "j-file-500", "result.json", store, "jobs/j-file-500/result.json", is_site=False
+                )
+            assert exc_file.value.status_code == 500
+            assert "file read error" in exc_file.value.detail
+        finally:
+            await gpu.aclose()
+
+    asyncio.run(_run())
+
+
+def test_dispatcher_sync_job_artifacts_fallback_on_archive_524_and_auth_fail(tmp_path: Path) -> None:
+    files = {"result.json": b'{"events":[]}', "files/k1/vlm_inputs/t1/sheet.jpg": b"\xff\xd8\xff"}
+
+    async def _run() -> None:
+        settings = Settings(data_dir=tmp_path)
+        state = SQLiteStore(tmp_path / "db.sqlite3")
+        artifacts = LocalArtifactStore(tmp_path / "artifacts")
+        broker = EventBroker()
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            if req.url.path == "/internal/jobs/j-524/artifacts-archive":
+                return httpx.Response(
+                    524,
+                    content=b"<html><title>524 Timeout</title></html>",
+                    headers={"content-type": "text/html"},
+                )
+            if req.url.path == "/internal/jobs/j-524/artifacts":
+                return httpx.Response(
+                    200,
+                    json={"key": "k1", "files": [{"rel_path": k, "size": len(v)} for k, v in files.items()]},
+                )
+            prefix = "/internal/jobs/j-524/artifacts/"
+            if req.url.path.startswith(prefix):
+                rel = req.url.path[len(prefix) :]
+                if rel in files:
+                    return httpx.Response(200, content=files[rel])
+
+            if req.url.path == "/internal/jobs/j-401/artifacts-archive":
+                return httpx.Response(401, json={"detail": "Invalid token"})
+            if req.url.path == "/internal/jobs/j-401/artifacts":
+                return httpx.Response(
+                    200,
+                    json={"key": "k2", "files": [{"rel_path": "result.json", "size": 2}]},
+                )
+            return httpx.Response(404)
+
+        gpu = GPUClient(
+            base_url="http://gpu.test",
+            token="tok",
+            transport=httpx.MockTransport(handler),
+        )
+        disp = JobDispatcher(settings, state, artifacts, gpu, broker)
+        try:
+            for jid in ("j-524", "j-401"):
+                state.create_job(
+                    {
+                        "job_id": jid,
+                        "status": "running",
+                        "job_type": "single",
+                        "name": "cam1",
+                        "created_at": 1.0,
+                        "updated_at": 1.0,
+                    }
+                )
+
+            await disp._sync_job_artifacts("j-524", is_site=False, gpu_status={"key": "k1"})
+            job_524 = state.get_job("j-524")
+            assert job_524 is not None
+            assert job_524["status"] == "done"
+            assert job_524["artifacts_synced"] is True
+            for k, expected in files.items():
+                assert artifacts.get_bytes(f"jobs/j-524/{k}") == expected
+
+            await disp._sync_job_artifacts("j-401", is_site=False, gpu_status={"key": "k2"})
+            job_401 = state.get_job("j-401")
+            assert job_401 is not None
+            assert job_401["status"] == "error"
+            assert "Invalid token" in str(job_401.get("error") or "")
         finally:
             await gpu.aclose()
 

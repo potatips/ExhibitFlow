@@ -957,8 +957,11 @@ class RealRuntime:
 
         vlm_dir = rd / "vlm_inputs"
         if vlm_dir.is_dir():
-            for fp in sorted(vlm_dir.rglob("*")):
-                if fp.is_file() and not _skip_vlm_rel(fp.relative_to(vlm_dir).parts):
+            for root, dirnames, filenames in os.walk(vlm_dir):
+                dirnames[:] = sorted(d for d in dirnames if d not in _VLM_SKIP_DIRS)
+                root_p = Path(root)
+                for fname in sorted(filenames):
+                    fp = root_p / fname
                     rel = f"files/{key}/vlm_inputs/{fp.relative_to(vlm_dir).as_posix()}"
                     mapping[rel] = fp
 
@@ -980,12 +983,38 @@ class RealRuntime:
             raise ValueError("Invalid path")
         if any(p in ("", ".", "..") for p in rel_path.split("/")):
             raise ValueError("Path traversal rejected")
-        res = self._artifact_map_for_job(job_id)
-        if res is None:
+        j = self._jobs.get(job_id)
+        if j is None:
             return None
-        _key, _rd, mapping = res
-        target = mapping.get(rel_path)
-        return target if target is not None and target.is_file() else None
+        rd = self._result_dir(j)
+        if rd is None:
+            return None
+        key = rd.name
+        if rel_path == "result.json":
+            p = self._gated_result_path(j, rd)
+            return p if p.is_file() else None
+        if rel_path in ("live.mp4", "diagnostics.csv"):
+            p = rd / rel_path
+            return p if p.is_file() else None
+        if rel_path == "map.png":
+            with self.state.lock:
+                mp = Path(self.state.map_path) if self.state.map_path else None
+            return mp if mp is not None and mp.is_file() else None
+        if rel_path == "map_data.json":
+            md_path = rd / "map_data.json"
+            if not md_path.is_file():
+                md = self.get_map_data(job_id, full=1)
+                if md is not None:
+                    md_path.write_text(json.dumps(md), encoding="utf-8")
+            return md_path if md_path.is_file() else None
+        vlm_prefix = f"files/{key}/vlm_inputs/"
+        if rel_path.startswith(vlm_prefix):
+            sub = rel_path[len(vlm_prefix):]
+            if _skip_vlm_rel(Path(sub).parts):
+                return None
+            target = _safe_rel_path(rd / "vlm_inputs", sub)
+            return target if target.is_file() else None
+        return None
 
     def resolve_alert_file(self, job_id: str, alert_ref: str, filename: str) -> Optional[Path]:
         """Resolve clip.mp4 or sheet.jpg for an alert by numeric seq or segment/task name (works live and post-run)."""
@@ -1522,13 +1551,24 @@ class RealRuntime:
             return None
         out = Path(j["out"])
         files = []
-        for p in sorted(out.rglob("*")):
-            if p.is_file():
-                parts = p.relative_to(out).parts
-                if parts[0] in ("structure", "yolo_config") or ("vlm_inputs" in parts and _skip_vlm_rel(parts)):
-                    continue
+        for root, dirnames, filenames in os.walk(out):
+            rel_root = Path(root).relative_to(out)
+            parts = rel_root.parts
+            if not parts:
+                dirnames[:] = sorted(d for d in dirnames if d not in ("structure", "yolo_config"))
+            elif "vlm_inputs" in parts:
+                dirnames[:] = sorted(d for d in dirnames if d not in _VLM_SKIP_DIRS)
+            else:
+                dirnames.sort()
+            if parts and parts[0] in ("structure", "yolo_config"):
+                continue
+            if "vlm_inputs" in parts and _skip_vlm_rel(parts):
+                continue
+            for fname in sorted(filenames):
+                p = Path(root) / fname
                 rel = p.relative_to(out).as_posix()
                 files.append({"rel_path": rel, "content_type": _guess_content_type(p), "size": p.stat().st_size})
+        files.sort(key=lambda item: item["rel_path"])
         return j["site"], out, files
 
     def resolve_site_artifact(self, job_id: str, rel_path: str) -> Optional[Path]:

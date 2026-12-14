@@ -75,6 +75,7 @@ def _summarize_error_body(raw: str, status_code: int, content_type: str = "") ->
             502: "Bad Gateway (HTTP 502 — GPU Worker chưa sẵn sàng hoặc tunnel ngắt)",
             503: "Service Unavailable (HTTP 503 — GPU Worker không khả dụng)",
             504: "Gateway Timeout (HTTP 504 — GPU Worker phản hồi quá chậm)",
+            524: "Cloudflare Tunnel Timeout (HTTP 524 — GPU Worker phản hồi quá 100s)",
             401: "Lỗi xác thực X-GPU-Token (HTTP 401)",
             403: "Truy cập bị từ chối (HTTP 403)",
         }
@@ -565,6 +566,7 @@ class GPUClient:
                 if resp.status_code == 404:
                     return False
                 if resp.status_code >= 400:
+                    await resp.aread()
                     raise GPUClientError(resp.status_code, _extract_error(resp))
                 ct = content_type or resp.headers.get("content-type")
                 fd, tmp_name = tempfile.mkstemp(prefix="ef_art_", suffix=".tmp")
@@ -602,6 +604,7 @@ class GPUClient:
                 if resp.status_code == 404:
                     return False, None
                 if resp.status_code >= 400:
+                    await resp.aread()
                     raise GPUClientError(resp.status_code, _extract_error(resp))
                 header_key = (resp.headers.get("x-artifact-key") or "").strip() or None
                 with tmp_zip.open("wb") as fh:

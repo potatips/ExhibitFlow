@@ -5,17 +5,23 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import os
 import tempfile
 import time
+import zipfile
 from pathlib import Path
 from typing import Any
+
+import httpx
 
 from .artifacts.base import ArtifactStore
 from .config import Settings
 from .gpu_client import GPUClient, GPUClientError, compute_gpu_ready
 from .sse import EventBroker
 from .store.base import StateStore
+
+logger = logging.getLogger(__name__)
 
 
 class JobDispatcher:
@@ -423,9 +429,19 @@ class JobDispatcher:
 
             key = manifest.get("key") or gpu_status.get("key")
             files = manifest.get("files") or []
-            archived_ok, archived_key = await self.gpu.download_artifacts_archive_to_store(
-                job_id=job_id, store=self.artifacts, prefix=prefix, is_site=is_site
-            )
+            try:
+                archived_ok, archived_key = await self.gpu.download_artifacts_archive_to_store(
+                    job_id=job_id, store=self.artifacts, prefix=prefix, is_site=is_site
+                )
+            except (GPUClientError, httpx.HTTPError, zipfile.BadZipFile) as arch_exc:
+                if isinstance(arch_exc, GPUClientError) and arch_exc.status_code in (401, 403):
+                    raise
+                logger.warning(
+                    "Archive sync failed for job %s (%s); falling back to per-file download",
+                    job_id,
+                    arch_exc,
+                )
+                archived_ok, archived_key = False, None
             if archived_ok:
                 key = archived_key or key
             else:  # old worker without /artifacts-archive: bounded parallel per-file download
