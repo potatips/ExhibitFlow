@@ -134,6 +134,23 @@ def test_probe_external_health_checks_auth_and_401() -> None:
         srv.shutdown()
         srv.server_close()
 
+    # Verify _urlopen_or_doh sets a non-Python-urllib User-Agent to avoid Cloudflare 1010 blocks
+    seen_ua: dict[str, str] = {}
+
+    def _fake_open(req, timeout=5.0):
+        seen_ua["ua"] = req.get_header("User-agent") or ""
+        raise urllib.error.HTTPError(req.full_url, 200, "OK", {}, None)  # type: ignore[arg-type]
+
+    import urllib.error
+    old_open = gpu_launch.urllib.request.urlopen
+    gpu_launch.urllib.request.urlopen = _fake_open
+    try:
+        st, _ = gpu_launch._urlopen_or_doh("https://exhibitflow.testpilot.cloud/internal/health", {})
+        assert st == 200
+        assert seen_ua["ua"] == "ExhibitFlow-GPU-Worker"
+    finally:
+        gpu_launch.urllib.request.urlopen = old_open
+
 
 def test_named_tunnel_cmd_and_vast_detection(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("CLOUDFLARED_PROTOCOL", raising=False)

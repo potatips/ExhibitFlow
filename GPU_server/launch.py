@@ -327,7 +327,8 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
 
 def _urlopen_or_doh(url: str, headers: dict[str, str], timeout: float = 5.0) -> tuple[int, str]:
     """Perform GET returning (status_code, body_text), falling back to DoH IP if OS DNS lags."""
-    req = urllib.request.Request(url, headers=headers)
+    req_headers = {"User-Agent": "ExhibitFlow-GPU-Worker", **headers}
+    req = urllib.request.Request(url, headers=req_headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.status, resp.read().decode("utf-8", errors="replace")
@@ -348,7 +349,7 @@ def _urlopen_or_doh(url: str, headers: dict[str, str], timeout: float = 5.0) -> 
                     path += "?" + parsed.query
                 conn = _PinnedHTTPSConnection(ip, parsed.hostname, port=parsed.port or 443, timeout=timeout)
                 try:
-                    conn.request("GET", path, headers={"Host": parsed.netloc, **headers})
+                    conn.request("GET", path, headers={"Host": parsed.netloc, **req_headers})
                     resp = conn.getresponse()
                     return resp.status, resp.read().decode("utf-8", errors="replace")
                 finally:

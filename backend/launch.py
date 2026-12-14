@@ -473,7 +473,10 @@ def _probe_health_via_doh(
 def probe_health(
     url: str, api_key: str = "", timeout: float = 4.0
 ) -> tuple[int, dict[str, Any] | None, str | None]:
-    headers: dict[str, str] = {"Accept": "application/json"}
+    headers: dict[str, str] = {
+        "Accept": "application/json",
+        "User-Agent": "ExhibitFlow-Backend-Launcher",
+    }
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     req = urllib.request.Request(f"{url.rstrip('/')}/api/health", headers=headers)
