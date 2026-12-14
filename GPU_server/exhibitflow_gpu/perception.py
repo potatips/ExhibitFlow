@@ -486,6 +486,22 @@ def _has_close_boxes(tlbrs, pad_frac=0.15):
     return bool(hit.any())
 
 
+def _close_box_mask(tlbrs, pad_frac=0.10):
+    """Với mỗi box trong danh sách, True nếu box (nới pad_frac) chồng lên ít nhất một box khác."""
+    a = np.asarray(tlbrs, np.float32).reshape(-1, 4)
+    n = len(a)
+    if n <= 1:
+        return [False] * n
+    w, h = a[:, 2] - a[:, 0], a[:, 3] - a[:, 1]
+    x1, y1 = a[:, 0] - pad_frac * w, a[:, 1] - pad_frac * h
+    x2, y2 = a[:, 2] + pad_frac * w, a[:, 3] + pad_frac * h
+    ox = np.minimum(x2[:, None], x2[None]) - np.maximum(x1[:, None], x1[None])
+    oy = np.minimum(y2[:, None], y2[None]) - np.maximum(y1[:, None], y1[None])
+    hit = (ox > 0) & (oy > 0)
+    np.fill_diagonal(hit, False)
+    return hit.any(axis=1).tolist()
+
+
 def _pairwise_max_iou(tlbrs):
     """Với mỗi box trong danh sách, trả về IoU lớn nhất với bất kỳ box nào khác."""
     a = np.asarray(tlbrs, np.float32).reshape(-1, 4)
@@ -772,8 +788,10 @@ class ByteTrackDMALTC:
                 if fused is None or getattr(fused, 'size', 0) == 0 or not tracks or not detections:
                     return fused
                 crop_scale = float(getattr(self, '_crop_scale', 1.0))
-                trk_close = _has_close_boxes([t.tlbr for t in tracks], pad_frac=0.10)
-                det_close = _has_close_boxes([d.tlbr for d in detections], pad_frac=0.10)
+                trk_close_mask = _close_box_mask([t.tlbr for t in tracks], pad_frac=0.10)
+                det_close_mask = _close_box_mask([d.tlbr for d in detections], pad_frac=0.10)
+                trk_close = any(trk_close_mask)
+                det_close = any(det_close_mask)
                 det_occ_larger = _occluded_by_larger_mask([d.tlbr for d in detections], ioa_thr=occ_ioa_thr, min_area_ratio=1.15)
                 fr = active_frame[0]
                 det_body_hsvs = [_det_body_hsv(fr, d.tlbr, crop_scale) for d in detections] if fr is not None else [(None, None)] * len(detections)
@@ -821,14 +839,15 @@ class ByteTrackDMALTC:
                                 app_d = _combined_app_dist(t_emb, d_emb, t_hsv, d_up)
                                 eff_veto = veto
                         else:
-                            if t_ref_raw is not None and (d_h / t_ref_h) >= 1.32 and (
+                            pair_near_other = is_lost or trk_close_mask[i] or det_close_mask[j]
+                            if pair_near_other and t_ref_raw is not None and (d_h / max(t_ref_h, t_h)) >= 1.32 and (
                                 (lower_d is not None and lower_d >= 0.45)
                                 or (upper_d is not None and upper_d >= 0.45)
                                 or (osnet_d is not None and osnet_d >= 0.18)
                             ):
                                 out[i, j] = 1.0
                                 continue
-                            if (is_lost or trk_close or det_close) and lower_d is not None and lower_d >= 0.72 and d_h >= 0.85 * t_ref_h:
+                            if pair_near_other and lower_d is not None and lower_d >= 0.72 and d_h >= 0.85 * t_ref_h:
                                 out[i, j] = 1.0
                                 continue
                             app_d = _combined_app_dist(t_emb, d_emb, t_hsv, d_up, t_low, d_low)
@@ -1086,8 +1105,9 @@ class ByteTrackDMALTC:
                     old_ref_h = getattr(t, '_ef_ref_h', None)
                     p_tlbr = prev_tlbr.get(tid)
                     at_x_border = (float(cur_tlbr[0]) <= 8.0) or (float(cur_tlbr[2]) >= img_w - 8.0)
+                    has_overlap = (miou > 0.0) or (mioa > 0.0)
                     scale_poisoned = False
-                    if old_ref_h is not None:
+                    if has_overlap and old_ref_h is not None:
                         ref_f = float(old_ref_h)
                         scale_poisoned = (
                             cur_h > (1.18 if at_x_border else 1.25) * ref_f

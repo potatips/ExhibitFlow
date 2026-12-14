@@ -544,6 +544,7 @@ def smooth_tracks(frames, room_bounds=None, wall_inset=0.20, max_speed_mps=2.2, 
                 updates[(fi, pid)] = (round(cx, 3), round(cy, 3))
             continue
 
+        # Tách thành các đoạn liên tục theo gap_s
         segs = []
         cur = [pts[0]]
         for item in pts[1:]:
@@ -565,6 +566,7 @@ def smooth_tracks(frames, room_bounds=None, wall_inset=0.20, max_speed_mps=2.2, 
             ts = np.array([q[1] for q in seg], float)
             xy = np.array([[q[2], q[3]] for q in seg], float)
 
+            # 1) Hampel rolling median (window 5)
             clean = xy.copy()
             for i in range(n):
                 lo, hi = max(0, i - 2), min(n, i + 3)
@@ -572,6 +574,7 @@ def smooth_tracks(frames, room_bounds=None, wall_inset=0.20, max_speed_mps=2.2, 
                 if float(np.hypot(*(xy[i] - med))) > spike_m:
                     clean[i] = med
 
+            # 2) Bidirectional velocity clamp (zero phase)
             fwd = clean.copy()
             for i in range(1, n):
                 dt = max(float(ts[i] - ts[i - 1]), 0.05)
@@ -592,6 +595,7 @@ def smooth_tracks(frames, room_bounds=None, wall_inset=0.20, max_speed_mps=2.2, 
 
             vel_clamped = 0.5 * (fwd + bwd)
 
+            # 3) Time-aware Gaussian smoothing (zero phase)
             sm = np.empty_like(vel_clamped)
             win = 2.5 * max(float(sigma_s), 1e-3)
             for i in range(n):
@@ -601,6 +605,7 @@ def smooth_tracks(frames, room_bounds=None, wall_inset=0.20, max_speed_mps=2.2, 
                 w_sum = float(w.sum())
                 sm[i] = (w[:, None] * vel_clamped[mask]).sum(axis=0) / max(w_sum, 1e-9)
 
+            # 4) Stationary deadband (reduce subtle wobble for seated/standing visitors)
             locked = sm.copy()
             for i in range(n):
                 lo, hi = max(0, i - 4), min(n, i + 5)
@@ -719,6 +724,28 @@ def build_incidents(cam_events, frames, gate_m=2.0, time_gate=2.5, match_m=2.0):
     return out
 
 
+def visible_polygon(K, R, t, w, hgt, max_dist=25.0, n=40):
+    """Vùng mặt đất camera nhìn thấy (toạ độ thế giới X, Y mét): lấy mẫu viền khung ảnh chiếu xuống sàn Z=0."""
+    C = -R.T @ t
+    Ki = np.linalg.inv(K)
+    edge = (
+        [(w * i / n, 0.0) for i in range(n)]
+        + [(float(w), hgt * i / n) for i in range(n)]
+        + [(w * (1.0 - i / n), float(hgt)) for i in range(n)]
+        + [(0.0, hgt * (1.0 - i / n)) for i in range(n)]
+    )
+    pts = []
+    for u, v in edge:
+        r = R.T @ (Ki @ np.array([u, v, 1.0]))
+        hor = r[:2] / max(float(np.hypot(*r[:2])), 1e-9)
+        p = C[:2] + hor * max_dist
+        if r[2] < -1e-3:
+            q = C[:2] + (-C[2] / r[2]) * r[:2]
+            if float(np.hypot(*(q - C[:2]))) <= max_dist:
+                p = q
+        pts.append(p)
+    return np.array(pts, float)
+
 
 def clip_rect(poly, b):
     """Cắt đa giác theo hình chữ nhật b=[x0, y0, x1, y1] (Sutherland-Hodgman)."""
@@ -742,6 +769,205 @@ def clip_rect(poly, b):
         if not poly:
             break
     return np.array(poly, float) if poly else np.zeros((0, 2), float)
+
+
+def _cam_index_token(text):
+    import re
+    m = re.search(r'(?:^|[^a-z0-9])c(?:am)?[ _-]?(\d+)', str(text or ''), re.I)
+    return int(m.group(1)) if m else None
+
+
+def select_single_cam_calibration(raw, label='CAM 1', cam_key='', filename=''):
+    """Chọn và chuẩn hoá hiệu chuẩn cho 1 camera từ JSON đơn hoặc JSON nhiều camera."""
+    from pathlib import Path
+    items = split_calibration(raw)
+    if not items:
+        raise CalibrationError(f'{label}: file hiệu chuẩn trống')
+
+    picked = None
+    if len(items) == 1:
+        picked = items[0][1]
+    else:
+        stem = Path(filename).stem.lower() if filename else ''
+        exact_targets = {t.lower() for t in (label, stem) if t}
+        for cid, cfg in items:
+            if cid and cid.lower() in exact_targets:
+                picked = cfg
+                break
+        if picked is None:
+            want_num = _cam_index_token(label)
+            if want_num is None and stem:
+                want_num = _cam_index_token(stem)
+            if want_num is not None:
+                for cid, cfg in items:
+                    if _cam_index_token(cid) == want_num:
+                        picked = cfg
+                        break
+        if picked is None and cam_key and str(cam_key).lower().startswith('c') and str(cam_key)[1:].isdigit():
+            idx = int(str(cam_key)[1:])
+            if 0 <= idx < len(items):
+                picked = items[idx][1]
+        if picked is None:
+            picked = items[0][1]
+
+    spec = normalize_calibration(picked, label)
+    room_bounds = room_bounds_from(raw) or room_bounds_from(picked)
+    return spec, room_bounds
+
+
+def build_calibrated_map(spec, out_dir, room_bounds=None, canvas_max=900, log=print):
+    """Dựng ảnh mặt bằng 2D mét (map.png) + map_info.json từ hiệu chuẩn (K, R, t) của 1 camera."""
+    import json
+    from pathlib import Path
+    import cv2
+
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    K = np.asarray(spec['K'], float)
+    R = np.asarray(spec['R_world_to_camera'], float)
+    t = np.asarray(spec['t_world_to_camera'], float)
+    sw = float(spec.get('width') or max(2.0 * K[0, 2], 640.0))
+    sh = float(spec.get('height') or max(2.0 * K[1, 2], 360.0))
+    C = -R.T @ t
+
+    H_img_to_world = np.linalg.inv(K @ np.column_stack([R[:, 0], R[:, 1], t]))
+    H_img_to_world /= H_img_to_world[2, 2]
+
+    poly = visible_polygon(K, R, t, sw, sh)
+    if room_bounds is not None:
+        clipped = clip_rect(poly, room_bounds)
+        if len(clipped) >= 3:
+            poly = clipped
+        rx0, ry0, rx1, ry1 = [float(v) for v in room_bounds]
+        m = max(0.5, 0.06 * max(rx1 - rx0, ry1 - ry0))
+        x0, y0, x1, y1 = min(rx0, float(C[0])) - m, min(ry0, float(C[1])) - m, max(rx1, float(C[0])) + m, max(ry1, float(C[1])) + m
+    else:
+        pts_all = np.vstack([poly, np.array([[C[0], C[1]]], float)]) if len(poly) else np.array([[C[0], C[1]]], float)
+        px0, py0 = pts_all.min(0)
+        px1, py1 = pts_all.max(0)
+        m = max(1.0, 0.1 * max(px1 - px0, py1 - py0, 4.0))
+        x0, y0, x1, y1 = float(px0 - m), float(py0 - m), float(px1 + m), float(py1 + m)
+
+    span_x = max(x1 - x0, 1.0)
+    span_y = max(y1 - y0, 1.0)
+    ppm = float(canvas_max) / max(span_x, span_y)
+    cw = max(360, int(round(span_x * ppm)))
+    ch = max(360, int(round(span_y * ppm)))
+    scale_x = cw / span_x
+    scale_y = ch / span_y
+    ppm_eff = min(scale_x, scale_y)
+    ox = (cw - span_x * ppm_eff) / 2.0
+    oy = (ch - span_y * ppm_eff) / 2.0
+
+    # World (X right, Y up) -> Canvas pixels (x right, y down)
+    T_world_to_canvas = np.array([
+        [ppm_eff, 0.0, ox - x0 * ppm_eff],
+        [0.0, -ppm_eff, oy + y1 * ppm_eff],
+        [0.0, 0.0, 1.0],
+    ], float)
+    T_world_to_norm = np.diag([1.0 / cw, 1.0 / ch, 1.0]) @ T_world_to_canvas
+
+    img = np.full((ch, cw, 3), (244, 248, 249), np.uint8)  # #F9F8F4 in BGR
+    step = 1.0 if max(span_x, span_y) <= 18.0 else (2.0 if max(span_x, span_y) <= 45.0 else 5.0)
+    gx = math.floor(x0 / step) * step
+    while gx <= x1 + 1e-6:
+        px = int(round(T_world_to_canvas[0, 0] * gx + T_world_to_canvas[0, 2]))
+        if 0 <= px < cw:
+            cv2.line(img, (px, 0), (px, ch), (218, 224, 228), 1)
+        gx += step
+    gy = math.floor(y0 / step) * step
+    while gy <= y1 + 1e-6:
+        py = int(round(T_world_to_canvas[1, 1] * gy + T_world_to_canvas[1, 2]))
+        if 0 <= py < ch:
+            cv2.line(img, (0, py), (cw, py), (218, 224, 228), 1)
+        gy += step
+
+    def to_px(pts_xy):
+        arr = np.asarray(pts_xy, float).reshape(-1, 2)
+        hom = np.c_[arr, np.ones(len(arr))] @ T_world_to_canvas.T
+        return np.round(hom[:, :2]).astype(np.int32)
+
+    if room_bounds is not None:
+        rx0, ry0, rx1, ry1 = [float(v) for v in room_bounds]
+        rpoly = to_px([[rx0, ry0], [rx1, ry0], [rx1, ry1], [rx0, ry1]])
+        ov_r = img.copy()
+        cv2.fillPoly(ov_r, [rpoly], (238, 242, 244))
+        img = cv2.addWeighted(ov_r, 0.55, img, 0.45, 0)
+        cv2.polylines(img, [rpoly], True, (155, 162, 168), 2, cv2.LINE_AA)
+
+    if len(poly) >= 3:
+        fpoly = to_px(poly)
+        ov_f = img.copy()
+        cv2.fillPoly(ov_f, [fpoly], (236, 226, 208))  # subtle blue-tint FOV in BGR
+        img = cv2.addWeighted(ov_f, 0.42, img, 0.58, 0)
+        cv2.polylines(img, [fpoly], True, (210, 145, 90), 2, cv2.LINE_AA)
+
+    cam_px = to_px([[C[0], C[1]]])[0]
+    ray_dir = R.T @ np.array([0.0, 0.0, 1.0])
+    hor_dir = ray_dir[:2] / max(float(np.hypot(*ray_dir[:2])), 1e-9)
+    tip_px = to_px([[C[0] + hor_dir[0] * 1.2, C[1] + hor_dir[1] * 1.2]])[0]
+    cv2.arrowedLine(img, tuple(cam_px), tuple(tip_px), (190, 110, 50), 2, cv2.LINE_AA, tipLength=0.35)
+    cv2.circle(img, tuple(cam_px), 6, (215, 125, 55), -1, cv2.LINE_AA)
+    cv2.circle(img, tuple(cam_px), 6, (30, 35, 40), 1, cv2.LINE_AA)
+    cv2.putText(
+        img,
+        str(spec.get('label') or 'CAM 1')[:28],
+        (int(cam_px[0]) + 10, max(18, int(cam_px[1]) + 4)),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.48,
+        (30, 35, 40),
+        1,
+        cv2.LINE_AA,
+    )
+
+    cv2.imwrite(str(out / 'map.png'), img)
+
+    H_norm = T_world_to_norm @ H_img_to_world @ np.diag([sw, sh, 1.0])
+    if abs(H_norm[2, 2]) > 1e-12:
+        H_norm = H_norm / H_norm[2, 2]
+
+    info = dict(
+        method='calibrated',
+        clean=True,
+        frame_size=[int(round(sw)), int(round(sh))],
+        canvas=[cw, ch],
+        bounds=[x0, y0, x1, y1],
+        room_bounds=room_bounds,
+        pixels_per_meter=round(float(ppm_eff), 3),
+        camera_center=[round(float(v), 4) for v in C],
+        homography=H_norm.tolist(),
+        T_world_to_norm=T_world_to_norm.tolist(),
+    )
+    (out / 'map_info.json').write_text(json.dumps(info, indent=2), encoding='utf-8')
+    if log:
+        log(f"[calib] Đã dựng map 2D hiệu chuẩn ({cw}x{ch}, {ppm_eff:.1f} px/m)")
+    return info
+
+
+def make_calibrated_norm_projector(spec, T_world_to_norm):
+    """Tạo hàm (N,2) toạ độ ảnh chuẩn hoá [0..1] -> (N,2) toạ độ map chuẩn hoá [0..1] (hỗ trợ dist)."""
+    K = np.asarray(spec['K'], float)
+    sw = float(spec.get('width') or max(2.0 * K[0, 2], 640.0))
+    sh = float(spec.get('height') or max(2.0 * K[1, 2], 360.0))
+    to_floor = floor_mapper(spec)
+    T = np.asarray(T_world_to_norm, float)
+
+    def project(pts_norm):
+        arr = np.asarray(pts_norm, float).reshape(-1, 2)
+        if not len(arr):
+            return np.zeros((0, 2), float)
+        px = np.column_stack([arr[:, 0] * sw, arr[:, 1] * sh])
+        xy = to_floor(px)
+        out = np.full((len(arr), 2), np.nan, float)
+        ok = np.isfinite(xy).all(1)
+        if ok.any():
+            hom = np.c_[xy[ok], np.ones(int(ok.sum()))] @ T.T
+            with np.errstate(divide='ignore', invalid='ignore'):
+                uv = hom[:, :2] / hom[:, 2:3]
+            out[ok] = uv
+        return out
+
+    return project
 
 
 def backfill_site_frames_from_engine(frames, timelines, id_maps, mappers, room_bounds=None, wall_inset=0.20, margin=1.0, max_dt=0.35, dedup_m=1.0, max_jump_m=1.5):

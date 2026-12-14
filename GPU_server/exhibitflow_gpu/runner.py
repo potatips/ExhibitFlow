@@ -255,7 +255,7 @@ class State:
             self.last_tracks = []
             self.stage_ms = {}
             self._t_jpeg = 0.0
-            self.map_path, self.map_H, self.map_info = None, None, None
+            self.map_path, self.map_H, self.map_info, self.map_projector = None, None, None, None
             self.map_version += 1
             self.timeline = {}
             self.scene_contours = []
@@ -322,6 +322,7 @@ class PipelineRunner:
         self.frame_projector = None
         self._interactive_sam = None
         self._mask_op_lock = threading.Lock()
+        self._last_scene_mask_ver = None
         state.models_stage = lambda: getattr(self.engine, 'stage', '') if self.engine is not None else ''
 
     def running(self):
@@ -373,16 +374,17 @@ class PipelineRunner:
                 st.log('LỖI nạp model: ' + tb[-600:])
                 print(tb, flush=True)
 
-    def start(self, video_path, mode=None):
+    def start(self, video_path, mode=None, calibration=None):
         if self.running():
             raise RuntimeError('Pipeline đang chạy')
         if self.loading():
             raise RuntimeError('Model đang nạp, đợi vài phút rồi thử lại')
         self.state.reset()
         self.cancel.clear()
+        self._last_scene_mask_ver = None
         self.state.source = Path(video_path).name
         self.state.status, self.state.phase, self.state.started_at = 'loading', 'Chuẩn bị', time.time()
-        self.thread = threading.Thread(target=self._run, args=(str(video_path), mode), daemon=True, name='pipeline')
+        self.thread = threading.Thread(target=self._run, args=(str(video_path), mode, calibration), daemon=True, name='pipeline')
         self.thread.start()
 
     def stop(self):
@@ -396,6 +398,15 @@ class PipelineRunner:
                 st.status, st.phase = 'finishing', 'Đang dừng...'
         st.log('Yêu cầu dừng...')
 
+    @staticmethod
+    def _project_norm_points(st, H, pts_norm):
+        if not pts_norm:
+            return np.zeros((0, 2), float)
+        if st.map_projector is not None:
+            return np.asarray(st.map_projector(pts_norm), float).reshape(-1, 2)
+        proj = cv2.perspectiveTransform(np.array([[q] for q in pts_norm], np.float32), H)
+        return proj.reshape(-1, 2)
+
     def _frame_hook(self, ctx, p, vis, perf):
         st = self.state
         self.ctx = ctx
@@ -405,9 +416,7 @@ class PipelineRunner:
             st.status, st.phase = 'running', 'Đang phân tích'
             st.cam_name = ctx.key
             st.log(f'Bắt đầu video {ctx.key}: {ctx.n} frame @ {ctx.fps:.1f}fps')
-        H = homography(st.settings['homography'])
-        if auto_map(st.settings):
-            H = np.array(st.map_H, np.float64) if st.map_H is not None else np.eye(3)
+        H = np.array(st.map_H, np.float64) if st.map_H is not None else homography(st.settings['homography'])
         W, Hh = vis.shape[1], vis.shape[0]
         contact = {s['track_id'] for s in (p.states or []) if s['state'] == 'CONTACT_LIKE'}
         alarms = ctx.board.active(p.idx, int(ctx.rt['alarm_show_sec'] * ctx.fps), persist=ctx.rt.get('alarm_persist', True)) if (p.tracks) else {}
@@ -418,34 +427,29 @@ class PipelineRunner:
             pts = []
             for r in p.tracks or []:
                 x1, y1, x2, y2 = r['box']
-                pts.append([[((x1 + x2) / 2) / W, y2 / Hh]])
+                pts.append([((x1 + x2) / 2) / W, y2 / Hh])
             if pts:
-                proj = cv2.perspectiveTransform(np.array(pts, np.float32), H)
+                proj = self._project_norm_points(st, H, pts)
                 for r, q in zip(p.tracks, proj):
+                    if not np.isfinite(q).all():
+                        continue
                     tid = r['id']
                     state = 'alert' if tid in alarms else 'contact' if tid in contact else 'idle'
-                    people.append(dict(id=int(tid), x=float(q[0][0]), y=float(q[0][1]), state=state))
+                    people.append(dict(id=int(tid), x=float(q[0]), y=float(q[1]), state=state))
         st.timeline[int(p.idx)] = [
             [[int(r['id']), *(round(float(v), 4) for v in (r['box'][0] / W, r['box'][1] / Hh, r['box'][2] / W, r['box'][3] / Hh)),
               1 if r['id'] in contact else 0] for r in p.tracks or []],
             [[q['id'], round(q['x'], 4), round(q['y'], 4)] for q in people]]
-        if not st.scene_contours and ctx.scenes:
-            for sc in ctx.scenes:
-                arts = []
-                for aid, mk in sc['masks'].items():
-                    cs, _ = cv2.findContours(mk.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                    polys = [[[round(float(x) / W, 4), round(float(y) / Hh, 4)] for x, y in cv2.approxPolyDP(c, 2.0, True)[:, 0]]
-                             for c in sorted(cs, key=cv2.contourArea, reverse=True)[:3] if len(c) >= 3]
-                    arts.append(dict(id=int(aid), c=polys))
-                st.scene_contours.append(dict(start=int(sc['start']), arts=arts))
-        if not st.artifacts and ctx.scenes:
-            arts = []
-            for aid, mk in ctx.scenes[0]['masks'].items():
-                ys, xs = np.nonzero(mk)
-                if len(xs):
-                    q = cv2.perspectiveTransform(np.array([[[xs.mean() / W, ys.max() / Hh]]], np.float32), H)[0][0]
-                    arts.append(dict(id=int(aid), x=float(q[0]), y=float(q[1])))
-            st.artifacts = arts
+        if ctx.scenes:
+            lock = getattr(ctx, '_scene_mask_lock', None)
+            if lock is not None:
+                with lock:
+                    mask_ver = tuple(int(sc.get('mask_version', 0)) for sc in ctx.scenes)
+            else:
+                mask_ver = tuple(int(sc.get('mask_version', 0)) for sc in ctx.scenes)
+            if not st.scene_contours or mask_ver != self._last_scene_mask_ver:
+                self.sync_state_artifacts_from_ctx()
+                self._last_scene_mask_ver = mask_ver
         if p.idx % 20 == 0:
             acc = {}
             for stage, _, _, ms in list(ctx.rec.rows)[-300:]:
@@ -462,12 +466,14 @@ class PipelineRunner:
         with ctx._scene_mask_lock:
             sc = ctx.scenes[sidx]
             W, H = int(ctx.d['W']), int(ctx.d['H'])
+            active = sc.get('active_aids')
             arts_out = []
             for a in sc.get('artifacts') or []:
                 aid = int(a['id'])
                 mk = (sc.get('masks') or {}).get(aid)
                 if mk is None or not mk.any():
                     continue
+                is_active = (active is None) or (aid in active)
                 cs, _ = cv2.findContours(mk.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
                 polys = [
                     [[round(float(x) / W, 5), round(float(y) / H, 5)] for x, y in cv2.approxPolyDP(c, 1.5, True)[:, 0]]
@@ -479,6 +485,8 @@ class PipelineRunner:
                     'label': str(a.get('label') or 'exhibit'),
                     'score': round(float(a.get('score', 1.0)), 3),
                     'pedestal': bool(a.get('pedestal')),
+                    'active': is_active,
+                    'removed': not is_active,
                     'box_norm': [
                         round(float(bx[0]) / W, 5),
                         round(float(bx[1]) / H, 5),
@@ -494,15 +502,16 @@ class PipelineRunner:
         if ctx is None:
             return
         st = self.state
-        H_mat = homography(st.settings['homography'])
-        if auto_map(st.settings):
-            H_mat = np.array(st.map_H, np.float64) if st.map_H is not None else np.eye(3)
+        H_mat = np.array(st.map_H, np.float64) if st.map_H is not None else homography(st.settings['homography'])
         W, Hh = int(ctx.d['W']), int(ctx.d['H'])
         scene_contours, map_arts = [], []
         with ctx._scene_mask_lock:
             for sidx, sc in enumerate(ctx.scenes):
+                active = sc.get('active_aids')
                 arts = []
                 for aid, mk in (sc.get('masks') or {}).items():
+                    if active is not None and int(aid) not in active:
+                        continue
                     cs, _ = cv2.findContours(mk.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
                     polys = [[[round(float(x) / W, 4), round(float(y) / Hh, 4)] for x, y in cv2.approxPolyDP(c, 2.0, True)[:, 0]]
                              for c in sorted(cs, key=cv2.contourArea, reverse=True)[:3] if len(c) >= 3]
@@ -510,8 +519,9 @@ class PipelineRunner:
                     if sidx == 0:
                         ys, xs = np.nonzero(mk)
                         if len(xs):
-                            q = cv2.perspectiveTransform(np.array([[[xs.mean() / W, ys.max() / Hh]]], np.float32), H_mat)[0][0]
-                            map_arts.append(dict(id=int(aid), x=float(q[0]), y=float(q[1])))
+                            q = self._project_norm_points(st, H_mat, [[xs.mean() / W, ys.max() / Hh]])[0]
+                            if np.isfinite(q).all():
+                                map_arts.append(dict(id=int(aid), x=float(q[0]), y=float(q[1])))
                 scene_contours.append(dict(start=int(sc.get('start', 0)), arts=arts))
         with st.lock:
             st.scene_contours = scene_contours
@@ -843,7 +853,30 @@ class PipelineRunner:
         except BaseException as e:
             st.log(f'Không tạo được map 2D: {type(e).__name__}: {e}')
 
-    def _run(self, video, mode=None):
+    def _make_calibrated_map(self, video, calibration):
+        """Dựng map 2D mét trực tiếp từ file hiệu chuẩn camera (K, R, t)."""
+        st = self.state
+        try:
+            from .floorplan import FloorplanService, make_calibrated_norm_projector
+            t0 = time.time()
+            vp = Path(video)
+            out = st.root / 'maps' / f'calib_{vp.stem}_{int(t0)}'
+            spec = calibration['spec']
+            info = FloorplanService.generate_calibrated_single_cam(
+                spec, out, room_bounds=calibration.get('room_bounds'), log=st.log
+            )
+            proj = make_calibrated_norm_projector(spec, info['T_world_to_norm'])
+            with st.lock:
+                st.map_path = out / 'map.png'
+                st.map_H = info['homography']
+                st.map_projector = proj
+                st.map_info = dict(method=info['method'], source='calibration', seconds=round(time.time() - t0, 2))
+                st.map_version += 1
+            st.log('Map 2D hiệu chuẩn sẵn sàng')
+        except BaseException as e:
+            st.log(f'Không tạo được map 2D từ hiệu chuẩn: {type(e).__name__}: {e}')
+
+    def _run(self, video, mode=None, calibration=None):
         st = self.state
         map_thread = None
         try:
@@ -852,7 +885,9 @@ class PipelineRunner:
                 s['pipeline_mode'] = mode
             eff_mode = s.get('pipeline_mode', 'full')
             apply_prompts(s)
-            if auto_map(s):
+            if calibration is not None:
+                self._make_calibrated_map(video, calibration)
+            elif auto_map(s):
                 map_thread = threading.Thread(target=self._make_map, args=(video,), daemon=True, name='map-gen')
                 map_thread.start()
             from .service import components_for
@@ -910,6 +945,7 @@ class DemoRunner(PipelineRunner):
             raise RuntimeError('Pipeline đang chạy')
         self.state.reset()
         self.cancel.clear()
+        self._last_scene_mask_ver = None
         self.state.source = Path(video_path).name if video_path else 'demo.mp4'
         self.state.status, self.state.phase, self.state.started_at = 'running', 'Demo (dữ liệu giả)', time.time()
         self.thread = threading.Thread(target=self._demo, daemon=True, name='demo')

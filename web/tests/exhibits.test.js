@@ -25,3 +25,25 @@ test("very short pauses are ignored and rows are described for a curator", () =>
   assert.deepStrictEqual(rows.map(X.kind), ["Wall painting", "Wall painting", "Pedestal"]);
   assert.strictEqual(X.kind({ label: "pedestal", pedestal: false }), "Pedestal");
 });
+
+test("fromEvents merges overlapping intervals, respects minStop/totalVisitors, and synthesizes exhibitId frames", () => {
+  const exList = [
+    { id: 1, label: "picture frame mounted painting", pedestal: false, x: 0.2, y: 0.25 },
+    { id: 2, label: "picture frame mounted painting", pedestal: false, x: 0.8, y: 0.25 },
+  ];
+  const events = [
+    { track_id: 10, artifact_id: 1, start_time_s: 1.0, end_time_s: 5.0 },
+    { track_id: 10, artifact_id: 1, start_time_s: 3.0, end_time_s: 7.0 }, // overlaps -> merged [1, 7] = 6s
+    { track_id: 11, artifact_id: 1, start_time_s: 2.0, end_time_s: 6.0 }, // concurrent with #10
+    { track_id: 12, artifact_id: 2, start_time_s: 2.0, end_time_s: 2.5 }, // < minStop (1s)
+  ];
+  const res = X.fromEvents(events, exList, { totalVisitors: 5 });
+  assert.strictEqual(res.visitors, 5);
+  assert.strictEqual(res.rows[0].id, 1);
+  assert.deepStrictEqual(res.rows[0].visitors, [10, 11]);
+  assert.ok(Math.abs(res.rows[0].totalSec - 10) < 1e-6);
+  assert.strictEqual(res.rows[1].totalSec, 0);
+  assert.ok(res.frames.length > 0);
+  const peakAt3 = res.frames.find((f) => Math.abs(f.t - 3.0) < 0.01);
+  assert.ok(peakAt3 && peakAt3.people.filter((p) => p.exhibitId === 1).length === 2);
+});

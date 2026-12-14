@@ -482,6 +482,7 @@ def create_worker_app(
     async def create_job(
         job_id: Optional[str] = Form(None),
         video: Optional[UploadFile] = File(None),
+        calibration: Optional[UploadFile] = File(None),
         source: str = Form(""),
         options: str = Form("{}"),
     ):
@@ -491,6 +492,8 @@ def create_worker_app(
                 opts = {}
         except json.JSONDecodeError:
             opts = {}
+
+        calib_raw = await _read_json_field(calibration, "calibration")
 
         h = runtime.health_info()
         if h["models"].get("state") == "loading":
@@ -515,7 +518,7 @@ def create_worker_app(
 
         jid = (job_id or "").strip() or uuid.uuid4().hex[:12]
         try:
-            return runtime.submit_job(jid, vpath, vname, src_str, opts)
+            return runtime.submit_job(jid, vpath, vname, src_str, opts, calibration=calib_raw)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         except RuntimeError as exc:

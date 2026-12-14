@@ -62,3 +62,20 @@ test("index.html and app.js support live SAM mask editing and safe stop/force-ca
   assert.match(js, /\/api\/jobs\/\$\{S\.jobId\}\/masks\/preset\/save/);
   assert.match(js, /if\(finishing\)\{\s*S\.cancel=false/);
 });
+
+test("Realtime tab includes camera calibration file input matching Video tab UX", () => {
+  const html = fs.readFileSync(path.join(__dirname, "..", "index.html"), "utf8");
+  const js = fs.readFileSync(path.join(__dirname, "..", "js", "app.js"), "utf8");
+
+  assert.match(html, /id=["']calBox["']/);
+  assert.match(html, /id=["']calTitle["']/);
+  assert.match(html, /id=["']calHint["']/);
+  assert.match(html, /id=["']calRows["']/);
+
+  assert.match(js, /S\.cal=\{per:\{\},all:null,rt:\{\}\}/);
+  assert.match(js, /data-cal="rt"/);
+  assert.match(js, /data-calbtn="rt"/);
+  assert.match(js, /data-calclr="rt"/);
+  assert.match(js, /if\(calFile\)fd\.append\('calibration',calFile\)/);
+  assert.match(js, /camera_name:cam\?camChoice\(\)\.name:undefined/);
+});

@@ -69,3 +69,34 @@ test("video panel spans full width in .obs-deck and 2D Floorplan Map sits in 3-c
   assert.match(css, /\.mappanels\s*\{[^}]*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)/s);
 });
 
+test("exLayoutCard sits full-width below .grid2 and above #jobsCard without Export CSV", () => {
+  const html = fs.readFileSync(path.join(__dirname, "..", "index.html"), "utf8");
+  const dashMatch = html.match(/<section[^>]*id=["']v-dash["'][^>]*>([\s\S]*?)<\/section>\s*<!--\s*============\s*SETTINGS/);
+  assert.ok(dashMatch, "Expected <section id='v-dash'>");
+  const dash = dashMatch[1];
+
+  const idxGrid = dash.indexOf('class="grid2"');
+  const idxLayoutCard = dash.indexOf('id="exLayoutCard"');
+  const idxJobs = dash.indexOf('id="jobsCard"');
+  assert.ok(idxLayoutCard !== -1, "Expected #exLayoutCard in #v-dash");
+  assert.ok(idxLayoutCard > idxGrid && idxLayoutCard < idxJobs, "Expected #exLayoutCard below .grid2 and above #jobsCard");
+
+  const cardMatch = dash.match(/<div class=["'][^"']*exlayout[^"']*["'][^>]*id=["']exLayoutCard["'][^>]*>([\s\S]*?)<div class=["']card ledger["'][^>]*id=["']jobsCard["']/);
+  assert.ok(cardMatch, "Expected #exLayoutCard block before #jobsCard");
+  assert.match(dash, /<div[^>]*id=["']exLayoutCard["'][^>]*\bhidden\b/);
+  assert.doesNotMatch(cardMatch[1], /Export CSV/i);
+  assert.match(html, /<script src=["']js\/layout_recommender\.js["']><\/script>/);
+});
+
+test("replaySingleJob resets map/site state and loads result metadata before pollMap", () => {
+  const js = fs.readFileSync(path.join(__dirname, "..", "js", "app.js"), "utf8");
+  const m = js.match(/async function replaySingleJob\(job\)\{([\s\S]*?)async function replaySiteJob\(job\)\{/);
+  assert.ok(m, "Expected replaySingleJob in web/js/app.js");
+  const body = m[1];
+  const idxReset = body.indexOf("resetMap()");
+  const idxLoad = body.indexOf("loadData(");
+  const idxPoll = body.indexOf("pollMap(");
+  assert.ok(idxReset !== -1 && idxLoad !== -1 && idxPoll !== -1, "Expected resetMap, loadData, pollMap in replaySingleJob");
+  assert.ok(idxReset < idxLoad && idxLoad < idxPoll, "Expected resetMap() -> loadData() -> pollMap() order");
+});
+

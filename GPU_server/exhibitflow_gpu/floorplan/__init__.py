@@ -15,23 +15,27 @@ from .calibration import (  # noqa: F401
     GlobalIdLabeler,
     appearance_embedding,
     backfill_site_frames_from_engine,
+    build_calibrated_map,
     build_incidents,
     clamp_to_room,
     clip_rect,
-    floor_elevation_from,
-    project_rays_to_floor,
     engine_events,
     engine_summary,
     fit_to_video,
+    floor_elevation_from,
     floor_mapper,
     homography_mapper,
+    make_calibrated_norm_projector,
     make_site_frame_projector,
     normalize_calibration,
     offset_floor_elevation,
+    project_rays_to_floor,
     room_bounds_from,
+    select_single_cam_calibration,
     smooth_tracks,
     split_calibration,
     stitch_ids,
+    visible_polygon,
 )
 from .multi_cam import (  # noqa: F401
     SITES_DIR,
@@ -49,6 +53,10 @@ class FloorplanService:
     @staticmethod
     def generate_single_cam(video, out_dir, cache_root=None, log=print, timeout=900):
         return single_cam.generate(video, out_dir, cache_root=cache_root, log=log, timeout=timeout)
+
+    @staticmethod
+    def generate_calibrated_single_cam(spec, out_dir, room_bounds=None, log=print):
+        return calibration.build_calibrated_map(spec, out_dir, room_bounds=room_bounds, log=log)
 
     @staticmethod
     def find_repo():
@@ -104,7 +112,6 @@ __all__ = [
     'appearance_embedding',
     'backfill_site_frames_from_engine',
     'clamp_to_room',
-    'clip_rect',
     'floor_elevation_from',
     'offset_floor_elevation',
     'project_rays_to_floor',
@@ -115,6 +122,11 @@ __all__ = [
     'fit_to_video',
     'floor_mapper',
     'homography_mapper',
+    'visible_polygon',
+    'clip_rect',
+    'select_single_cam_calibration',
+    'build_calibrated_map',
+    'make_calibrated_norm_projector',
     'stitch_ids',
     'engine_summary',
     'engine_events',

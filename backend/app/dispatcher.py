@@ -239,18 +239,28 @@ class JobDispatcher:
             else:
                 vpath: Path | None = None
                 vname: str | None = None
+                cpath: Path | None = None
+                cname: str | None = None
                 if upload_key := job.get("upload_key"):
                     lp, is_tmp = await self._materialize_artifact(upload_key)
                     if is_tmp:
                         temp_paths.append(lp)
                     vpath = lp
                     vname = job.get("name") or lp.name
+                if calib_key := job.get("calibration_key"):
+                    lp, is_tmp = await self._materialize_artifact(calib_key, suffix=".json")
+                    if is_tmp:
+                        temp_paths.append(lp)
+                    cpath = lp
+                    cname = job.get("calibration_name") or lp.name
                 await self.gpu.submit_job(
                     job_id=job_id,
                     video_path=vpath,
                     video_name=vname,
                     source=job.get("source") or None,
                     options=job.get("options") or {},
+                    calibration_path=cpath,
+                    calibration_name=cname,
                 )
                 if self.raw_recorder is not None and job.get("source"):
                     await self.raw_recorder.start(job_id, str(job["source"]))

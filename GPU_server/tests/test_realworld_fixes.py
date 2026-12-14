@@ -1484,15 +1484,23 @@ def test_achromatic_hsv_and_border_scale_poison_guard():
     d_tall_wht = FakeDet([220, 20, 298, 280], feat_close)  # h=260 vs ref_h=170 (ratio 1.53)
 
     # Set active_frame via update() once, then test _fuse_reid
-    obj.tracker.tracked_stracks = [t_blk]
+    # Case A: overlapping another track -> scale_poisoned freezes _ef_ref_h at 170.0
+    t_overlap = FakeTrack(99, [215, 30, 275, 220], feat_same, u_blk, l_blk, ref_h=190.0)
+    obj.tracker.tracked_stracks = [t_blk, t_overlap]
     t_blk.frame_id = 20
-    # Simulate sudden border scale jump on t_blk: features & _ef_ref_h must stay frozen
     t_blk.tlbr = np.asarray([220, 20, 298, 280], dtype=np.float32)
     t_blk.smooth_feat = feat_close.copy()
     t_blk.features = [feat_same, feat_close]
     obj.tracker.update(np.empty((0, 5), dtype=np.float32), (300, 300), (300, 300), frame=scene)
-    # _ef_ref_h must NOT jump from 170.0 when scale_poisoned at border
+    # _ef_ref_h must NOT jump from 170.0 when overlapping another track
     assert t_blk._ef_ref_h == 170.0
+
+    # Case B: isolated track (no overlap) walking closer -> _ef_ref_h adapts instead of self-vetoing
+    t_lone = FakeTrack(3, [220, 20, 298, 280], feat_close.copy(), u_blk, l_blk, ref_h=170.0)
+    t_lone.frame_id = 20
+    obj.tracker.tracked_stracks = [t_lone]
+    obj.tracker.update(np.empty((0, 5), dtype=np.float32), (300, 300), (300, 300), frame=scene)
+    assert t_lone._ef_ref_h > 170.0
 
     fused = obj.tracker._fuse_reid(
         np.array([[0.20, 0.90, 0.95], [0.95, 0.90, 0.25]], dtype=np.float32),
@@ -1501,8 +1509,28 @@ def test_achromatic_hsv_and_border_scale_poison_guard():
     )
     # Beige track vetoed from occluded black-shirt detection despite det_occ_larger=True
     assert fused[0, 0] == 1.0
-    # Black+black track vetoed from tall border white-pants detection despite close OSNet
+    # Black+black track vetoed from tall border white-pants detection when close to another det/track
     assert fused[1, 2] == 1.0
+
+    # Isolated lone track + isolated detection (no nearby tracks/dets) -> no d_h/t_ref_h hard veto
+    t_blk_far = FakeTrack(4, [220, 40, 270, 210], feat_same, u_blk, l_blk, ref_h=170.0)
+    fused_lone = obj.tracker._fuse_reid(
+        np.array([[0.25]], dtype=np.float32),
+        [t_blk_far],
+        [d_tall_wht],
+    )
+    assert fused_lone[0, 0] < 1.0
+
+    # Smoothly grown track (t_h=260 matches d_h=260 even if ref_h=150) while near another track -> no self-veto
+    u_tall, l_tall = body_part_hsv_histograms(scene, [220, 20, 298, 280])
+    t_grown = FakeTrack(5, [220, 20, 298, 280], feat_same, u_tall, l_tall, ref_h=150.0)
+    t_other = FakeTrack(7, [215, 30, 275, 220], feat_same, u_blk, l_blk, ref_h=190.0)
+    fused_grown = obj.tracker._fuse_reid(
+        np.array([[0.10], [0.95]], dtype=np.float32),
+        [t_grown, t_other],
+        [FakeDet([220, 20, 298, 280], feat_close)],
+    )
+    assert fused_grown[0, 0] < 1.0
 
 
 def test_plan_crop_includes_outstretched_hands_and_peak_samples_spread(tmp_path: Path):
@@ -1722,6 +1750,157 @@ def test_ported_vlm_perf_optimizations_preserve_reason_first(tmp_path: Path, mon
     assert w.wait_until_idle(timeout=0.01) is False
     w.cancel_pending()
     assert w.wait_until_idle(timeout=0.05) is True
+
+
+def test_deactivated_artifact_hidden_in_scene_snapshot_and_render(tmp_path: Path):
+    import exhibitflow_gpu.engine as ee
+    import exhibitflow_gpu.runner as er
+
+    H, W = 180, 320
+    mk0 = np.zeros((H, W), dtype=bool)
+    mk0[30:70, 40:90] = True
+    mk1 = np.zeros((H, W), dtype=bool)
+    mk1[30:70, 200:250] = True
+    arts = [
+        {'id': 0, 'box': [40.0, 30.0, 90.0, 70.0], 'label': 'painting'},
+        {'id': 1, 'box': [200.0, 30.0, 250.0, 70.0], 'label': 'painting'},
+    ]
+    ctx = types.SimpleNamespace(
+        d={'H': H, 'W': W},
+        fps=10.0,
+        cur_scene=0,
+        scenes=[{
+            'start': 0,
+            'ref_idx': 0,
+            'artifacts': arts,
+            'masks': {0: mk0, 1: mk1},
+            'union': mk0 | mk1,
+            'dist': None,
+            'active_aids': {0, 1},
+            'mask_version': 0,
+        }],
+        scene_starts=[0],
+        _scene_mask_lock=__import__('threading').Lock(),
+        board=ee.AlarmBoard(),
+        rt={'alarm_show_sec': 4.0, 'alarm_persist': True, 'render_live': False},
+        sink_times=__import__('collections').deque(maxlen=30),
+        pause_overlap=lambda *_a: 0.0,
+        vlm=types.SimpleNamespace(pending=lambda: 0),
+    )
+    ctx.scene_index = types.MethodType(ee.VideoRun.scene_index, ctx)
+    ctx.get_scene_snapshot = types.MethodType(ee.VideoRun.get_scene_snapshot, ctx)
+    ctx.update_scene_masks = types.MethodType(ee.VideoRun.update_scene_masks, ctx)
+
+    # Deactivate artifact 0 -> mask_version increments, get_scene_snapshot excludes 0
+    ctx.update_scene_masks(0, {1})
+    assert ctx.scenes[0]['mask_version'] == 1
+    union, snap_arts, snap_masks, _ = ctx.get_scene_snapshot(5)
+    assert [a['id'] for a in snap_arts] == [1]
+    assert list(snap_masks.keys()) == [1]
+    assert not union[30:70, 40:90].any()
+    assert union[30:70, 200:250].any()
+
+    # render_live must NOT draw the orange/blue contour (255, 160, 40) on deactivated artifact 0
+    captured = {}
+    ctx.rt['frame_hook'] = lambda _ctx, _p, vis, _perf: captured.setdefault('vis', vis.copy())
+    pkt = ee.Packet(idx=5, work=np.zeros((H, W, 3), dtype=np.uint8), tracks=[], states=[])
+    ee.render_live(ctx, pkt, 1.0)
+    vis = captured['vis']
+    assert vis[30:70, 40:90].sum() == 0
+    assert vis[30:70, 200:250].sum() > 0
+
+    # _serialize_scene_masks keeps both artifacts for Mask Editor with removed/active flags
+    st = er.State(tmp_path)
+    runner = er.PipelineRunner(st)
+    runner.ctx = ctx
+    ser = runner._serialize_scene_masks(ctx)
+    by_id = {a['id']: a for a in ser['artifacts']}
+    assert set(by_id.keys()) == {0, 1}
+    assert by_id[0]['removed'] is True and by_id[0]['active'] is False
+    assert by_id[1]['removed'] is False and by_id[1]['active'] is True
+
+    # sync_state_artifacts_from_ctx filters scene_contours & map pins to active_aids only
+    runner.sync_state_artifacts_from_ctx()
+    assert [a['id'] for a in st.scene_contours[0]['arts']] == [1]
+    assert [a['id'] for a in st.artifacts] == [1]
+
+    # Reactivating artifact 0 restores it everywhere
+    ctx.update_scene_masks(0, {0, 1})
+    runner.sync_state_artifacts_from_ctx()
+    assert sorted(a['id'] for a in st.scene_contours[0]['arts']) == [0, 1]
+
+
+def test_carry_detect_stops_after_artifact_removed(tmp_path: Path):
+    import exhibitflow_gpu.engine as ee
+    import exhibitflow_gpu.interaction as ei
+
+    H, W = 180, 320
+    mk0 = np.zeros((H, W), dtype=bool)
+    mk0[30:70, 40:90] = True
+    art0 = {'id': 0, 'box': [40.0, 30.0, 90.0, 70.0], 'label': 'painting'}
+
+    submitted = []
+    ctx = types.SimpleNamespace(
+        dir=tmp_path / 'run',
+        exp='exp',
+        key='cam1',
+        Sst=1.0,
+        fps=10.0,
+        n=300,
+        cur_scene=0,
+        last_frame=10,
+        store=types.SimpleNamespace(size=(W, H), oldest=lambda: 0, get=lambda _f: _painting_frame(has_painting=False)),
+        tracks={10: [{'id': 1, 'box': [35.0, 25.0, 95.0, 150.0]}]},
+        artifact_by_id={0: art0},
+        art=types.SimpleNamespace(contours={0: []}),
+        get_ref_frame=lambda _idx: (0, _painting_frame(has_painting=True)),
+        board=ee.AlarmBoard(),
+        vlm=types.SimpleNamespace(is_null=True, async_export=False, results={}, submit=lambda t, *_a, **_k: submitted.append(t)),
+        on_vlm_result=lambda *_a, **_k: None,
+        d={'H': H, 'W': W},
+        scenes=[{'start': 0, 'ref_idx': 0, 'artifacts': [art0], 'masks': {0: mk0}, 'union': mk0, 'dist': None}],
+        _scene_mask_lock=__import__('threading').Lock(),
+    )
+    ctx.update_scene_masks = types.MethodType(ee.VideoRun.update_scene_masks, ctx)
+
+    inter = ei.OnlineInteraction(ctx)
+    inter.set_artifacts([art0], {0: mk0}, ref_idx=0, ref_frame=_painting_frame(has_painting=True))
+    md = inter.missing_detector
+
+    # Track 1 approaches artifact 0 -> gets anchored to aid=0
+    rec1 = {'id': 1, 'box': [35.0, 25.0, 95.0, 150.0]}
+    md._update_carry_positions(10, [rec1], inter.dist_maps, ei._missing_detect_cfg())
+    assert md.carry_tracks[1]['approached'] is True
+    assert md.carry_tracks[1]['anchor_aid'] == 0
+
+    # Deactivate artifact 0 (mark_removed + remove from dist_maps)
+    inter.deactivate_artifact(0)
+    md.mark_removed(0)
+    assert md.carry_tracks[1]['approached'] is False
+    assert md.carry_tracks[1]['anchor_aid'] is None
+
+    # New track 2 near artifact 0's old box must NOT anchor to removed aid=0 via art_boxes fallback
+    rec2 = {'id': 2, 'box': [35.0, 25.0, 95.0, 150.0]}
+    md._update_carry_positions(15, [rec1, rec2], inter.dist_maps, ei._missing_detect_cfg())
+    assert md.carry_tracks[2]['approached'] is False
+    assert md.carry_tracks[2]['anchor_aid'] is None
+
+    # _submit() suppresses carry=True for removed artifact even when vlm.is_null=True
+    g_carry = {
+        'tid': 1, 'artifact_ids': [0], 'start': 20, 'end': 29, 'peak': 25,
+        'window': [10, 29], 'missing': True, 'carry': True, 'events': [],
+    }
+    inter._submit(g_carry)
+    assert g_carry['vlm_status'] == 'suppressed_same_artifact'
+    assert len(submitted) == 0
+
+    # Non-carry suspect_missing (initial disappearance) is NOT suppressed when vlm.is_null=True
+    g_miss = {
+        'tid': 1, 'artifact_ids': [0], 'start': 10, 'end': 16, 'peak': 14,
+        'window': [5, 16], 'missing': True, 'carry': False, 'events': [],
+    }
+    inter._submit(g_miss)
+    assert len(submitted) == 1
 
 
 

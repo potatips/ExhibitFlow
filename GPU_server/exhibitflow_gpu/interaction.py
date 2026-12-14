@@ -919,11 +919,27 @@ class MissingArtifactDetector:
         self._newly_restored.clear()
         return rem, res
 
+    @staticmethod
+    def _clear_carry_anchor(st):
+        st['approached'] = False
+        st['anchor_aid'] = None
+        st['anchor_xy'] = None
+        st['min_nd'] = None
+        st['streak_start'] = None
+        st['checks'] = 0
+
+    def _clear_carry_anchor_for_aid(self, aid):
+        aid = int(aid)
+        for st in self.carry_tracks.values():
+            if st.get('anchor_aid') is not None and int(st['anchor_aid']) == aid:
+                self._clear_carry_anchor(st)
+
     def mark_removed(self, aid):
         aid = int(aid)
         self.removed_aids.add(aid)
         self.streaks.pop(aid, None)
         self.restore_streaks.pop(aid, None)
+        self._clear_carry_anchor_for_aid(aid)
 
     def mark_restored(self, aid):
         aid = int(aid)
@@ -1077,6 +1093,8 @@ class MissingArtifactDetector:
         max_range = float(cfg.get('person_range_norm', 1.5))
         keep_frames = max(1, int(round(max(5.0, float(cfg.get('sustain_sec', 0.7)) + 3.5) * fps)))
         for aid in self.masks:
+            if aid in self.removed_aids:
+                continue
             art_box = self.art_boxes.get(aid)
             dq = self.near_hist[aid]
             for rec in recs or ():
@@ -1144,8 +1162,15 @@ class MissingArtifactDetector:
                     st['dwell_xy'] = (cx, cy)
                     st['dwell_frames'] = 1
 
+            if st.get('anchor_aid') is not None and int(st['anchor_aid']) in self.removed_aids:
+                self._clear_carry_anchor(st)
+
             best = None
             for aid in self.masks:
+                if aid in self.removed_aids:
+                    continue
+                if dist_maps is not None and aid not in dist_maps:
+                    continue
                 nd = self._person_artifact_norm_dist(rec, aid, self.art_boxes.get(aid), dist_maps)
                 if nd is not None and nd <= max_range:
                     if best is None or nd < best[0]:
@@ -1309,6 +1334,7 @@ class MissingArtifactDetector:
                 if (frame_idx - st['start_frame']) >= sustain_frames and (st['checks'] >= 2 or sustain_frames <= 1):
                     self.removed_aids.add(aid)
                     self._newly_removed.append(aid)
+                    self._clear_carry_anchor_for_aid(aid)
                     streak_start = int(st['start_frame'])
                     peak_frame = int(st['peak_frame'])
                     peak_score = round(float(st['peak_score']), 4)
@@ -1339,6 +1365,10 @@ class MissingArtifactDetector:
                 tid = int(rec['id'])
                 st = self.carry_tracks.get(tid)
                 if st is None or st['entry_patch'] is None or not st['approached'] or st['anchor_xy'] is None:
+                    continue
+                aid_cand = st.get('anchor_aid')
+                if aid_cand is not None and int(aid_cand) in self.removed_aids:
+                    self._clear_carry_anchor(st)
                     continue
                 last_tid = self.last_emit_tid.get(tid)
                 if last_tid is not None and (frame_idx - last_tid) < cooldown_frames:
@@ -1878,6 +1908,7 @@ class OnlineInteraction:
             else:
                 g['artifact_ids'] = []
             g['missing'] = True
+            g['carry'] = bool(h.get('carry'))
             g['event_type'] = 'suspect_missing'
             ws = max(0, e['start_frame'] - pre_frames, i - max_win_frames + 1)
             g['window'] = [ws, i]
@@ -2131,6 +2162,7 @@ class OnlineInteraction:
         tid = int(g['tid'])
         aids = [int(a) for a in (g.get('artifact_ids') or []) if int(a) >= 0]
         is_missing = bool(g.get('missing'))
+        is_carry = bool(g.get('carry') or (g.get('_main') or {}).get('carry'))
         fps_v = max(float(self.fps or 25.0), 1e-3)
         suppress_cooldown = max(1, int(round(8.0 * fps_v)))
         with self._state_lock:
@@ -2142,7 +2174,9 @@ class OnlineInteraction:
             else:
                 sup, sup_frame = None, None
             steal_aids = self._track_stealing_aids.get(tid, set())
-            if is_missing:
+            if is_carry:
+                suppress = bool(aids) and all(a in self.removed_aids for a in aids)
+            elif is_missing:
                 suppress = bool(aids) and all((a in steal_aids and a in self.removed_aids) for a in aids)
             else:
                 same_sup = (sup is not None) and bool(aids) and (set(aids) == {sup})

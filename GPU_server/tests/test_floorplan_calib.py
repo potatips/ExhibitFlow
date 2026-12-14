@@ -88,6 +88,61 @@ def test_floorplan_service_imports_and_calibration_math() -> None:
     assert inc[0]["person_id"] == 7
     assert inc[0]["cams"] == ["C1", "C2"]
 
+
+def test_single_cam_calibration_selection_and_map_builder(tmp_path) -> None:
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("cv2")
+
+    from exhibitflow_gpu.floorplan import (
+        FloorplanService,
+        make_calibrated_norm_projector,
+        select_single_cam_calibration,
+    )
+
+    R = [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]]
+    cam1 = {
+        "K": [[800.0, 0.0, 480.0], [0.0, 800.0, 270.0], [0.0, 0.0, 1.0]],
+        "R_world_to_camera": R,
+        "t_world_to_camera": [0.0, 0.0, 4.0],
+        "image_width": 960,
+        "image_height": 540,
+    }
+    cam2 = {
+        "K": [[800.0, 0.0, 480.0], [0.0, 800.0, 270.0], [0.0, 0.0, 1.0]],
+        "R_world_to_camera": R,
+        "t_world_to_camera": [-2.0, -1.0, 4.0],
+        "image_width": 960,
+        "image_height": 540,
+    }
+    multi_raw = {"cameras": {"C1": cam1, "C2": cam2}, "room_bounds": [-4, -4, 6, 4]}
+
+    spec_single, rb_single = select_single_cam_calibration(cam1, label="CAM 1 · Main Hall")
+    assert rb_single is None
+    assert spec_single["label"] == "CAM 1 · Main Hall"
+
+    spec_c2, rb_c2 = select_single_cam_calibration(
+        multi_raw, label="CAM 2 · Ceramics Room", cam_key="c1"
+    )
+    assert rb_c2 == [-4.0, -4.0, 6.0, 4.0]
+    assert math.isclose(spec_c2["t_world_to_camera"][0], -2.0, abs_tol=1e-6)
+
+    out_dir = tmp_path / "calib_map"
+    info = FloorplanService.generate_calibrated_single_cam(
+        spec_c2, out_dir, room_bounds=rb_c2, log=lambda _m: None
+    )
+    assert (out_dir / "map.png").is_file()
+    assert (out_dir / "map_info.json").is_file()
+    assert info["method"] == "calibrated"
+    assert len(info["homography"]) == 3
+
+    proj = make_calibrated_norm_projector(spec_c2, info["T_world_to_norm"])
+    uv = proj([[0.5, 0.5]])
+    assert uv.shape == (1, 2)
+    assert np.isfinite(uv).all()
+    assert 0.0 <= float(uv[0, 0]) <= 1.0
+    assert 0.0 <= float(uv[0, 1]) <= 1.0
+
+
 def test_site_driver_build_inputs_uses_room_bounds_and_renders_clean_map(tmp_path) -> None:
     import json
     import sys
@@ -216,6 +271,7 @@ def test_worker_custom_site_job_extracts_room_bounds_from_per_cam_calib(tmp_path
     )
     assert resp.status_code == 200, resp.text
     assert captured["site_def"]["room_bounds"] == [0.0, 0.0, 9.2, 10.6]
+
 
 def test_floor_elevation_piecewise_x_and_plane_projection() -> None:
     np = pytest.importorskip("numpy")
@@ -414,6 +470,7 @@ def test_site_driver_floor_elevation_and_wall_clamping(tmp_path, monkeypatch) ->
     )
     assert resp.status_code == 200, resp.text
     assert captured["site_def"]["floor_elevation"] == {"type": "piecewise_x", "points": [[3.0, -0.665], [8.5, 0.2]]}
+
 
 def test_smooth_tracks_removes_spikes_clamps_velocity_and_locks_stationary() -> None:
     from exhibitflow_gpu.floorplan import smooth_tracks

@@ -461,7 +461,10 @@ class DemoRuntime:
         video_name: str,
         source: str,
         options: dict[str, Any],
+        calibration: Optional[Any] = None,
     ) -> dict[str, Any]:
+        if calibration is not None and not isinstance(calibration, (dict, list)):
+            raise ValueError("calibration must be a JSON object or array")
         with self._lock:
             if any(j["status"] == "running" for j in self._jobs.values()) or any(
                 sj["status"] == "running" for sj in self._site_jobs.values()
@@ -499,7 +502,8 @@ class DemoRuntime:
                 "error": None,
                 "name": video_name or (Path(source).name if source else f"{key}.mp4"),
                 "realtime": realtime,
-                "log": ["[demo] Started pure-CPU demo job"],
+                "calibrated": calibration is not None,
+                "log": ["[demo] Started pure-CPU demo job" + (" (calibrated)" if calibration is not None else "")],
                 "job_dir": job_dir,
                 "video_path": video_path,
                 "source": source,
@@ -978,6 +982,7 @@ class DemoRuntime:
             out: dict[str, Any] = {
                 "has_map": mp.is_file(),
                 "has_frame": j["status"] not in ("idle", "loading"),
+                "calibrated": bool(j.get("calibrated")),
                 "version": j["map_version"],
                 "frame": -1 if j["status"] in ("idle", "loading") else int(j.get("frame_idx", 0)),
                 "fps": j["fps"],

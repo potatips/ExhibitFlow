@@ -1515,9 +1515,11 @@ async function runDemoPreview(cam){
 }
 async function runRealtime(src,cam){
   const pipelineMode=effectiveRealtimeMode();
+  const calFile=cam?rtCalFile():null;
   const fd=new FormData();if(!cam&&S.file)fd.append('video',S.file);else fd.append('source',src);
-  fd.append('options',JSON.stringify({conf:+$('#conf').value,realtime:true,camera:!!cam,pipeline_mode:pipelineMode,vlm_enabled:!!S.rtVlm}));
-  setStatus('Realtime: starting');logLine(`Realtime (${pipelineMode}): sending request to backend…`);
+  if(calFile)fd.append('calibration',calFile);
+  fd.append('options',JSON.stringify({conf:+$('#conf').value,realtime:true,camera:!!cam,pipeline_mode:pipelineMode,vlm_enabled:!!S.rtVlm,camera_name:cam?camChoice().name:undefined,camera_key:cam?rtCamKey():undefined}));
+  setStatus('Realtime: starting');logLine(`Realtime (${pipelineMode}${calFile?`, calibrated: ${calFile.name}`:''}): sending request to backend…`);
   const resSubmit=await(await API.f('/api/jobs',{method:'POST',body:fd})).json();
   const id=resSubmit.job_id;S.jobId=id;
   prepareLiveView(cam?camChoice().name:(S.file?S.file.name:src));LIVE={id,after:0,meta:null,banner:null,hasFrame:false};const mine=LIVE;resetMap();mapLoop(id,()=>LIVE===mine);
@@ -2280,18 +2282,37 @@ if($('#anExportBtn'))$('#anExportBtn').onclick=()=>{
   setTimeout(()=>URL.revokeObjectURL(url),1000)};
 
 /* ---------- Hiệu chuẩn camera tự nhập: mỗi video một file JSON (K, R, t), hoặc một file chung cho cả các camera ---------- */
-S.cal={per:{},all:null};
+S.cal={per:{},all:null,rt:{}};
 const calOn=()=>!!S.cal.all||Object.keys(S.cal.per).length>0;
-function renderCalBox(){const box=$('#calBox'),preset=!!$('#siteSel').value;
+const rtCamKey=()=>($('#camSel')&&$('#camSel').value)||'__url';
+const rtCalFile=()=>(S.cal.rt&&S.cal.rt[rtCamKey()])||null;
+function renderCalBox(){const box=$('#calBox');if(!box)return;
+  if(S.mode==='rt'){
+    box.hidden=false;
+    if($('#calTitle'))$('#calTitle').textContent='Camera Calibration';
+    if($('#calHint'))$('#calHint').textContent=S.rtGpu
+      ?'Upload a JSON calibration file (K, R, t) for this camera to project live tracks onto a calibrated 2D floorplan.'
+      :'GPU processing is off (raw recording only). Enable GPU in Settings to use camera calibration.';
+    $('#calRows').hidden=false;$('#calAllRow').hidden=true;
+    const camName=camChoice().name,rf=rtCalFile();
+    $('#calRows').innerHTML=`<div class="calrow"><span title="${esc(camName)}">${esc(camName)}</span><input type="file" accept=".json,application/json" data-cal="rt" hidden><button class="btn sm" type="button" data-calbtn="rt">Select calibration</button><em class="${rf?'ok':''}">${rf?esc(rf.name):'not selected'}</em>${rf?`<button class="calx" type="button" data-calclr="rt" title="Remove calibration" aria-label="Remove calibration">×</button>`:''}</div>`;
+    box.querySelectorAll('button').forEach(b=>b.disabled=!!S.running);
+    return;
+  }
+  const preset=!!$('#siteSel').value;
+  if($('#calTitle'))$('#calTitle').textContent='Multi-Camera Calibration';
+  if($('#calHint'))$('#calHint').textContent='Upload a JSON calibration file per camera or one shared file to fuse views onto a common floorplan.';
   const show=S.mode==='batch'&&S.files.length>=1;box.hidden=!show;if(!show)return;
   $('#calRows').hidden=preset;$('#calAllRow').hidden=preset;
   $('#calRows').innerHTML=S.files.map((f,i)=>`<div class="calrow"><span title="${esc(f.name)}">CAM ${i+1} · ${esc(f.name)}</span><input type="file" accept=".json,application/json" data-cal="${i}" hidden><button class="btn sm" type="button" data-calbtn="${i}">Select calibration</button><em class="${S.cal.per[i]?'ok':''}">${S.cal.per[i]?esc(S.cal.per[i].name):'not selected'}</em>${S.cal.per[i]?`<button class="calx" type="button" data-calclr="${i}" title="Remove calibration CAM ${i+1}" aria-label="Remove calibration CAM ${i+1}">×</button>`:''}</div>`).join('');
   const a=$('#calAllName');a.textContent=S.cal.all?S.cal.all.name:'not selected';a.className=S.cal.all?'ok':'';
   if($('#calAllClr'))$('#calAllClr').hidden=!S.cal.all;
   box.querySelectorAll('button').forEach(b=>b.disabled=!!S.running)}
-$('#calRows').onclick=e=>{const x=e.target.closest('[data-calclr]');if(x){delete S.cal.per[x.dataset.calclr];renderCalBox();return}
+$('#calRows').onclick=e=>{const x=e.target.closest('[data-calclr]');if(x){if(x.dataset.calclr==='rt'){if(S.cal.rt)delete S.cal.rt[rtCamKey()]}else delete S.cal.per[x.dataset.calclr];renderCalBox();return}
   const b=e.target.closest('[data-calbtn]');if(b)$(`#calRows [data-cal="${b.dataset.calbtn}"]`).click()};
-$('#calRows').onchange=e=>{const i=e.target.dataset.cal;if(i==null)return;if(e.target.files[0])S.cal.per[i]=e.target.files[0];else delete S.cal.per[i];renderCalBox()};
+$('#calRows').onchange=e=>{const i=e.target.dataset.cal;if(i==null)return;
+  if(i==='rt'){S.cal.rt=S.cal.rt||{};if(e.target.files[0])S.cal.rt[rtCamKey()]=e.target.files[0];else delete S.cal.rt[rtCamKey()];renderCalBox();return}
+  if(e.target.files[0])S.cal.per[i]=e.target.files[0];else delete S.cal.per[i];renderCalBox()};
 $('#calAllBtn').onclick=()=>$('#calAll').click();
 $('#calAll').onchange=e=>{S.cal.all=e.target.files[0]||null;renderCalBox()};
 if($('#calAllClr'))$('#calAllClr').onclick=()=>{S.cal.all=null;$('#calAll').value='';renderCalBox()};
@@ -2369,11 +2390,18 @@ function drawLiveMaskOverlay(x,w,h){
   if(!MASK_EDIT.on&&!MASK_EDIT.busy)return;
   const img=$('#liveimg');
   const rect=getRenderedImageRect(img,$('#scene'));
-  for(const a of MASK_EDIT.arts){
+    for(const a of MASK_EDIT.arts){
     const isHover=MASK_EDIT.hoverId===a.id;
+    const isRemoved=!!a.removed;
     x.save();
-    x.fillStyle=isHover?'rgba(239,68,68,0.28)':'rgba(56,189,248,0.16)';
-    x.strokeStyle=isHover?'#ef4444':'#38bdf8';
+    if(isRemoved&&!isHover){
+      x.setLineDash([4,4]);
+      x.fillStyle='rgba(148,163,184,0.12)';
+      x.strokeStyle='#94a3b8';
+    }else{
+      x.fillStyle=isHover?'rgba(239,68,68,0.28)':'rgba(56,189,248,0.16)';
+      x.strokeStyle=isHover?'#ef4444':'#38bdf8';
+    }
     x.lineWidth=isHover?2.5:1.5;
     for(const poly of (a.contours_norm||[])){
       if(poly.length<3)continue;
@@ -2388,8 +2416,8 @@ function drawLiveMaskOverlay(x,w,h){
     if(b&&b.length===4){
       const lx=rect.ox+b[0]*rect.rw,ly=rect.oy+b[1]*rect.rh;
       x.font='600 11px '+UI_FONT;
-      const tag=`#${a.id}`;const tw=x.measureText(tag).width+8;
-      x.fillStyle=isHover?'#ef4444':'#0284c7';x.fillRect(lx,Math.max(0,ly-16),tw,15);
+      const tag=isRemoved?`#${a.id} (removed)`:`#${a.id}`;const tw=x.measureText(tag).width+8;
+      x.fillStyle=isHover?'#ef4444':(isRemoved?'#64748b':'#0284c7');x.fillRect(lx,Math.max(0,ly-16),tw,15);
       x.fillStyle='#fff';x.fillText(tag,lx+4,Math.max(11,ly-5));
     }
     x.restore();
@@ -3000,10 +3028,11 @@ function applySourceUI(){
   const rt=S.mode==='rt',cam=camMode();
   $('#srcFile').hidden=cam;$('#srcCam').hidden=!cam;$('#camUrl').hidden=!(cam&&$('#camSel').value==='__url');
   $('#runBtn').textContent=rt?(S.rtGpu?'Start':'Record'):'Analyze';
-  $('#vtitle').textContent=cam?`Live camera: ${camChoice().name}${S.rtGpu?'':' (Record · GPU Off)'}`:'Analysis'}
+  $('#vtitle').textContent=cam?`Live camera: ${camChoice().name}${S.rtGpu?'':' (Record · GPU Off)'}`:'Analysis';
+  if(typeof renderCalBox==='function')renderCalBox()}
 $('#camSel').onchange=applySourceUI;
 $('#camAdd').onclick=()=>{const name=$('#camName').value.trim(),url=$('#camAddUrl').value.trim();if(!name)return;CAMS.push({name,url});saveCams();$('#camName').value='';$('#camAddUrl').value='';renderCams()};
-$('#camList').onclick=e=>{const b=e.target.closest('[data-del]');if(!b)return;CAMS.splice(+b.dataset.del,1);saveCams();renderCams()};
+$('#camList').onclick=e=>{const b=e.target.closest('[data-del]');if(!b)return;CAMS.splice(+b.dataset.del,1);S.cal.rt={};saveCams();renderCams()};
 
 /* ---------- Startup ---------- */
 resetData();renderSystem();setStatus('Idle');renderCams();setMode(S.mode);loadJobs();

@@ -506,6 +506,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/jobs", dependencies=hdr_auth)
     async def create_job(
         video: UploadFile | None = File(None),
+        calibration: UploadFile | None = File(None),
         source: str = Form(""),
         options: str = Form("{}"),
     ) -> dict[str, Any]:
@@ -531,6 +532,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             parsed = urlparse(src_clean)
             job_name = Path(parsed.path or src_clean).name or src_clean[:60]
 
+        calib_key: str | None = None
+        calib_name: str | None = None
+        if calibration is not None and calibration.filename:
+            safe_cal = _safe_filename(calibration.filename, "calibration.json")
+            calib_key, calib_name = await _save_upload_to_store(
+                calibration, f"uploads/{job_id}/calib/{safe_cal}", validate_video=False
+            )
+            try:
+                raw_cal = json.loads(artifacts.get_bytes(calib_key).decode("utf-8-sig"))
+                if not isinstance(raw_cal, (dict, list)):
+                    raise ValueError("calibration must be a JSON object or array")
+            except Exception as exc:
+                artifacts.delete_prefix(f"uploads/{job_id}/")
+                raise HTTPException(400, f"calibration không phải JSON hợp lệ: {exc}") from exc
+
         now = time.time()
         record = {
             "job_id": job_id,
@@ -544,6 +560,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "name": job_name,
             "source": src_clean,
             "upload_key": upload_key,
+            "calibration_key": calib_key,
+            "calibration_name": calib_name,
             "options": opts,
             "realtime": bool(opts.get("realtime")),
             "artifacts_synced": False,

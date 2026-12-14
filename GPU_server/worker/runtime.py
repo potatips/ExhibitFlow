@@ -36,6 +36,7 @@ from exhibitflow_gpu.floorplan import (  # noqa: E402
     make_site_frame_projector,
     normalize_calibration,
     room_bounds_from,
+    select_single_cam_calibration,
     site_fusion,
     site_live,
     site_parallel,
@@ -390,6 +391,7 @@ class RealRuntime:
         video_name: str,
         source: str,
         options: dict[str, Any],
+        calibration: Optional[Any] = None,
     ) -> dict[str, Any]:
         if video_path is None:
             raise ValueError("Video path is required in GPU mode")
@@ -397,6 +399,21 @@ class RealRuntime:
             pipe = _pipe_of(options)
         except (ValueError, TypeError) as exc:
             raise ValueError(str(exc)) from exc
+
+        cal_bundle: Optional[dict[str, Any]] = None
+        if calibration is not None:
+            cam_label = str(options.get("camera_name") or video_name or "CAM 1")
+            cam_key = str(options.get("camera_key") or "")
+            try:
+                spec, room_bounds = select_single_cam_calibration(
+                    calibration,
+                    label=cam_label,
+                    cam_key=cam_key,
+                    filename=video_name or "",
+                )
+                cal_bundle = {"spec": spec, "room_bounds": room_bounds}
+            except CalibrationError as exc:
+                raise ValueError(str(exc)) from exc
 
         realtime = bool(options.get("realtime"))
         drop_frames = bool(options.get("drop_frames", not realtime))
@@ -423,7 +440,7 @@ class RealRuntime:
                 map_image="auto",
             )
         )
-        self.runner.start(str(video_path), mode=eff_mode)
+        self.runner.start(str(video_path), mode=eff_mode, calibration=cal_bundle)
         self._jobs[job_id] = {
             "id": job_id,
             "path": Path(video_path),
@@ -433,6 +450,7 @@ class RealRuntime:
             "final": None,
             "rdir": None,
             "realtime": realtime,
+            "calibrated": cal_bundle is not None,
             "vinfo": _video_info(Path(video_path)),
         }
         self._cur["id"] = job_id
@@ -721,6 +739,7 @@ class RealRuntime:
             out: dict[str, Any] = {
                 "has_map": has,
                 "has_frame": has_frame,
+                "calibrated": bool(j.get("calibrated")),
                 "seq": seq,
                 "version": self.state.map_version,
                 "frame": frame_idx,

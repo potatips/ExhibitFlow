@@ -403,7 +403,8 @@ class VideoRun:
                 union |= mk
             # khoảng cách (px, ảnh work) tới hiện vật gần nhất -> lọc người cần chạy pose/hand
             dist = cv2.distanceTransform((~union).astype(np.uint8), cv2.DIST_L2, 5) if union.any() else None
-            self.scenes.append(dict(sc, union=union, dist=dist))
+            active_aids = {int(aid) for aid in (sc.get('masks') or {}).keys()}
+            self.scenes.append(dict(sc, union=union, dist=dist, active_aids=active_aids, mask_version=0))
         self.scene_starts = [sc['start'] for sc in self.scenes]
         self._ref_idxs = {int(sc.get('ref_idx', sc.get('start', 0))) for sc in self.scenes}
         self.ref_frames = {}
@@ -439,7 +440,12 @@ class VideoRun:
         """Lấy ảnh chụp tham chiếu bất biến của cảnh tại frame idx."""
         with self._scene_mask_lock:
             sc = self.scenes[self.scene_index(idx)]
-            return sc['union'], list(sc['artifacts']), dict(sc['masks']), sc['dist']
+            active = sc.get('active_aids')
+            if active is None:
+                return sc['union'], list(sc['artifacts']), dict(sc['masks']), sc['dist']
+            arts = [a for a in (sc.get('artifacts') or []) if int(a['id']) in active]
+            masks = {aid: mk for aid, mk in (sc.get('masks') or {}).items() if int(aid) in active}
+            return sc['union'], arts, masks, sc['dist']
 
     def replace_scene_artifacts(self, artifacts, masks, scene_idx=0, ref_frame=None):
         """Thay thế toàn bộ hiện vật/mask của cảnh đang chạy và cập nhật ngay state machine."""
@@ -458,6 +464,8 @@ class VideoRun:
             sc['masks'] = new_masks
             sc['union'] = union
             sc['dist'] = dist
+            sc['active_aids'] = {int(aid) for aid in new_masks.keys()}
+            sc['mask_version'] = int(sc.get('mask_version', 0)) + 1
             if ref_frame is not None:
                 sc['ref_frame'] = ref_frame.copy()
                 ref_idx = int(sc.get('ref_idx', sc.get('start', 0)))
@@ -490,15 +498,18 @@ class VideoRun:
         """Cập nhật lại union mask và distance map của cảnh khi có hiện vật bị ẩn/khôi phục."""
         if not (0 <= int(scene_idx) < len(self.scenes)):
             return
+        active_set = {int(a) for a in (active_aids or ())}
         with self._scene_mask_lock:
             sc = self.scenes[int(scene_idx)]
             union = np.zeros((self.d['H'], self.d['W']), bool)
             for aid, mk in (sc.get('masks') or {}).items():
-                if int(aid) in active_aids:
+                if int(aid) in active_set:
                     union |= mk
             dist = cv2.distanceTransform((~union).astype(np.uint8), cv2.DIST_L2, 5) if union.any() else None
             sc['union'] = union
             sc['dist'] = dist
+            sc['active_aids'] = active_set
+            sc['mask_version'] = int(sc.get('mask_version', 0)) + 1
 
     def pause_overlap(self, a, b):
         """Tổng thời gian dừng chờ VLM nằm trong khoảng [a, b] (perf_counter) - trừ ra khi tính FPS / latency."""

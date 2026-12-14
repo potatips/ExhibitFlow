@@ -298,6 +298,8 @@ class GPUClient:
         video_name: str | None = None,
         source: str | None = None,
         options: dict[str, Any] | None = None,
+        calibration_path: Path | None = None,
+        calibration_name: str | None = None,
     ) -> dict[str, Any]:
         data: dict[str, str] = {
             "job_id": job_id,
@@ -306,17 +308,23 @@ class GPUClient:
         if source:
             data["source"] = source
 
-        fh = None
+        handles: list[Any] = []
         try:
-            files = None
+            files: dict[str, tuple[str, Any, str]] = {}
             if video_path is not None:
                 p = Path(video_path)
-                fh = p.open("rb")
-                files = {"video": (video_name or p.name, fh, "application/octet-stream")}
+                vh = p.open("rb")
+                handles.append(vh)
+                files["video"] = (video_name or p.name, vh, "application/octet-stream")
+            if calibration_path is not None:
+                cp = Path(calibration_path)
+                ch = cp.open("rb")
+                handles.append(ch)
+                files["calibration"] = (calibration_name or cp.name, ch, "application/json")
             resp = await self._client.post(
                 self._url("/internal/jobs"),
                 data=data,
-                files=files,
+                files=files or None,
                 headers=self._headers(),
                 timeout=httpx.Timeout(connect=10.0, read=60.0, write=300.0, pool=10.0),
             )
@@ -332,8 +340,8 @@ class GPUClient:
         except httpx.HTTPError as exc:
             raise GPUClientError(503, f"Submit job failed: {exc}", retryable=True) from exc
         finally:
-            if fh is not None:
-                fh.close()
+            for h in handles:
+                h.close()
 
     async def job_status(self, job_id: str) -> dict[str, Any] | None:
         try:
