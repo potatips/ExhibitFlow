@@ -14,6 +14,41 @@ trap 'echo "[vast] ERROR at line $LINENO (cmd: $BASH_COMMAND)" >&2' ERR
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
+_load_env_file() {
+    local f="$1"
+    [ -f "$f" ] || return 0
+    echo "[vast] Loading env from $f"
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        case "$line" in
+            ''|'#'*) continue ;;
+        esac
+        line="${line#export }"
+        case "$line" in
+            *=*)
+                local key="${line%%=*}"
+                local val="${line#*=}"
+                key="${key#"${key%%[![:space:]]*}"}"
+                key="${key%"${key##*[![:space:]]}"}"
+                [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+                if [[ "$val" =~ ^\"(.*)\"$ ]] || [[ "$val" =~ ^\'(.*)\'$ ]]; then
+                    val="${BASH_REMATCH[1]}"
+                fi
+                if [ -z "${!key:-}" ] && [ -n "$val" ]; then
+                    export "$key=$val"
+                fi
+                ;;
+        esac
+    done < "$f"
+}
+
+if [ -n "${VAST_ENV_FILE:-}" ]; then
+    _load_env_file "$VAST_ENV_FILE"
+else
+    _load_env_file "$SCRIPT_DIR/.env.vast"
+    _load_env_file "/workspace/.env.vast"
+fi
+
 if [ -f /venv/main/bin/activate ]; then
     # shellcheck disable=SC1091
     . /venv/main/bin/activate
@@ -30,7 +65,13 @@ fi
 
 PORT="${PORT:-8001}"
 MODE="${MODE:-full}"
-TUNNEL="${TUNNEL:-quick}"
+if [ -z "${TUNNEL:-}" ]; then
+    if [ -n "${CLOUDFLARE_TUNNEL_TOKEN:-}" ] && [ -n "${PUBLIC_GPU_URL:-}" ]; then
+        TUNNEL="named"
+    else
+        TUNNEL="quick"
+    fi
+fi
 LOCAL="${LOCAL:-}"
 DATA_DIR="${DATA_DIR:-$DEFAULT_DATA_DIR}"
 LOG_FILE="${LOG_FILE:-$SCRIPT_DIR/.make/worker.log}"

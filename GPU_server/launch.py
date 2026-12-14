@@ -33,6 +33,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
 from pathlib import Path
 from typing import Any, Optional
 
@@ -142,13 +143,17 @@ def get_cloudflared(dst_dir: Path) -> Optional[str]:
 
 
 def build_quick_tunnel_cmd(exe: str, port: int) -> list[str]:
-    return [exe, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"]
+    proto = (os.environ.get("CLOUDFLARED_PROTOCOL") or "").strip()
+    proto_args = ["--protocol", proto] if proto else []
+    return [exe, "tunnel", "--no-autoupdate", *proto_args, "--url", f"http://127.0.0.1:{port}"]
 
 
 def build_named_tunnel_cmd(exe: str, tunnel_token: str) -> list[str]:
     if not tunnel_token:
         raise ValueError("Named tunnel requires a non-empty tunnel token")
-    return [exe, "tunnel", "--no-autoupdate", "run", "--token", tunnel_token]
+    proto = (os.environ.get("CLOUDFLARED_PROTOCOL") or "").strip()
+    proto_args = ["--protocol", proto] if proto else []
+    return [exe, "tunnel", "--no-autoupdate", *proto_args, "run", "--token", tunnel_token]
 
 
 def start_cloudflared(port: int, bin_dir: Path) -> Optional[subprocess.Popen[str]]:
@@ -214,12 +219,21 @@ def wait_url(proc: subprocess.Popen[str], timeout: float = 60.0) -> Optional[str
     return box.get("url")
 
 
-def _drain_output(proc: subprocess.Popen[str]) -> None:
+def _drain_output(
+    proc: subprocess.Popen[str],
+    tail: Optional[deque[str]] = None,
+    redact: str = "",
+) -> None:
     def _pump() -> None:
         if proc.stdout is None:
             return
-        for _ in proc.stdout:
-            pass
+        for line in proc.stdout:
+            if tail is not None:
+                clean = line.rstrip()
+                if redact:
+                    clean = clean.replace(redact, "***")
+                if clean:
+                    tail.append(clean)
 
     threading.Thread(target=_pump, daemon=True).start()
 
@@ -591,6 +605,13 @@ def main() -> None:
     signal.signal(signal.SIGTERM, _on_sigterm)
 
     if port_in_use(args.port):
+        if tunnel_mode == "named":
+            print(
+                f"ERROR: Port {args.port} is already in use, which would mismatch your Cloudflare Named Tunnel route.",
+                file=sys.stderr,
+                flush=True,
+            )
+            sys.exit(1)
         new_port = free_port()
         print(f"Port {args.port} is already in use -> switching to port {new_port}", flush=True)
         args.port = new_port
@@ -656,6 +677,7 @@ def main() -> None:
 
     public_url: Optional[str] = None
     tun: Optional[subprocess.Popen[str]] = None
+    tunnel_tail: deque[str] = deque(maxlen=12)
     tunnel_requested = tunnel_mode != "none"
     bin_dir = HERE / "work" / "bin"
 
@@ -665,7 +687,7 @@ def main() -> None:
             tun = start_named_tunnel(tunnel_token, bin_dir)
             if tun is not None:
                 procs.append(tun)
-                _drain_output(tun)
+                _drain_output(tun, tail=tunnel_tail, redact=tunnel_token)
                 public_url = named_public_url.rstrip("/")
         except Exception as exc:  # noqa: BLE001
             print(f"  named tunnel error: {exc}", flush=True)
@@ -701,6 +723,10 @@ def main() -> None:
         print(f"Probing external health at {public_url}/internal/health ...", flush=True)
         external_ok, external_auth_ok, probe_msg = probe_external_health(public_url, token, timeout_s=75.0)
         print(f"  external probe: {probe_msg}", flush=True)
+        if not external_ok and tunnel_tail:
+            print("  recent cloudflared output:", flush=True)
+            for tail_line in list(tunnel_tail)[-5:]:
+                print(f"    {tail_line}", flush=True)
 
     ready, reasons = evaluate_readiness(
         health,

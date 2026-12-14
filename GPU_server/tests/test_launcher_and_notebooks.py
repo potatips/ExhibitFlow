@@ -136,8 +136,23 @@ def test_probe_external_health_checks_auth_and_401() -> None:
 
 
 def test_named_tunnel_cmd_and_vast_detection(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CLOUDFLARED_PROTOCOL", raising=False)
     cmd = gpu_launch.build_named_tunnel_cmd("/usr/local/bin/cloudflared", "cf-tok-abc")
     assert cmd == ["/usr/local/bin/cloudflared", "tunnel", "--no-autoupdate", "run", "--token", "cf-tok-abc"]
+
+    monkeypatch.setenv("CLOUDFLARED_PROTOCOL", "http2")
+    cmd_h2 = gpu_launch.build_named_tunnel_cmd("/usr/local/bin/cloudflared", "cf-tok-abc")
+    assert cmd_h2 == [
+        "/usr/local/bin/cloudflared",
+        "tunnel",
+        "--no-autoupdate",
+        "--protocol",
+        "http2",
+        "run",
+        "--token",
+        "cf-tok-abc",
+    ]
+    monkeypatch.delenv("CLOUDFLARED_PROTOCOL", raising=False)
 
     with pytest.raises(ValueError):
         gpu_launch.build_named_tunnel_cmd("/usr/local/bin/cloudflared", "")
@@ -153,6 +168,34 @@ def test_named_tunnel_cmd_and_vast_detection(monkeypatch: pytest.MonkeyPatch) ->
     )
     assert res.returncode != 0
     assert "CLOUDFLARE_TUNNEL_TOKEN" in res.stderr
+
+    # Named tunnel fails fast if port is already occupied instead of silently switching ports
+    with socket.socket() as busy_sock:
+        busy_sock.bind(("127.0.0.1", 0))
+        busy_sock.listen(1)
+        busy_port = busy_sock.getsockname()[1]
+        res_port = subprocess.run(
+            [
+                sys.executable,
+                "launch.py",
+                "--tunnel",
+                "named",
+                "--tunnel-token",
+                "cf-tok-abc",
+                "--public-url",
+                "https://exhibitflow.testpilot.cloud",
+                "--port",
+                str(busy_port),
+                "--demo",
+            ],
+            cwd=GPU_SERVER_DIR,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        assert res_port.returncode != 0
+        assert "already in use" in res_port.stderr
 
     monkeypatch.setenv("PUBLIC_IPADDR", "203.0.113.10")
     monkeypatch.setenv("VAST_TCP_PORT_8001", "41234")
@@ -272,12 +315,46 @@ def test_wait_tunnel_dns_doh_and_fallback(monkeypatch: pytest.MonkeyPatch) -> No
     assert slept == [3.5]
 
 
-def test_launcher_defaults_and_start_vast_cleanup() -> None:
+def test_launcher_defaults_and_start_vast_cleanup(tmp_path: Path) -> None:
     assert gpu_launch.DEFAULT_HEALTH_TIMEOUT_S == 300.0
     vast_sh = (GPU_SERVER_DIR / "start_vast.sh").read_text(encoding="utf-8")
     assert 'HEALTH_TIMEOUT="${HEALTH_TIMEOUT:-300}"' in vast_sh
     assert "--health-timeout" in vast_sh
     assert "pkill -TERM -f" in vast_sh
     assert "pkill -KILL -f" in vast_sh
+    assert "_load_env_file" in vast_sh
+    assert (GPU_SERVER_DIR / ".env.vast.example").is_file()
+
+    # Verify _load_env_file + TUNNEL auto-detection without clobbering explicit overrides
+    env_file = tmp_path / ".env.vast"
+    env_file.write_text(
+        "# comment\n"
+        "CLOUDFLARE_TUNNEL_TOKEN='cf-tok-from-file'\n"
+        'PUBLIC_GPU_URL="https://exhibitflow.testpilot.cloud"\n'
+        "GPU_TOKEN=fixed-gpu-tok\n"
+        "PORT=8001\n",
+        encoding="utf-8",
+    )
+    probe = subprocess.run(
+        [
+            "bash",
+            "-c",
+            (
+                'eval "$(sed -n "/^_load_env_file()/,/^}/p" start_vast.sh)"\n'
+                f'_load_env_file "{env_file}"\n'
+                'if [ -z "${TUNNEL:-}" ]; then '
+                'if [ -n "${CLOUDFLARE_TUNNEL_TOKEN:-}" ] && [ -n "${PUBLIC_GPU_URL:-}" ]; then TUNNEL="named"; '
+                'else TUNNEL="quick"; fi; fi\n'
+                'printf "%s|%s|%s|%s" "$TUNNEL" "$CLOUDFLARE_TUNNEL_TOKEN" "$PUBLIC_GPU_URL" "$PORT"'
+            ),
+        ],
+        cwd=GPU_SERVER_DIR,
+        env={"PATH": "/usr/bin:/bin", "PORT": "8009"},
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=True,
+    )
+    assert probe.stdout.splitlines()[-1] == "named|cf-tok-from-file|https://exhibitflow.testpilot.cloud|8009"
 
 
