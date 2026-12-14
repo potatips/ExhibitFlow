@@ -1625,9 +1625,14 @@ class OnlineInteraction:
         deact_aid = None
         promote_aid = None
         reject_aid = None
+        confirmed_missing_aid = None
         is_missing = bool(task.get('missing'))
         with self._state_lock:
             g = next((t for t in self.tasks if t.get('task_id') == task.get('task_id')), None)
+            is_carry = bool(
+                task.get('carry')
+                or (g is not None and (g.get('carry') or (g.get('_main') or {}).get('carry')))
+            )
             if not (is_missing and behavior == 'stealing') and decision == 'ANOMALY' and _reason_negates_target(rec):
                 decision = 'NORMAL'
                 behavior = 'normal'
@@ -1652,6 +1657,46 @@ class OnlineInteraction:
                     rec['label'] = 'normal'
                     if isinstance(rec.get('parsed'), dict):
                         rec['parsed']['label'] = 'normal'
+            if is_missing and not is_carry and decision == 'ANOMALY' and behavior == 'stealing' and len(aids) == 1:
+                aid = aids[0]
+                has_self_contact = (tid, aid) in self._track_contact_aids
+                has_self_prior_anomaly = any(
+                    t is not g
+                    and int(t.get('tid', -1)) == tid
+                    and aid in (t.get('artifact_ids') or ())
+                    and t.get('vlm_decision') == 'ANOMALY'
+                    for t in self.tasks
+                )
+                if not has_self_contact and not has_self_prior_anomaly:
+                    cur_f = max(
+                        0,
+                        int(getattr(self.ctx, 'last_frame', 0) or 0),
+                        int((g or {}).get('end', 0) or 0),
+                    )
+                    lookback = max(1, int(round(15.0 * max(float(self.fps or 25.0), 1e-3))))
+                    other_has_anomaly = any(
+                        ot != tid and aid in sa
+                        for ot, sa in self._track_stealing_aids.items()
+                    ) or any(
+                        t is not g
+                        and int(t.get('tid', -1)) != tid
+                        and aid in (t.get('artifact_ids') or ())
+                        and t.get('vlm_decision') == 'ANOMALY'
+                        and t.get('vlm_behavior') in ('touching', 'holding', 'stealing')
+                        and (
+                            (cur_f - int(t.get('end', 0))) <= lookback
+                            or (cur_f - self._track_contact_aids.get((int(t.get('tid', -1)), aid), -10**9)) <= lookback
+                        )
+                        for t in self.tasks
+                    )
+                    if other_has_anomaly:
+                        confirmed_missing_aid = aid
+                        decision = 'NORMAL'
+                        behavior = 'normal'
+                        rec['label'] = 'normal'
+                        rec['bystander_missing_downgrade'] = True
+                        if isinstance(rec.get('parsed'), dict):
+                            rec['parsed']['label'] = 'normal'
             if not is_missing and decision == 'ANOMALY' and behavior == 'stealing' and len(aids) == 1:
                 aid = aids[0]
                 md = self.missing_detector
@@ -1709,7 +1754,7 @@ class OnlineInteraction:
                 pend = self._pending_missing_aids.get(aid)
                 if pend is not None:
                     pend.discard(task.get('task_id'))
-                    if decision == 'ANOMALY' and behavior == 'stealing':
+                    if (decision == 'ANOMALY' and behavior == 'stealing') or confirmed_missing_aid == aid:
                         self._pending_missing_aids.pop(aid, None)
                         promote_aid = aid
                     elif not pend:
@@ -1720,6 +1765,9 @@ class OnlineInteraction:
                     self._track_stealing_aids[tid].add(a)
                 if len(aids) == 1 and aids[0] in self.active_aids:
                     deact_aid = aids[0]
+            elif confirmed_missing_aid is not None and confirmed_missing_aid in self.active_aids:
+                deact_aid = confirmed_missing_aid
+                promote_aid = confirmed_missing_aid
             if decision == 'ANOMALY' and len(aids) == 1:
                 ref_f = int((g or {}).get('end', getattr(self.ctx, 'last_frame', 0) or 0))
                 self._track_suppressed_aid[tid] = (aids[0], ref_f)

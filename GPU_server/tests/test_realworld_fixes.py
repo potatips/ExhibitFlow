@@ -2050,6 +2050,137 @@ def test_missing_vlm_prompt_crop_deadlock_cooldown_and_fallback(tmp_path: Path):
     assert len(ctx.board.alarms) == 0
 
 
+def test_bystander_missing_stealing_downgraded_while_real_suspect_promoted(tmp_path: Path):
+    import exhibitflow_gpu.engine as ee
+    import exhibitflow_gpu.interaction as ei
+
+    img_intact = _painting_frame(has_painting=True)
+    mk = np.zeros((180, 320), bool)
+    mk[40:100, 100:160] = True
+    submitted = []
+
+    def _make_inter(last_frame=855):
+        ctx = types.SimpleNamespace(
+            dir=tmp_path / 'run',
+            exp='exp',
+            key='cam1',
+            Sst=1.0,
+            fps=14.253,
+            n=2155,
+            cur_scene=0,
+            last_frame=last_frame,
+            store=types.SimpleNamespace(size=(320, 180), oldest=lambda: 0, get=lambda _f: _painting_frame(has_painting=False)),
+            tracks={},
+            artifact_by_id={7: {'id': 7, 'box': [100.0, 40.0, 160.0, 100.0]}},
+            art=types.SimpleNamespace(contours={7: []}),
+            get_ref_frame=lambda _idx: (0, img_intact),
+            board=ee.AlarmBoard(),
+            vlm=types.SimpleNamespace(results={}, async_export=False, is_null=False, submit=lambda t, _cb: submitted.append(t)),
+            on_vlm_result=lambda *a, **k: None,
+            d={'H': 180, 'W': 320},
+            scenes=[{'start': 0, 'ref_idx': 0, 'artifacts': [{'id': 7}], 'masks': {7: mk}, 'union': mk.copy(), 'dist': None}],
+            _scene_mask_lock=__import__('threading').Lock(),
+        )
+        ctx.update_scene_masks = types.MethodType(ee.VideoRun.update_scene_masks, ctx)
+        inter = ei.OnlineInteraction(ctx)
+        inter.set_artifacts([{'id': 7, 'box': [100.0, 40.0, 160.0, 100.0]}], {7: mk}, ref_idx=0, ref_frame=img_intact)
+        return ctx, inter
+
+    # 1. Job 84920ce74746 scenario: ID 6 has ANOMALY/holding + contact on #7, ID 1 has NO contact on #7
+    ctx, inter = _make_inter(last_frame=855)
+    g_6_hold = {
+        'name': 'seg_022_id6_ex7_f695-815',
+        'task_id': 'exp/cam1/seg_022_id6_ex7_f695-815',
+        'tid': 6,
+        'artifact_ids': [7],
+        'start': 673,
+        'end': 815,
+        'peak': 750,
+        'window': [688, 826],
+        'missing': False,
+        'vlm_decision': 'ANOMALY',
+        'vlm_behavior': 'holding',
+        'vlm_conf': 0.9,
+    }
+    inter.tasks.append(g_6_hold)
+    inter._track_contact_aids[(6, 7)] = 815
+
+    g_6_miss = {'name': 'seg_023', 'task_id': 'exp/cam1/seg_023', 'tid': 6, 'artifact_ids': [7], 'start': 849, 'end': 855, 'missing': True}
+    g_1_miss = {'name': 'seg_024', 'task_id': 'exp/cam1/seg_024', 'tid': 1, 'artifact_ids': [7], 'start': 849, 'end': 855, 'missing': True}
+    inter.tasks.extend([g_6_miss, g_1_miss])
+    inter._pending_missing_aids[7] = {'exp/cam1/seg_023', 'exp/cam1/seg_024'}
+
+    dec6, beh6 = inter.on_vlm_decision(
+        {'task_id': 'exp/cam1/seg_023', 'tid': 6, 'artifact_ids': [7], 'missing': True},
+        {'parsed': {'label': 'normal'}},
+        'NORMAL',
+        'normal',
+    )
+    assert (dec6, beh6) == ('NORMAL', 'normal')
+
+    rec1 = {'task_id': 'exp/cam1/seg_024', 'label': 'stealing', 'parsed': {'label': 'stealing'}}
+    dec1, beh1 = inter.on_vlm_decision(
+        {'task_id': 'exp/cam1/seg_024', 'tid': 1, 'artifact_ids': [7], 'missing': True},
+        rec1,
+        'ANOMALY',
+        'stealing',
+    )
+    assert (dec1, beh1) == ('NORMAL', 'normal')
+    assert rec1.get('bystander_missing_downgrade') is True
+    assert 7 not in inter._track_stealing_aids[1]
+    assert 7 not in inter.active_aids and 7 in inter.removed_aids
+    assert 7 not in inter._pending_missing_aids
+    assert 7 in inter._track_stealing_aids[6]
+    assert 6 in ctx.board.flagged and ctx.board.flagged[6]['behavior'] == 'stealing'
+    assert 1 not in ctx.board.flagged
+
+    # 2. 2-person simultaneous interaction: when ID 1 ALSO has contact with #7, ID 1 is NOT downgraded
+    _, inter2 = _make_inter(last_frame=855)
+    inter2.tasks.append(dict(g_6_hold))
+    inter2._track_contact_aids[(6, 7)] = 815
+    inter2._track_contact_aids[(1, 7)] = 820
+    g_1_miss2 = dict(g_1_miss)
+    inter2.tasks.append(g_1_miss2)
+    inter2._pending_missing_aids[7] = {'exp/cam1/seg_024'}
+    dec2, beh2 = inter2.on_vlm_decision(
+        {'task_id': 'exp/cam1/seg_024', 'tid': 1, 'artifact_ids': [7], 'missing': True},
+        {'parsed': {'label': 'stealing'}},
+        'ANOMALY',
+        'stealing',
+    )
+    assert (dec2, beh2) == ('ANOMALY', 'stealing')
+    assert 7 in inter2._track_stealing_aids[1]
+
+    # 3. Recall guard: when NO other track has ANOMALY on #7, ID 1 is NOT downgraded even without contact
+    _, inter3 = _make_inter(last_frame=855)
+    g_1_miss3 = dict(g_1_miss)
+    inter3.tasks.append(g_1_miss3)
+    inter3._pending_missing_aids[7] = {'exp/cam1/seg_024'}
+    dec3, beh3 = inter3.on_vlm_decision(
+        {'task_id': 'exp/cam1/seg_024', 'tid': 1, 'artifact_ids': [7], 'missing': True},
+        {'parsed': {'label': 'stealing'}},
+        'ANOMALY',
+        'stealing',
+    )
+    assert (dec3, beh3) == ('ANOMALY', 'stealing')
+    assert 7 in inter3._track_stealing_aids[1]
+
+    # 4. suspect_carry (carry=True) is NOT affected by suspect_missing bystander downgrade
+    _, inter4 = _make_inter(last_frame=855)
+    inter4.tasks.append(dict(g_6_hold))
+    inter4._track_contact_aids[(6, 7)] = 815
+    g_1_carry = dict(g_1_miss, task_id='exp/cam1/seg_carry', carry=True)
+    inter4.tasks.append(g_1_carry)
+    dec4, beh4 = inter4.on_vlm_decision(
+        {'task_id': 'exp/cam1/seg_carry', 'tid': 1, 'artifact_ids': [7], 'missing': True, 'carry': True},
+        {'parsed': {'label': 'stealing'}},
+        'ANOMALY',
+        'stealing',
+    )
+    assert (dec4, beh4) == ('ANOMALY', 'stealing')
+
+
+
 
 
 
