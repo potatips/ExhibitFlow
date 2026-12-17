@@ -393,6 +393,11 @@ class VideoRun:
         self.person_filter = PersonTrackFilter(cfg=rt.get('person_filter'), work_width=d['W'])
         self.flag_inheritor = FlagInheritor(fps=self.fps, cfg=rt.get('flag_inherit'))
         self.inter = OnlineInteraction(self)
+        from .floorplan.pose_gate import build_floor_pose_gate
+        self._floor_gate = build_floor_pose_gate(rt.get('pose_gate_calibration'), (d['W'], d['H']))
+        self.pose_gate_2d_passed = 0
+        self.pose_gate_floor_skipped = 0
+        self.pose_gate_floor_failopen = 0
         if art.error:
             print(f'  {key}: không có hiện vật (segmentation lỗi) -> không có event chạm')
         self.artifact_by_id = {a['id']: a for a in art.artifacts}     # mọi cảnh (id duy nhất)
@@ -404,7 +409,11 @@ class VideoRun:
             # khoảng cách (px, ảnh work) tới hiện vật gần nhất -> lọc người cần chạy pose/hand
             dist = cv2.distanceTransform((~union).astype(np.uint8), cv2.DIST_L2, 5) if union.any() else None
             active_aids = {int(aid) for aid in (sc.get('masks') or {}).keys()}
-            self.scenes.append(dict(sc, union=union, dist=dist, active_aids=active_aids, mask_version=0))
+            dist_by_aid, floor_footprints = self._build_scene_gate_cache(sc.get('artifacts'), sc.get('masks'))
+            self.scenes.append(dict(
+                sc, union=union, dist=dist, active_aids=active_aids, mask_version=0,
+                dist_by_aid=dist_by_aid, floor_footprints=floor_footprints,
+            ))
         self.scene_starts = [sc['start'] for sc in self.scenes]
         self._ref_idxs = {int(sc.get('ref_idx', sc.get('start', 0))) for sc in self.scenes}
         self.ref_frames = {}
@@ -436,6 +445,16 @@ class VideoRun:
             n = self._latest_native.copy() if self._latest_native is not None else None
         return w, n
 
+    def _build_scene_gate_cache(self, artifacts, masks):
+        """Tính sẵn distance map từng hiện vật và footprint sàn (nếu có calibration) cho Pose Gate."""
+        dist_by_aid = {}
+        for aid, mk in (masks or {}).items():
+            if mk is not None and np.asarray(mk).any():
+                dist_by_aid[int(aid)] = cv2.distanceTransform((~np.asarray(mk, dtype=bool)).astype(np.uint8), cv2.DIST_L2, 5)
+        floor_gate = getattr(self, '_floor_gate', None)
+        floor_footprints = floor_gate.build_footprints(artifacts, masks) if floor_gate is not None else {}
+        return dist_by_aid, floor_footprints
+
     def get_scene_snapshot(self, idx):
         """Lấy ảnh chụp tham chiếu bất biến của cảnh tại frame idx."""
         with self._scene_mask_lock:
@@ -446,6 +465,18 @@ class VideoRun:
             arts = [a for a in (sc.get('artifacts') or []) if int(a['id']) in active]
             masks = {aid: mk for aid, mk in (sc.get('masks') or {}).items() if int(aid) in active}
             return sc['union'], arts, masks, sc['dist']
+
+    def get_pose_gate_snapshot(self, idx):
+        """Lấy ảnh chụp distance map + footprint sàn các hiện vật đang hoạt động tại frame idx."""
+        with self._scene_mask_lock:
+            sc = self.scenes[self.scene_index(idx)]
+            active = sc.get('active_aids')
+            d_by_aid = sc.get('dist_by_aid') or {}
+            fps = sc.get('floor_footprints') or {}
+            if active is not None:
+                d_by_aid = {aid: dmap for aid, dmap in d_by_aid.items() if int(aid) in active}
+                fps = {aid: fp for aid, fp in fps.items() if int(aid) in active}
+            return sc['dist'], dict(d_by_aid), dict(fps)
 
     def replace_scene_artifacts(self, artifacts, masks, scene_idx=0, ref_frame=None):
         """Thay thế toàn bộ hiện vật/mask của cảnh đang chạy và cập nhật ngay state machine."""
@@ -458,12 +489,15 @@ class VideoRun:
         for mk in new_masks.values():
             union |= mk
         dist = cv2.distanceTransform((~union).astype(np.uint8), cv2.DIST_L2, 5) if union.any() else None
+        dist_by_aid, floor_footprints = self._build_scene_gate_cache(new_arts, new_masks)
         with self._scene_mask_lock:
             sc = self.scenes[sidx]
             sc['artifacts'] = new_arts
             sc['masks'] = new_masks
             sc['union'] = union
             sc['dist'] = dist
+            sc['dist_by_aid'] = dist_by_aid
+            sc['floor_footprints'] = floor_footprints
             sc['active_aids'] = {int(aid) for aid in new_masks.keys()}
             sc['mask_version'] = int(sc.get('mask_version', 0)) + 1
             if ref_frame is not None:
@@ -815,6 +849,10 @@ def _stage_fns(ctx):
 
     gate = ctx.rt.get('pose_gate_norm_dist')
     hand_gate = ctx.rt.get('hand_gate_norm_dist', 0.85)
+    floor_enabled = bool(ctx.rt.get('pose_gate_floor_enabled', True))
+    raw_floor_m = ctx.rt.get('pose_gate_floor_m')
+    floor_m = float(raw_floor_m) if raw_floor_m not in (None, '') else 0.0
+    floor_gate = getattr(ctx, '_floor_gate', None) if (floor_enabled and floor_m > 0.0) else None
 
     def near_artifact_thr(rec, dist, thr):
         if dist is None:
@@ -852,9 +890,33 @@ def _stage_fns(ctx):
             return False
         return near_artifact_thr(rec, dist, hand_gate)
 
+    def passes_pose_gate(rec, dist, dist_by_aid, floor_footprints):
+        if not near_artifact_thr(rec, dist, gate):
+            return False
+        ctx.pose_gate_2d_passed += 1
+        if floor_gate is None or not dist_by_aid:
+            return True
+        foot = floor_gate.project_foot(rec['box'])
+        if foot is None:
+            ctx.pose_gate_floor_failopen += 1
+            return True
+        px, py = foot
+        for aid, d_map in dist_by_aid.items():
+            if not near_artifact_thr(rec, d_map, gate):
+                continue
+            dm = floor_gate.point_to_footprint_dist_m(px, py, floor_footprints.get(aid))
+            if dm is None or dm <= floor_m:
+                return True
+        ctx.pose_gate_floor_skipped += 1
+        return False
+
     def pose(p):
-        _, _, _, dist = ctx.get_scene_snapshot(p.idx)
-        recs = p.tracks if gate is None else [r for r in p.tracks if near_artifact_thr(r, dist, gate)]
+        if hasattr(ctx, 'get_pose_gate_snapshot'):
+            dist, dist_by_aid, floor_footprints = ctx.get_pose_gate_snapshot(p.idx)
+        else:
+            _, _, _, dist = ctx.get_scene_snapshot(p.idx)
+            dist_by_aid, floor_footprints = {}, {}
+        recs = p.tracks if gate is None else [r for r in p.tracks if passes_pose_gate(r, dist, dist_by_aid, floor_footprints)]
         p.n_pose = len(recs)
         if recs:
             M.pose(p.native, recs, ctx.S)
@@ -1106,6 +1168,14 @@ def run_video(exp, key, d, M, vlm, art, mode='parallel', rt=None):
             print(f'!!! stage {name} lỗi:\n{tb[-2000:]}')
         raise RuntimeError(f'{key}: pipeline lỗi ở stage {[n for n, _ in ctx.errors]}')
     finalize_video(ctx)
+    if getattr(ctx, '_floor_gate', None) is not None and getattr(ctx, 'pose_gate_2d_passed', 0) > 0:
+        floor_m = float(ctx.rt.get('pose_gate_floor_m') or 0.0)
+        print(
+            f'  {key}: Map Pose Gate (<= {floor_m:.1f}m) skipped '
+            f'{ctx.pose_gate_floor_skipped}/{ctx.pose_gate_2d_passed} RTMW calls '
+            f'(fail-open {ctx.pose_gate_floor_failopen})',
+            flush=True,
+        )
     return ctx
 
 

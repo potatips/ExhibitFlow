@@ -64,6 +64,8 @@ PIPE_OPTS = {
     "pose_threads": int,
     "queue_size": int,
     "pose_gate_norm_dist": float,
+    "pose_gate_floor_enabled": bool,
+    "pose_gate_floor_m": float,
     "vlm_sync": bool,
     "render_live": bool,
     "multi_parallel": bool,

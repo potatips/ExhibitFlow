@@ -15,8 +15,14 @@ MAX_HEIGHT_M = 8.0
 def room_point(spec, u, v, room):
     """Điểm 3D (m) mà tia qua điểm ảnh (u, v) chạm tường / sàn đầu tiên, None nếu không chạm trong phòng."""
     K, R, t = (np.asarray(spec[k], float) for k in ('K', 'R_world_to_camera', 't_world_to_camera'))
+    uu, vv = float(u), float(v)
+    dist = np.asarray(spec.get('dist') or [], float)
+    if dist.size and dist.any():
+        import cv2
+        pt = cv2.undistortPoints(np.array([[[uu, vv]]], np.float64), K, dist, P=K).reshape(2)
+        uu, vv = float(pt[0]), float(pt[1])
     C = -R.T @ t
-    d = R.T @ np.linalg.solve(K, np.array([u, v, 1.0]))
+    d = R.T @ np.linalg.solve(K, np.array([uu, vv, 1.0]))
     x0, y0, x1, y1 = room
     best = None
     for axis, value in ((0, x0), (0, x1), (1, y0), (1, y1), (2, 0.0)):

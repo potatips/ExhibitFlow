@@ -33,6 +33,8 @@ models:
 
 rt:
   pose_gate_norm_dist: 1.5   # chỉ chạy pose + hand cho người cách hiện vật <= 1.5 x chiều cao người (null = mọi người)
+  pose_gate_floor_enabled: true   # kết hợp khoảng cách sàn (mét) từ calibration + room_bounds tại Pose Gate
+  pose_gate_floor_m: 2.0          # chỉ chạy RTMW khi khoảng cách sàn tới footprint hiện vật <= 2.0 m (fail-open khi thiếu calib/cắt chân)
   seg_ref_default: first     # first = segment 1 lần ở frame đầu ít người nhất | auto = tự tách cảnh (đổi camera) rồi segment mỗi cảnh
 
 # VLM trả "touching" / "holding" / "stealing" thì cảnh báo. Ngưỡng tin cậy tối thiểu (0 = không lọc):

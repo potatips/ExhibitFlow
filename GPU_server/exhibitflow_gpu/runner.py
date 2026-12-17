@@ -107,6 +107,11 @@ def overrides_from_settings(s):
                           drop_frames=bool(s.get('drop_frames', True)),
                           vlm_sync=bool(s.get('vlm_sync', False)),
                           render_live=bool(s.get('render_live', True))))
+    t_map = s.get('tuning') if isinstance(s.get('tuning'), dict) else {}
+    if s.get('pose_gate_floor_enabled') is not None and 'pose_gate_floor_enabled' not in t_map:
+        legacy['rt']['pose_gate_floor_enabled'] = bool(s['pose_gate_floor_enabled'])
+    if s.get('pose_gate_floor_m') is not None and 'pose_gate_floor_m' not in t_map:
+        legacy['rt']['pose_gate_floor_m'] = float(s['pose_gate_floor_m'])
     _deep_merge(ov, legacy)
     if s.get('vlm_min_conf') not in (None, ''):
         ov['vlm_min_conf'] = float(s['vlm_min_conf'])
@@ -802,7 +807,8 @@ class PipelineRunner:
         with st.lock:
             frames, artifacts, scenes = dict(st.timeline), list(st.artifacts), list(st.scene_contours)
             alerts_ui = list(st.alerts)
-        keep = ('pipeline_mode', 'scene_mode', 'max_frames', 'queue_size', 'pose_gate_norm_dist', 'vlm_backend', 'vlm_n_images',
+        keep = ('pipeline_mode', 'scene_mode', 'max_frames', 'queue_size', 'pose_gate_norm_dist',
+                'pose_gate_floor_enabled', 'pose_gate_floor_m', 'vlm_backend', 'vlm_n_images',
                 'vlm_max_side', 'vlm_max_new_tokens', 'map_image', 'vlm_sync', 'tuning')
         info = dict(id=rid, created=time.strftime('%Y-%m-%d %H:%M:%S'),
                     video=dict(name=v.get('name'), path=str(Path(video).resolve()), size_mb=size_mb, fps=v.get('fps'),
@@ -907,6 +913,10 @@ class PipelineRunner:
             eng.on_stage = lambda m: setattr(st, 'phase', m)
             efs.RT['frame_hook'] = self._frame_hook
             efs.RT['alert_hook'] = self._alert_hook
+            if calibration is not None:
+                efs.RT['pose_gate_calibration'] = calibration
+            else:
+                efs.RT.pop('pose_gate_calibration', None)
             if map_thread is not None:
                 st.phase = 'Tạo map 2D'
                 map_thread.join()
@@ -929,6 +939,7 @@ class PipelineRunner:
                 from . import settings as efs
                 efs.RT.pop('frame_hook', None)
                 efs.RT.pop('alert_hook', None)
+                efs.RT.pop('pose_gate_calibration', None)
             except Exception:
                 pass
 

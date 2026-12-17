@@ -45,6 +45,7 @@ from .multi_cam import (  # noqa: F401
     prepare_dataset,
     run_repo,
 )
+from .pose_gate import FloorPoseGate, build_floor_pose_gate  # noqa: F401
 
 
 class FloorplanService:
@@ -101,6 +102,8 @@ class FloorplanService:
 
 __all__ = [
     'FloorplanService',
+    'FloorPoseGate',
+    'build_floor_pose_gate',
     'calibration',
     'single_cam',
     'multi_cam',

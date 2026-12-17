@@ -51,9 +51,20 @@ def setup(args, cam):
             runner.frame_projector = site_events.make_site_frame_projector(
                 mapper, args['wh'], lambda: {int(k): int(v) for k, v in ids['map'].items()}
             )
+        prev_cal = svc.RT.get('pose_gate_calibration')
+        if args.get('spec') and args.get('room_bounds'):
+            svc.RT['pose_gate_calibration'] = dict(
+                spec=args['spec'],
+                room_bounds=args.get('room_bounds'),
+                floor_elevation=args.get('floor_elevation'),
+            )
         try:
             return orig_run_video(*a, **k)
         finally:
+            if prev_cal is None:
+                svc.RT.pop('pose_gate_calibration', None)
+            else:
+                svc.RT['pose_gate_calibration'] = prev_cal
             if runner is not None:
                 runner.frame_projector = None
             try:

@@ -305,6 +305,17 @@ PARAMS: list[Param] = [
 
     # ---- Pose & Làm mượt ----
     _p(
+        'pose_gate_floor_enabled', 'RT.pose_gate_floor_enabled', 'bool', 'pose',
+        'Lọc Pose Gate theo map sàn (calibration)',
+        'Bật: chỉ kích hoạt RTMW khi người VỪA gần hiện vật trên ảnh 2D VỪA cách footprint hiện vật trên map <= ngưỡng mét (tự fallback 2D nếu chưa calibrate).',
+    ),
+    _p(
+        'pose_gate_floor_m', 'RT.pose_gate_floor_m', 'float', 'pose',
+        'Ngưỡng khoảng cách sàn Pose Gate (m)',
+        'Khoảng cách tối đa trên mặt bằng (mét) từ chân người đến footprint hiện vật để kích hoạt RTMW. Giảm → tiết kiệm GPU hơn; Tăng → ưu tiên recall.',
+        min=0.5, max=8.0, step=0.1,
+    ),
+    _p(
         'pose_smooth', 'CFG.pose_smooth', 'bool', 'pose',
         'Làm mượt keypoint pose (One-Euro)',
         'Bật: giảm rung keypoint để chuỗi chạm không bị đứt quãng. Tắt: dùng keypoint thô (không trễ nhưng dễ giật).',

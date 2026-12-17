@@ -112,6 +112,17 @@ def _performance(ctx, vlm_records):
                  prep_mean_s=round(float(np.mean(prep)), 3) if prep else None,
                  generate_mean_s=round(float(np.mean(gen)), 3) if gen else None,
                  queue_wait_mean_s=round(float(np.mean([r['queue_wait_s'] for r in vlm_records])), 3) if vlm_records else None),
+        pose_gate=dict(
+            floor_active=bool(
+                getattr(ctx, '_floor_gate', None) is not None
+                and ctx.rt.get('pose_gate_floor_enabled', True)
+                and float(ctx.rt.get('pose_gate_floor_m') or 0.0) > 0.0
+            ),
+            floor_m=float(ctx.rt.get('pose_gate_floor_m') or 0.0),
+            passed_2d=int(getattr(ctx, 'pose_gate_2d_passed', 0)),
+            floor_skipped=int(getattr(ctx, 'pose_gate_floor_skipped', 0)),
+            floor_failopen=int(getattr(ctx, 'pose_gate_floor_failopen', 0)),
+        ),
         gpu_peak_gb=ctx.gpu_peak_gb)
 
 
@@ -195,7 +206,8 @@ def video_result(ctx, vpath, d, models, vlm_records, load_times):
                    width=int(d['NW']), height=int(d['NH'])),
         summary=dict(n_people_tracks=len({r['id'] for fr in ctx.tracks.values() for r in fr}), n_events=len(events),
                      n_alerts=len(alerts), alerts_by_behavior=dict(labels), n_vlm_tasks=len(tasks),
-                     has_anomaly=bool(alerts)),
+                     has_anomaly=bool(alerts),
+                     pose_gate_floor_skipped=int(getattr(ctx, 'pose_gate_floor_skipped', 0))),
         alerts=alerts, events=events, vlm_tasks=tasks,
         track_summary=summarize_tracks(tasks),
         diagnostics=diagnostics,
