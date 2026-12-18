@@ -1024,7 +1024,24 @@ def reader_loop(ctx, out_q):
 IDLE_PERSON, CONTACT_COLOR, ALARM_COLOR, IDLE_ARTIFACT = (0, 200, 0), (0, 255, 255), (0, 0, 255), (255, 0, 0)
 
 
-def render_live(ctx, p, e2e_ms):
+def _draw_people(img, tracks, alarms_map, contact_set):
+    """Vẽ bbox người, nhãn trạng thái và điểm cổ tay lên khung hình."""
+    for rec in tracks:
+        tid = rec['id']
+        col = ALARM_COLOR if tid in alarms_map else CONTACT_COLOR if tid in contact_set else IDLE_PERSON
+        x1, y1, x2, y2 = map(int, rec['box'])
+        cv2.rectangle(img, (x1, y1), (x2, y2), col, 3 if tid in alarms_map else 2)
+        beh = alarms_map[tid].get('behavior') if tid in alarms_map else None
+        txt = f'ID {tid}' + (f' | {str(beh).upper()}' if beh else '')
+        put_label(img, txt, (x1, y1 - 4), (0, 0, 0), 0.5, fg=col)
+        if rec.get('kp') is not None:
+            for hand in WRIST_IDX:
+                pt, _ = hand_anchor_point(rec, hand)
+                if pt is not None:
+                    cv2.circle(img, (int(pt[0]), int(pt[1])), 4, (0, 0, 255), -1)
+
+
+def render_live(ctx, p, e2e_ms=0.0):
     vis = p.work.copy()
     union, arts_snap, masks_snap, _ = ctx.get_scene_snapshot(p.idx)
     if union.any():
@@ -1038,19 +1055,11 @@ def render_live(ctx, p, e2e_ms):
     alarms = ctx.board.active(p.idx, int(ctx.rt['alarm_show_sec'] * ctx.fps), persist=ctx.rt.get('alarm_persist', True))
     ctx.last_alarm_n = len(ctx.board.alarms)
     contact = {s['track_id'] for s in (p.states or []) if s['state'] == 'CONTACT_LIKE'}
-    for rec in p.tracks or []:
-        tid = rec['id']
-        col = ALARM_COLOR if tid in alarms else CONTACT_COLOR if tid in contact else IDLE_PERSON
-        x1, y1, x2, y2 = map(int, rec['box'])
-        cv2.rectangle(vis, (x1, y1), (x2, y2), col, 3 if tid in alarms else 2)
-        beh = alarms[tid].get('behavior') if tid in alarms else None
-        txt = f'ID {tid}' + (f' | {str(beh).upper()}' if beh else '')
-        put_label(vis, txt, (x1, y1 - 4), (0, 0, 0), 0.5, fg=col)
-        if rec.get('kp') is not None:
-            for hand in WRIST_IDX:
-                pt, _ = hand_anchor_point(rec, hand)
-                if pt is not None:
-                    cv2.circle(vis, (int(pt[0]), int(pt[1])), 4, (0, 0, 255), -1)
+    defer_alarms = bool(ctx.rt.get('render_live_defer_alarms', False))
+    is_redraw = bool(getattr(p, 'redraw', False))
+    tracks = p.tracks or []
+    vis_clean = vis.copy() if (defer_alarms and ctx.rt['render_live'] and not is_redraw) else None
+    _draw_people(vis, tracks, alarms, contact)
     st = ctx.sink_times
     span = st[-1] - st[0] - ctx.pause_overlap(st[0], st[-1]) if len(st) > 1 else 0.0
     live_fps = (len(st) - 1) / span if span > 0 else 0.0
@@ -1062,7 +1071,13 @@ def render_live(ctx, p, e2e_ms):
             pass
     if not ctx.rt['render_live']:
         return
-    vis = vis.copy()                           # dòng thông số chỉ ghi vào video lưu ra file, không vẽ lên frame của dashboard
+    if defer_alarms and is_redraw:
+        return
+    if defer_alarms and vis_clean is not None:
+        _draw_people(vis_clean, tracks, {}, contact)
+        vis = vis_clean
+    else:
+        vis = vis.copy()                       # dòng thông số chỉ ghi vào video lưu ra file, không vẽ lên frame của dashboard
     lines = [f"frame {p.idx}  t={p.idx / ctx.fps:.2f}s  [{ctx.mode}{' realtime' if ctx.rt['realtime'] else ''}]",
              f'pipeline {live_fps:.1f} FPS | e2e {e2e_ms:.0f} ms | dropped {len(ctx.dropped)}',
              f'VLM queue {ctx.vlm.pending()} | alarms {len(ctx.board.alarms)} | flagged {len(ctx.board.flagged)}']

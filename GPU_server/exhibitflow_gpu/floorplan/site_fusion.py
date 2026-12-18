@@ -128,81 +128,224 @@ def fuse(cams, pol=None):
     return fused, info
 
 
-def _raise_window(cams, out, info, o, res, x, src, fps):
-    ev = next((q for q in res.get('events') or [] if q.get('event_id') == x['id']), None)
+_SEVERITY = {'stealing': 3, 'holding': 2, 'touching': 1}
+
+
+def _frame(t, fps):
+    return int(round(float(t) * float(fps)))
+
+
+def _next_event_id(res, tag):
+    ids = [q.get('event_id') for q in (res.get('events') or [])]
+    if all(isinstance(i, int) for i in ids):
+        return (max(ids) + 1) if ids else 0
+    return f'xcam-{tag}-{len(ids)}'
+
+
+def _local_tid_for_gid(tl, id_map, gid, f0, f1):
+    frames = tl.get('frames') or {}
+    counts = {}
+    for fk, v in frames.items():
+        fi = int(fk)
+        if fi < f0 or fi > f1:
+            continue
+        for b in (v or [[]])[0]:
+            tid = int(b[0])
+            mapped = id_map.get(tid) if tid in id_map else id_map.get(str(tid))
+            if mapped == gid:
+                counts[tid] = counts.get(tid, 0) + 1
+    if not counts:
+        return None, 0
+    best = max(counts, key=counts.get)
+    return best, counts[best]
+
+
+def _span_set(item, t0, t1, fps):
+    f0, f1 = _frame(t0, fps), _frame(t1, fps)
+    item['start_time_s'], item['end_time_s'] = t0, t1
+    item['start_frame'], item['end_frame'] = f0, f1
+    return f0, f1
+
+
+def _trim_source_event(res, out, e, u0, u1, fps):
+    ev = next((q for q in res.get('events') or [] if q.get('event_id') == e['id']), None)
     if ev is None:
         return
-    windows = []
-    for c, e in src:
-        a, b = max(x['t0'], e['t0']), min(x['t1'], e['t1'])
-        if b - a <= 0:
-            a, b = max(x['t0'], e['t0'] - PAD_S), min(x['t1'], e['t1'] + PAD_S)
-        windows.append((a, b, c, e))
-    windows.sort(key=lambda w: w[0])
-    a, c, e = windows[0][0], windows[0][2], windows[0][3]
-    b = max(w[1] for w in windows)
-    src_res = cams[c]['res']
-    source = next((q for q in src_res.get('events') or [] if q.get('event_id') == e['id']), {})
-    src_alert = next((q for q in src_res.get('alerts') or [] if q.get('event_id') == e['id']), {})
-    beh, was = source.get('behavior') or 'touching', ev.get('decision')
-
-    def span(item, t0, t1):
-        item['start_time_s'], item['end_time_s'] = t0, t1
-        item['start_frame'], item['end_frame'] = int(t0 * fps), int(t1 * fps)
-
-    before, after = a - x['t0'] > MIN_PIECE_S, x['t1'] - b > MIN_PIECE_S
-    if not before:
-        a = x['t0']
-    if not after:
-        b = x['t1']
     original = copy.deepcopy(ev)
-    ids = [q.get('event_id') for q in res.get('events') or []]
-
-    def new_id(tag):
-        if all(isinstance(i, int) for i in ids):
-            ids.append(max(ids) + 1)
-            return ids[-1]
-        return f'{x["id"]}-{tag}'
-
     at = next(k for k, q in enumerate(res['events']) if q is ev)
     pieces = [ev]
-    if before:
+    note = '[Trimmed to cross-camera overlap]'
+    if u0 - e['t0'] > MIN_PIECE_S:
         head = copy.deepcopy(original)
-        span(head, x['t0'], a)
-        ev['event_id'] = new_id('x')
+        head['event_id'] = _next_event_id(res, f"{e['id']}-h")
+        _span_set(head, e['t0'], u0, fps)
+        head['decision'], head['behavior'], head['alarm_spans'] = CANDIDATE, 'uncertain', []
+        head['vlm_evidence'] = f"{note} {head.get('vlm_evidence') or ''}".strip()
         pieces.insert(0, head)
-    if after:
+    if e['t1'] - u1 > MIN_PIECE_S:
         tail = copy.deepcopy(original)
-        span(tail, b, x['t1'])
-        tail['event_id'] = new_id('y')
+        tail['event_id'] = _next_event_id(res, f"{e['id']}-t")
+        _span_set(tail, u1, e['t1'], fps)
+        tail['decision'], tail['behavior'], tail['alarm_spans'] = CANDIDATE, 'uncertain', []
+        tail['vlm_evidence'] = f"{note} {tail.get('vlm_evidence') or ''}".strip()
         pieces.append(tail)
-    if before or after or 'start_frame' not in ev:
-        span(ev, a, b)
+    f0, f1 = _span_set(ev, u0, u1, fps)
+    ev['alarm_spans'] = [dict(start_frame=f0, end_frame=f1, start_time_s=u0, end_time_s=u1)]
     res['events'][at:at + 1] = pieces
-    ev['decision'], ev['behavior'], ev['vlm_confidence'] = ANOMALY, beh, e['conf']
-    ev['xcam'] = dict(status='propagated', source_cam=c, source_event=e['id'], person=e['gid'], previous=was)
-    ev['vlm_evidence'] = f"[Flagged as anomalous ({beh}) by camera {c}; previously in this camera: {was}] {ev.get('vlm_evidence') or ''}".strip()
-    f0, f1 = int(a * fps), int(b * fps)
-    alert = dict(src_alert, event_id=ev['event_id'], track_id=x['tid'], artifact_id=ev.get('artifact_id'), behavior=beh, confidence=e['conf'],
-                 evidence=ev['vlm_evidence'], task=ev.get('task'), alarm_start_frame=f0, alarm_end_frame=f1,
-                 alarm_start_time_s=a, alarm_end_time_s=b, onset_source='xcam')
+    beh = ev.get('behavior') or 'touching'
+    for al in res.get('alerts') or []:
+        if al.get('event_id') == ev.get('event_id'):
+            al.update(alarm_start_frame=f0, alarm_end_frame=f1, alarm_start_time_s=u0, alarm_end_time_s=u1)
+    out['drop'].append((e['tid'], e['art'], _frame(e['t0'], fps) - 1, _frame(e['t1'], fps) + 1))
+    out['add'].append(dict(tid=e['tid'], behavior=beh, conf=e['conf'], artifact_id=ev.get('artifact_id'),
+                           hand=ev.get('hand'), start=f0, end=f1, evidence=ev.get('vlm_evidence'),
+                           spans=[[f0, f1]]))
+
+
+def _raise_window_exact(cams, out, info, o, res, x, src_cam, src_e, u0, u1, fps):
+    ev = next((q for q in res.get('events') or [] if q.get('event_id') == x['id']), None)
+    if ev is None:
+        return False
+    a, b = max(x['t0'], u0), min(x['t1'], u1)
+    if b <= a:
+        return False
+    src_res = cams[src_cam]['res']
+    source = next((q for q in src_res.get('events') or [] if q.get('event_id') == src_e['id']), {})
+    src_alert = next((q for q in src_res.get('alerts') or [] if q.get('event_id') == src_e['id']), {})
+    beh, was = source.get('behavior') or 'touching', ev.get('decision')
+    original = copy.deepcopy(ev)
+    at = next(k for k, q in enumerate(res['events']) if q is ev)
+    pieces = [ev]
+    if a - x['t0'] > MIN_PIECE_S:
+        head = copy.deepcopy(original)
+        _span_set(head, x['t0'], a, fps)
+        ev['event_id'] = _next_event_id(res, f"{x['id']}-x")
+        pieces.insert(0, head)
+    if x['t1'] - b > MIN_PIECE_S:
+        tail = copy.deepcopy(original)
+        _span_set(tail, b, x['t1'], fps)
+        tail['event_id'] = _next_event_id(res, f"{x['id']}-y")
+        pieces.append(tail)
+    f0, f1 = _span_set(ev, a, b, fps)
+    ev['alarm_spans'] = [dict(start_frame=f0, end_frame=f1, start_time_s=a, end_time_s=b)]
+    res['events'][at:at + 1] = pieces
+    ev['decision'], ev['behavior'], ev['vlm_confidence'] = ANOMALY, beh, src_e['conf']
+    ev['xcam'] = dict(status='propagated', source_cam=src_cam, source_event=src_e['id'], person=src_e['gid'], previous=was)
+    ev['vlm_evidence'] = f"[Flagged as anomalous ({beh}) by camera {src_cam}; previously in this camera: {was}] {ev.get('vlm_evidence') or ''}".strip()
+    alert = dict(src_alert, event_id=ev['event_id'], track_id=x['tid'], artifact_id=ev.get('artifact_id'), behavior=beh,
+                 confidence=src_e['conf'], evidence=ev['vlm_evidence'], task=ev.get('task'),
+                 alarm_start_frame=f0, alarm_end_frame=f1, alarm_start_time_s=a, alarm_end_time_s=b, onset_source='xcam')
     res['alerts'] = [q for q in (res.get('alerts') or []) if q.get('event_id') != ev['event_id']] + [alert]
-    out['add'].append(dict(tid=x['tid'], behavior=beh, conf=e['conf'], artifact_id=ev.get('artifact_id'), hand=ev.get('hand'),
-                           start=f0, end=f1, evidence=ev['vlm_evidence'], spans=[[f0, f1]]))
-    info['propagated'].append(dict(person=e['gid'], source_cam=c, source_event=e['id'], cam=o, event_id=ev['event_id'], was=was, t0=a, t1=b))
+    out['add'].append(dict(tid=x['tid'], behavior=beh, conf=src_e['conf'], artifact_id=ev.get('artifact_id'),
+                           hand=ev.get('hand'), start=f0, end=f1, evidence=ev['vlm_evidence'], spans=[[f0, f1]]))
+    info['propagated'].append(dict(person=src_e['gid'], source_cam=src_cam, source_event=src_e['id'],
+                                   cam=o, event_id=ev['event_id'], was=was, t0=a, t1=b))
+    return True
+
+
+def _add_synthesized_event(cams, out, info, o, res, tid, src_cam, src_e, u0, u1, fps):
+    src_res = cams[src_cam]['res']
+    source = next((q for q in src_res.get('events') or [] if q.get('event_id') == src_e['id']), {})
+    src_alert = next((q for q in src_res.get('alerts') or [] if q.get('event_id') == src_e['id']), {})
+    beh = source.get('behavior') or 'touching'
+    f0, f1 = _frame(u0, fps), _frame(u1, fps)
+    eid = _next_event_id(res, f'{src_cam}-{src_e["id"]}')
+    evid = f"[Flagged as anomalous ({beh}) by camera {src_cam}; previously in this camera: NO_CONTACT]"
+    ev = dict(
+        event_id=eid, track_id=tid, artifact_id=None, hand=None,
+        start_frame=f0, end_frame=f1, start_time_s=u0, end_time_s=u1,
+        decision=ANOMALY, behavior=beh, vlm_confidence=src_e['conf'], vlm_evidence=evid,
+        task=None, alarm_spans=[dict(start_frame=f0, end_frame=f1, start_time_s=u0, end_time_s=u1)],
+        alarm_onset_source='xcam',
+        xcam=dict(status='propagated', source_cam=src_cam, source_event=src_e['id'], person=src_e['gid'], previous='NO_CONTACT'),
+    )
+    res.setdefault('events', []).append(ev)
+    alert = dict(src_alert, event_id=eid, track_id=tid, artifact_id=None, behavior=beh,
+                 confidence=src_e['conf'], evidence=evid, task=None,
+                 alarm_start_frame=f0, alarm_end_frame=f1, alarm_start_time_s=u0, alarm_end_time_s=u1, onset_source='xcam')
+    res.setdefault('alerts', []).append(alert)
+    out['add'].append(dict(tid=tid, behavior=beh, conf=src_e['conf'], artifact_id=None, hand=None,
+                           start=f0, end=f1, evidence=evid, spans=[[f0, f1]]))
+    info['propagated'].append(dict(person=src_e['gid'], source_cam=src_cam, source_event=src_e['id'],
+                                   cam=o, event_id=eid, was='NO_CONTACT', t0=u0, t1=u1))
+
+
+def _cluster_strong(strong):
+    clusters = []
+    for c, e in sorted(strong, key=lambda item: (item[1]['gid'], item[1]['t0'])):
+        placed = False
+        for cl in clusters:
+            if cl[0][1]['gid'] != e['gid']:
+                continue
+            if any(e['t0'] <= ce['t1'] + PAD_S and e['t1'] >= ce['t0'] - PAD_S for _, ce in cl):
+                cl.append((c, e))
+                placed = True
+                break
+        if not placed:
+            clusters.append([(c, e)])
+    return clusters
 
 
 def _propagate(cams, fused, info, evs, fps):
     strong = [(c, e) for c, lst in evs.items() for e in lst if _strong(e) and e['gid'] is not None]
     persons = {e['gid'] for _, e in strong}
-    for o in cams:
-        res = fused[o]['res']
-        for x in evs[o]:
-            if x['decision'] == ANOMALY:
+    raised_keys = set()
+    for cluster in _cluster_strong(strong):
+        gid = cluster[0][1]['gid']
+        g_t0 = min(e['t0'] for _, e in cluster)
+        g_t1 = max(e['t1'] for _, e in cluster)
+        strong_cams = {c for c, _ in cluster}
+
+        def _rep_key(item):
+            c, e = item
+            ev = next((q for q in cams[c]['res'].get('events') or [] if q.get('event_id') == e['id']), {})
+            return (_SEVERITY.get(ev.get('behavior') or 'touching', 0), e['conf'] if e['conf'] is not None else 1.0, -e['t0'])
+
+        src_cam, src_e = max(cluster, key=_rep_key)
+        matched = {}
+        cam_spans = {}
+        for c in strong_cams:
+            cevs = [e for cc, e in cluster if cc == c]
+            matched[c] = cevs
+            cam_spans[c] = (min(e['t0'] for e in cevs), max(e['t1'] for e in cevs))
+        for o in cams:
+            if o in strong_cams:
                 continue
-            src = [(c, e) for c, e in strong if c != o and e['gid'] == x['gid'] and x['t0'] <= e['t1'] + PAD_S and x['t1'] >= e['t0'] - PAD_S]
-            if src:
-                _raise_window(cams, fused[o], info, o, res, x, src, fps[o])
+            hits = [x for x in evs[o] if x['decision'] != ANOMALY and x['gid'] == gid and min(x['t1'], g_t1) > max(x['t0'], g_t0)]
+            if hits:
+                matched[o] = hits
+                cam_spans[o] = (min(x['t0'] for x in hits), max(x['t1'] for x in hits))
+        if len(cam_spans) >= 2:
+            inter_0 = max(s[0] for s in cam_spans.values())
+            inter_1 = min(s[1] for s in cam_spans.values())
+            u0, u1 = (inter_0, inter_1) if inter_1 > inter_0 else (g_t0, g_t1)
+        else:
+            u0, u1 = g_t0, g_t1
+        for o in cams:
+            res = fused[o]['res']
+            if o in strong_cams:
+                for e in matched[o]:
+                    if abs(u0 - e['t0']) > 1e-6 or abs(u1 - e['t1']) > 1e-6:
+                        _trim_source_event(res, fused[o], e, u0, u1, fps[o])
+            elif o in matched:
+                any_raised = False
+                for x in matched[o]:
+                    key = (o, x['id'])
+                    if key in raised_keys:
+                        continue
+                    if _raise_window_exact(cams, fused[o], info, o, res, x, src_cam, src_e, u0, u1, fps[o]):
+                        raised_keys.add(key)
+                        any_raised = True
+                if not any_raised:
+                    f0, f1 = _frame(u0, fps[o]), _frame(u1, fps[o])
+                    tid, cnt = _local_tid_for_gid(cams[o]['tl'], cams[o]['id_map'], gid, f0, f1)
+                    if tid is not None and cnt > 0:
+                        _add_synthesized_event(cams, fused[o], info, o, res, tid, src_cam, src_e, u0, u1, fps[o])
+            else:
+                f0, f1 = _frame(u0, fps[o]), _frame(u1, fps[o])
+                tid, cnt = _local_tid_for_gid(cams[o]['tl'], cams[o]['id_map'], gid, f0, f1)
+                if tid is not None and cnt > 0:
+                    _add_synthesized_event(cams, fused[o], info, o, res, tid, src_cam, src_e, u0, u1, fps[o])
     info['anomaly_persons'] = sorted(persons)
     for c, v in fused.items():
         res = v['res']

@@ -703,7 +703,7 @@ def build_incidents(cam_events, frames, gate_m=2.0, time_gate=2.5, match_m=2.0):
     out = []
     for n, g in enumerate(groups, 1):
         items = g['items']
-        best = max(items, key=lambda q: (q['conf'] or 0, SEVERITY.get(q['behavior'], 0)))
+        best = max(items, key=lambda q: (q['conf'] or 0, SEVERITY.get(q['behavior'], 0), q.get('artifact') is not None))
         beh = max((q['behavior'] for q in items), key=lambda b: SEVERITY.get(b, 0))
         pid, path, bd = None, best['path'], match_m
         for fr in frames:

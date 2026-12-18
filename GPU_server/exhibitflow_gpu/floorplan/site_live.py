@@ -45,6 +45,8 @@ def setup(args, cam):
 
     def run_video(*a, **k):
         svc.RT['render_live'] = True
+        prev_defer = svc.RT.get('render_live_defer_alarms')
+        svc.RT['render_live_defer_alarms'] = bool(args.get('defer_alarms', True))
         runner = getattr(cam, 'runner', None)
         _apply_det_conf(runner, args.get('det_conf'))
         if runner is not None:
@@ -61,6 +63,10 @@ def setup(args, cam):
         try:
             return orig_run_video(*a, **k)
         finally:
+            if prev_defer is None:
+                svc.RT.pop('render_live_defer_alarms', None)
+            else:
+                svc.RT['render_live_defer_alarms'] = prev_defer
             if prev_cal is None:
                 svc.RT.pop('pose_gate_calibration', None)
             else:
@@ -106,15 +112,28 @@ def setup(args, cam):
 
 
 def paint_promoted(live, tl, add, id_map=None, pad_frames=0):
-    """Vẽ lại khung ĐỎ + nhãn "ID n | TOUCHING" lên live.mp4 cho người bị lan truyền từ camera khác."""
+    """Vẽ lại khung ĐỎ + nhãn "ID n | TOUCHING" lên live.mp4 cho người bị cảnh báo."""
     import cv2
+    from exhibitflow_gpu.common import encode_browser_mp4, put_label
+
     live = Path(live)
     if not add or not live.is_file():
         return False
+    sev = {'STEALING': 3, 'HOLDING': 2, 'TOUCHING': 1}
     spans = []
     for a in add:
-        for s, e in a.get('spans') or [[a['start'], a['end']]]:
-            spans.append((int(a['tid']), int(s) - pad_frames, int(e) + pad_frames, str(a.get('behavior') or 'touching').upper()))
+        beh = str(a.get('behavior') or 'touching').upper()
+        raw_spans = a.get('spans')
+        if not raw_spans:
+            if a.get('start') is None or a.get('end') is None:
+                continue
+            raw_spans = [[a['start'], a['end']]]
+        for s, e in raw_spans:
+            s_i, e_i = int(s) - pad_frames, int(e) + pad_frames
+            if e_i >= s_i:
+                spans.append((int(a['tid']), s_i, e_i, beh))
+    if not spans:
+        return False
     frames = tl.get('frames') or {}
     tmp = live.with_name(live.stem + '.fused_tmp.mp4')
     cap = cv2.VideoCapture(str(live))
@@ -129,19 +148,19 @@ def paint_promoted(live, tl, add, id_map=None, pad_frames=0):
             ok, img = cap.read()
             if not ok:
                 break
-            for b in (frames.get(str(n)) or [[]])[0]:
+            frec = frames.get(str(n))
+            if frec is None:
+                frec = frames.get(n)
+            for b in (frec or [[]])[0]:
                 tid = int(b[0])
-                hit = next((s for s in spans if s[0] == tid and s[1] <= n <= s[2]), None)
-                if hit is None:
+                hits = [s for s in spans if s[0] == tid and s[1] <= n <= s[2]]
+                if not hits:
                     continue
+                hit = max(hits, key=lambda s: sev.get(s[3], 0))
                 x1, y1, x2, y2 = int(b[1] * W), int(b[2] * H), int(b[3] * W), int(b[4] * H)
                 cv2.rectangle(img, (x1, y1), (x2, y2), red, 3)
                 gid = (id_map or {}).get(tid, tid)
-                txt = f'ID {gid} | {hit[3]}'
-                (tw, th), _ = cv2.getTextSize(txt, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
-                top = max(0, y1 - th - 8)
-                cv2.rectangle(img, (x1, top), (x1 + tw + 8, top + th + 8), (0, 0, 0), -1)
-                cv2.putText(img, txt, (x1 + 4, top + th + 3), cv2.FONT_HERSHEY_SIMPLEX, 0.5, red, 1, cv2.LINE_AA)
+                put_label(img, f'ID {gid} | {hit[3]}', (x1, y1 - 4), (0, 0, 0), 0.5, fg=red)
             out.write(img)
             n += 1
         out.release()
@@ -150,6 +169,5 @@ def paint_promoted(live, tl, add, id_map=None, pad_frames=0):
     if n == 0:
         tmp.unlink(missing_ok=True)
         return False
-    from exhibitflow_gpu.common import encode_browser_mp4
     encode_browser_mp4(tmp, live)
     return True

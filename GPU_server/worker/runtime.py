@@ -1288,6 +1288,10 @@ class RealRuntime:
                     self.runner.preload()
 
         if not tls:
+            import exhibitflow_gpu.settings as efs
+
+            prev_defer = efs.RT.get("render_live_defer_alarms")
+            efs.RT["render_live_defer_alarms"] = True
             gallery: dict[int, Any] = {}
             try:
                 for k, (cam, path) in enumerate(job["videos"].items()):
@@ -1321,6 +1325,10 @@ class RealRuntime:
                         errors.append(f"{cam}: {type(exc).__name__}: {exc}")
                         job["log"].append(f"[events] {cam} error: {exc}")
             finally:
+                if prev_defer is None:
+                    efs.RT.pop("render_live_defer_alarms", None)
+                else:
+                    efs.RT["render_live_defer_alarms"] = prev_defer
                 self.runner.frame_projector = None
                 job.pop("cur_cam", None)
                 job.pop("cur_fps", None)
@@ -1363,17 +1371,6 @@ class RealRuntime:
                     tls[cam] = site_fusion.add_promoted_alerts(
                         site_fusion.drop_demoted_alerts(tls[cam], v["drop"]), v.get("add")
                     )
-                    lv = (job.get("live") or {}).get(cam)
-                    if v.get("add") and lv:
-                        try:
-                            if site_live.paint_promoted(lv, tls[cam], v["add"], id_maps.get(cam) or {}):
-                                job["log"].append(
-                                    f"[events] {cam}: đã vẽ khung đỏ cho {len(v['add'])} sự kiện lan truyền vào live.mp4"
-                                )
-                        except Exception as exc:  # noqa: BLE001
-                            job["log"].append(
-                                f"[events] {cam}: không vẽ được khung đỏ vào video ({type(exc).__name__}: {exc})"
-                            )
                 n_dem = sum(1 for e in info["events"] if e["status"] == "conflict")
                 job["log"].append(
                     f"[events] đối chiếu chéo camera ({info['policy']}): người bất thường {info.get('anomaly_persons') or []}, "
@@ -1381,6 +1378,20 @@ class RealRuntime:
                 )
         except Exception as exc:  # noqa: BLE001
             job["log"].append(f"[events] đối chiếu chéo lỗi: {type(exc).__name__}: {exc}")
+
+        for cam, tl in tls.items():
+            lv = (job.get("live") or {}).get(cam)
+            final_alerts = tl.get("alerts") or []
+            if final_alerts and lv:
+                try:
+                    if site_live.paint_promoted(lv, tl, final_alerts, id_maps.get(cam) or {}):
+                        job["log"].append(
+                            f"[events] {cam}: đã vẽ đồng bộ khung đỏ cho {len(final_alerts)} cảnh báo vào live.mp4"
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    job["log"].append(
+                        f"[events] {cam}: không vẽ được khung đỏ vào video ({type(exc).__name__}: {exc})"
+                    )
 
         try:
             results, specs = {}, {}

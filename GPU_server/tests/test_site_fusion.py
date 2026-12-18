@@ -85,7 +85,13 @@ def test_person_policy_ignores_weak_anomaly_and_no_overlap():
     assert decisions(sf.fuse(dict(A=a, B=b), 'person')[0], 'B') == ['NORMAL']
     a2 = dict(cam([(0, 2, 1, 3, 'ANOMALY', .99)], [2]), id_map={2: 7})
     b2 = dict(cam([(0, 5, 8, 9, 'NORMAL', 0.0)], [5]), id_map={5: 7})
-    assert decisions(sf.fuse(dict(A=a2, B=b2), 'person')[0], 'B') == ['NORMAL']
+    f2, _ = sf.fuse(dict(A=a2, B=b2), 'person')
+    assert decisions(f2, 'B') == ['NORMAL', 'ANOMALY']
+    assert f2['B']['res']['events'][1]['xcam']['previous'] == 'NO_CONTACT'
+    assert (f2['B']['res']['events'][1]['start_time_s'], f2['B']['res']['events'][1]['end_time_s']) == (1, 3)
+    b3 = dict(cam([(0, 5, 8, 9, 'NORMAL', 0.0)], [5]), id_map={5: 7})
+    b3['tl']['frames'] = {k: v for k, v in b3['tl']['frames'].items() if int(k) >= 75}
+    assert decisions(sf.fuse(dict(A=a2, B=b3), 'person')[0], 'B') == ['NORMAL']
 
 
 def test_default_policy_is_person():
@@ -125,3 +131,146 @@ def test_person_policy_trims_the_end_when_the_touch_is_first():
     got = [(e['decision'], e['start_time_s'], e['end_time_s']) for e in f['A']['res']['events']]
     assert got == [('ANOMALY', 2.0, 4.0), ('CANDIDATE', 4.0, 9.0)], got
     assert len({e['event_id'] for e in f['A']['res']['events']}) == 2
+
+
+def test_person_policy_intersects_both_cameras_and_trims_source():
+    fps30 = 30.0
+    frames = {str(f): [[[3, .1, .1, .2, .2, 0]], []] for f in range(300)}
+    c2_res = dict(
+        events=[
+            dict(event_id=1, track_id=3, artifact_id=26, start_time_s=2.767, end_time_s=4.633,
+                 start_frame=83, end_frame=139, decision='CANDIDATE', behavior='uncertain',
+                 vlm_confidence=None, vlm_evidence='walking', alarm_spans=[]),
+            dict(event_id=2, track_id=3, artifact_id=26, start_time_s=4.633, end_time_s=9.967,
+                 start_frame=139, end_frame=299, decision='ANOMALY', behavior='touching',
+                 vlm_confidence=None, vlm_evidence='pressing',
+                 alarm_spans=[dict(start_frame=139, end_frame=299, start_time_s=4.633, end_time_s=9.967)]),
+        ],
+        alerts=[dict(event_id=2, track_id=3, artifact_id=26, behavior='touching',
+                     alarm_start_frame=139, alarm_end_frame=299, alarm_start_time_s=4.633, alarm_end_time_s=9.967)],
+        summary=dict(n_alerts=1, alerts_by_behavior={'touching': 1}, has_anomaly=True),
+    )
+    c1_res = dict(
+        events=[
+            dict(event_id=2, track_id=3, artifact_id=26, start_time_s=5.467, end_time_s=9.567,
+                 start_frame=164, end_frame=287, decision='NORMAL', behavior='normal',
+                 vlm_confidence=None, vlm_evidence='no contact', alarm_spans=[]),
+        ],
+        alerts=[],
+        summary=dict(n_alerts=0, alerts_by_behavior={}, has_anomaly=False),
+    )
+    c2 = dict(tl=dict(fps=fps30, frames=frames, alerts=[dict(tid=3, artifact_id=26, start=139, end=299)]),
+              res=c2_res, id_map={3: 2})
+    c1 = dict(tl=dict(fps=fps30, frames=frames, alerts=[]), res=c1_res, id_map={3: 2})
+    f, info = sf.fuse(dict(C1=c1, C2=c2), 'person')
+    for cname in ('C1', 'C2'):
+        al = f[cname]['res']['alerts']
+        assert len(al) == 1 and (al[0]['alarm_start_frame'], al[0]['alarm_end_frame']) == (164, 287), (cname, al)
+        anom = [e for e in f[cname]['res']['events'] if e['decision'] == 'ANOMALY']
+        assert len(anom) == 1 and (anom[0]['start_frame'], anom[0]['end_frame']) == (164, 287), (cname, anom)
+        assert anom[0]['alarm_spans'] == [dict(start_frame=164, end_frame=287, start_time_s=5.467, end_time_s=9.567)]
+        tl_new = sf.add_promoted_alerts(sf.drop_demoted_alerts(dict(C1=c1, C2=c2)[cname]['tl'], f[cname]['drop']), f[cname]['add'])
+        assert len(tl_new['alerts']) == 1 and (tl_new['alerts'][0]['start'], tl_new['alerts'][0]['end']) == (164, 287)
+    cand = [e for e in f['C2']['res']['events'] if e['decision'] == 'CANDIDATE']
+    assert any((e['start_time_s'], e['end_time_s']) == (2.767, 4.633) for e in cand)
+    assert info['propagated'][0]['t0'] == 5.467 and info['propagated'][0]['t1'] == 9.567
+
+
+def test_person_policy_no_contact_fallback_paints_both_cameras():
+    c2 = dict(cam([(0, 3, 4.0, 7.0, 'ANOMALY', .9)], [3]), id_map={3: 2})
+    c1 = dict(cam([], [5]), id_map={5: 2})
+    f, info = sf.fuse(dict(C1=c1, C2=c2), 'person')
+    assert decisions(f, 'C1') == ['ANOMALY'] and decisions(f, 'C2') == ['ANOMALY']
+    assert f['C1']['res']['events'][0]['xcam']['previous'] == 'NO_CONTACT'
+    assert (f['C1']['res']['events'][0]['start_time_s'], f['C1']['res']['events'][0]['end_time_s']) == (4.0, 7.0)
+    assert info['propagated'][0]['was'] == 'NO_CONTACT'
+
+
+def test_person_policy_out_of_fov_keeps_source_only():
+    c2 = dict(cam([(0, 3, 4.0, 7.0, 'ANOMALY', .9)], [3]), id_map={3: 2})
+    c1 = dict(cam([], [9]), id_map={9: 8})
+    f, info = sf.fuse(dict(C1=c1, C2=c2), 'person')
+    assert decisions(f, 'C2') == ['ANOMALY'] and decisions(f, 'C1') == []
+    assert f['C1']['res']['alerts'] == [] and info['propagated'] == []
+
+
+def test_paint_promoted_paints_exact_frames_and_cleans_source():
+    import tempfile
+    from pathlib import Path
+    import cv2
+    import numpy as np
+    from exhibitflow_gpu.floorplan import site_live
+
+    with tempfile.TemporaryDirectory() as td:
+        vid = Path(td) / 'live.mp4'
+        W, H = 160, 120
+        wr = cv2.VideoWriter(str(vid), cv2.VideoWriter_fourcc(*'mp4v'), 10.0, (W, H))
+        for _ in range(20):
+            wr.write(np.full((H, W, 3), 80, dtype=np.uint8))
+        wr.release()
+        tl = dict(
+            fps=10.0,
+            frames={str(i): [[[3, 0.25, 0.25, 0.5, 0.75, 0]], []] for i in range(20)},
+        )
+        ok = site_live.paint_promoted(vid, tl, [dict(tid=3, behavior='touching', spans=[[5, 10]])], id_map={3: 2})
+        assert ok is True
+        cap = cv2.VideoCapture(str(vid))
+        red_counts = []
+        while True:
+            ret, img = cap.read()
+            if not ret:
+                break
+            red_counts.append(int(((img[:, :, 2] > 180) & (img[:, :, 1] < 60) & (img[:, :, 0] < 60)).sum()))
+        cap.release()
+        assert len(red_counts) == 20
+        assert all(c > 200 for c in red_counts[5:11]), red_counts
+        assert all(c == 0 for c in red_counts[:5] + red_counts[11:]), red_counts
+
+
+def test_render_live_defer_alarms_skips_red_and_redraw_in_writer():
+    from types import SimpleNamespace
+    import numpy as np
+    import exhibitflow_gpu.engine as eng
+
+    written, hooked = [], []
+
+    class DummyWriter:
+        def write(self, frame):
+            written.append(frame.copy())
+
+    ctx = SimpleNamespace(
+        get_scene_snapshot=lambda idx: (np.zeros((120, 160), dtype=bool), [], {}, None),
+        board=SimpleNamespace(
+            active=lambda idx, hold, persist=True: {2: {'behavior': 'touching'}},
+            alarms=[{'tid': 2}],
+            flagged={2: {'behavior': 'touching'}},
+        ),
+        fps=10.0,
+        last_alarm_n=0,
+        rt={
+            'alarm_show_sec': 3.0,
+            'alarm_persist': True,
+            'render_live_defer_alarms': True,
+            'render_live': True,
+            'realtime': False,
+            'frame_hook': lambda c, pkt, vis, meta: hooked.append(vis.copy()),
+        },
+        sink_times=[0.0, 0.1],
+        pause_overlap=lambda a, b: 0.0,
+        mode='parallel',
+        dropped=[],
+        vlm=SimpleNamespace(pending=lambda: 0),
+        writer=DummyWriter(),
+        live_size=(160, 120),
+        live_prev=None,
+    )
+    pkt1 = SimpleNamespace(idx=0, work=np.full((120, 160, 3), 80, dtype=np.uint8),
+                           tracks=[{'id': 2, 'box': [30, 20, 70, 100]}], states=[], redraw=False)
+    pkt2 = SimpleNamespace(idx=0, work=np.full((120, 160, 3), 80, dtype=np.uint8),
+                           tracks=[{'id': 2, 'box': [30, 20, 70, 100]}], states=[], redraw=True)
+    eng.render_live(ctx, pkt1, 10.0)
+    eng.render_live(ctx, pkt2, 10.0)
+    assert len(hooked) == 2 and len(written) == 1
+    red_hook = int(((hooked[0][:, :, 2] > 180) & (hooked[0][:, :, 1] < 60) & (hooked[0][:, :, 0] < 60)).sum())
+    red_written = int(((written[0][:, :, 2] > 180) & (written[0][:, :, 1] < 60) & (written[0][:, :, 0] < 60)).sum())
+    assert red_hook > 200 and red_written == 0, (red_hook, red_written)
