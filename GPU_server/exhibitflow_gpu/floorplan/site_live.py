@@ -111,7 +111,7 @@ def setup(args, cam):
     eng_mod.put_label = put_label
 
 
-def paint_promoted(live, tl, add, id_map=None, pad_frames=0):
+def paint_promoted(live, tl, add, id_map=None, pad_frames=0, persist=True):
     """Vẽ lại khung ĐỎ + nhãn "ID n | TOUCHING" lên live.mp4 cho người bị cảnh báo."""
     import cv2
     from exhibitflow_gpu.common import encode_browser_mp4, put_label
@@ -120,6 +120,8 @@ def paint_promoted(live, tl, add, id_map=None, pad_frames=0):
     if not add or not live.is_file():
         return False
     sev = {'STEALING': 3, 'HOLDING': 2, 'TOUCHING': 1}
+    id_lookup = {int(k): int(v) for k, v in (id_map or {}).items()}
+    person_key = lambda t: ('g', id_lookup[int(t)]) if int(t) in id_lookup else ('t', int(t))
     spans = []
     for a in add:
         beh = str(a.get('behavior') or 'touching').upper()
@@ -128,10 +130,11 @@ def paint_promoted(live, tl, add, id_map=None, pad_frames=0):
             if a.get('start') is None or a.get('end') is None:
                 continue
             raw_spans = [[a['start'], a['end']]]
+        pkey = person_key(a['tid'])
         for s, e in raw_spans:
             s_i, e_i = int(s) - pad_frames, int(e) + pad_frames
             if e_i >= s_i:
-                spans.append((int(a['tid']), s_i, e_i, beh))
+                spans.append((pkey, s_i, e_i, beh))
     if not spans:
         return False
     frames = tl.get('frames') or {}
@@ -153,13 +156,17 @@ def paint_promoted(live, tl, add, id_map=None, pad_frames=0):
                 frec = frames.get(n)
             for b in (frec or [[]])[0]:
                 tid = int(b[0])
-                hits = [s for s in spans if s[0] == tid and s[1] <= n <= s[2]]
+                pkey = person_key(tid)
+                if persist:
+                    hits = [s for s in spans if s[0] == pkey and s[1] <= n]
+                else:
+                    hits = [s for s in spans if s[0] == pkey and s[1] <= n <= s[2]]
                 if not hits:
                     continue
                 hit = max(hits, key=lambda s: sev.get(s[3], 0))
                 x1, y1, x2, y2 = int(b[1] * W), int(b[2] * H), int(b[3] * W), int(b[4] * H)
                 cv2.rectangle(img, (x1, y1), (x2, y2), red, 3)
-                gid = (id_map or {}).get(tid, tid)
+                gid = id_lookup.get(tid, tid)
                 put_label(img, f'ID {gid} | {hit[3]}', (x1, y1 - 4), (0, 0, 0), 0.5, fg=red)
             out.write(img)
             n += 1

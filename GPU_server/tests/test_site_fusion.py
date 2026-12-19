@@ -212,7 +212,7 @@ def test_paint_promoted_paints_exact_frames_and_cleans_source():
             fps=10.0,
             frames={str(i): [[[3, 0.25, 0.25, 0.5, 0.75, 0]], []] for i in range(20)},
         )
-        ok = site_live.paint_promoted(vid, tl, [dict(tid=3, behavior='touching', spans=[[5, 10]])], id_map={3: 2})
+        ok = site_live.paint_promoted(vid, tl, [dict(tid=3, behavior='touching', spans=[[5, 10]])], id_map={3: 2}, persist=False)
         assert ok is True
         cap = cv2.VideoCapture(str(vid))
         red_counts = []
@@ -225,6 +225,59 @@ def test_paint_promoted_paints_exact_frames_and_cleans_source():
         assert len(red_counts) == 20
         assert all(c > 200 for c in red_counts[5:11]), red_counts
         assert all(c == 0 for c in red_counts[:5] + red_counts[11:]), red_counts
+
+
+def test_paint_promoted_persists_red_box_and_highest_severity_across_id_switch():
+    import tempfile
+    from pathlib import Path
+    import cv2
+    import numpy as np
+    import exhibitflow_gpu.common as common_mod
+    from exhibitflow_gpu.floorplan import site_live
+
+    with tempfile.TemporaryDirectory() as td:
+        vid = Path(td) / 'live.mp4'
+        W, H = 160, 120
+        wr = cv2.VideoWriter(str(vid), cv2.VideoWriter_fourcc(*'mp4v'), 10.0, (W, H))
+        for _ in range(20):
+            wr.write(np.full((H, W, 3), 80, dtype=np.uint8))
+        wr.release()
+        # Local track switches from tid=3 (frames 0..11) to tid=9 (frames 12..19), both mapped to gid=2
+        frames = {
+            str(i): ([[[3, 0.25, 0.25, 0.5, 0.75, 0]], []] if i < 12 else [[[9, 0.25, 0.25, 0.5, 0.75, 0]], []])
+            for i in range(20)
+        }
+        tl = dict(fps=10.0, frames=frames)
+        labels = []
+        orig_put_label = common_mod.put_label
+        common_mod.put_label = lambda img, text, *a, **k: (labels.append(text), orig_put_label(img, text, *a, **k))[1]
+        try:
+            ok = site_live.paint_promoted(
+                vid,
+                tl,
+                [
+                    dict(tid=3, behavior='stealing', spans=[[5, 8]]),
+                    dict(tid=3, behavior='touching', spans=[[9, 14]]),
+                ],
+                id_map={3: 2, 9: 2},
+            )
+        finally:
+            common_mod.put_label = orig_put_label
+
+        assert ok is True
+        cap = cv2.VideoCapture(str(vid))
+        red_counts = []
+        while True:
+            ret, img = cap.read()
+            if not ret:
+                break
+            red_counts.append(int(((img[:, :, 2] > 180) & (img[:, :, 1] < 60) & (img[:, :, 0] < 60)).sum()))
+        cap.release()
+        assert len(red_counts) == 20
+        assert all(c == 0 for c in red_counts[:5]), red_counts
+        assert all(c > 200 for c in red_counts[5:]), red_counts
+        assert len(labels) == 15
+        assert all(lbl == 'ID 2 | STEALING' for lbl in labels), labels
 
 
 def test_render_live_defer_alarms_skips_red_and_redraw_in_writer():
