@@ -617,10 +617,10 @@ def _select_peak_samples(ctx, g, ws, we, n_seq=5):
     if f_post < f_pre:
         f_pre, f_post = ws, we
 
-    if c1 > c0:
-        targets = [int(round(v)) for v in np.linspace(f_pre, f_post, n_seq).tolist()]
-    else:
-        targets = [int(round(v)) for v in np.linspace(f_pre, f_post, n_seq).tolist()]
+    targets = [int(round(v)) for v in np.linspace(f_pre, f_post, n_seq).tolist()]
+    if c0 < peak < c1 and (c1 - c0) >= 4 and len(targets) >= 3:
+        best_i = min(range(1, len(targets) - 1), key=lambda i: abs(targets[i] - peak))
+        targets[best_i] = peak
 
     art_by_id = getattr(ctx, 'artifact_by_id', None) or {}
     art_boxes = [art_by_id[a]['box'] for a in (g.get('artifact_ids') or ()) if a in art_by_id and art_by_id[a].get('box') is not None]
@@ -641,8 +641,6 @@ def _select_peak_samples(ctx, g, ws, we, n_seq=5):
         picked.add(best)
         return best
 
-    if c0 < peak < c1 and (c1 - c0) >= 4:
-        _pick_nearest(peak, avail, prefer_unocc=True)
     for t in targets:
         if len(picked) >= n_seq:
             break
@@ -2300,18 +2298,22 @@ class OnlineInteraction:
             g['vlm_status'] = 'skipped_max_tasks'
             self._reject(g['start'], g['tid'], 'skipped_max_tasks')
             return
-        if not self.ctx.rt.get('vlm_enabled', True):
+        vlm_disabled = not (getattr(self.ctx, 'rt', None) or {}).get('vlm_enabled', True)
+        vlm_is_null = bool(getattr(getattr(self.ctx, 'vlm', None), 'is_null', False))
+        if vlm_disabled:
             g['vlm_status'] = 'skipped_vlm_disabled'
             self._reject(g['start'], tid, 'vlm_disabled')
-            return
-        task = prepare_task_for_vlm(self.ctx, g, async_export=bool(getattr(self.ctx.vlm, 'async_export', False)))
+        async_exp = False if (vlm_disabled or vlm_is_null) else bool(getattr(self.ctx.vlm, 'async_export', False))
+        task = prepare_task_for_vlm(self.ctx, g, async_export=async_exp)
         if is_missing and len(aids) == 1 and aids[0] in self._pending_missing_aids:
             self._pending_missing_aids[aids[0]].add(task['task_id'])
         g['t_emit'] = task['t_emit']
         g['emit_frame'] = self.ctx.last_frame
-        self.ctx.vlm.submit(task, self.ctx.on_vlm_result)
-        if bool(getattr(getattr(self.ctx, 'vlm', None), 'is_null', False)) and hasattr(self.ctx, 'export_null_vlm_clip'):
-            self.ctx.export_null_vlm_clip(task)
+        if vlm_disabled or vlm_is_null:
+            if hasattr(self.ctx, 'export_null_vlm_clip'):
+                self.ctx.export_null_vlm_clip(task)
+        else:
+            self.ctx.vlm.submit(task, self.ctx.on_vlm_result)
 
     def flush(self, last_idx):
         if last_idx is None or last_idx < 0:

@@ -1621,6 +1621,7 @@ select.txt {
   border-bottom: 1px solid var(--line);
   border-left: 3px solid var(--c);
   background: var(--panel);
+  cursor: pointer;
   transition: background 0.14s ease;
 }
 

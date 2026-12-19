@@ -666,35 +666,64 @@ class VideoRun:
     def _submit_clip_job(self, fn):
         from concurrent.futures import ThreadPoolExecutor
 
-        with self.pending_clips_lock:
-            if self._clip_exec is None:
+        lock = getattr(self, 'pending_clips_lock', None)
+        if lock is not None:
+            with lock:
+                if getattr(self, '_clip_exec', None) is None:
+                    self._clip_exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix='clip-export')
+                exec_pool = self._clip_exec
+        else:
+            if getattr(self, '_clip_exec', None) is None:
                 self._clip_exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix='clip-export')
             exec_pool = self._clip_exec
         exec_pool.submit(fn)
+
+    def _emit_candidate_alert(self, task, rec, behavior, conf, clip_snap=None):
+        """Export clip.mp4 and notify alert_hook for CANDIDATE (Needs review) without adding a live red board alarm."""
+        hook = (self.rt or {}).get('alert_hook')
+        if clip_snap is None and hook is None:
+            return
+
+        hook_snap = None
+        if hook is not None:
+            snap_fn = getattr(getattr(hook, '__self__', None), 'snapshot_alert_frame', None)
+            if callable(snap_fn):
+                try:
+                    hook_snap = snap_fn()
+                except Exception:
+                    hook_snap = None
+        task_copy = dict(task)
+        if hook_snap is not None:
+            task_copy['_alert_frame_snap'] = hook_snap
+        rec_copy = dict(rec or {})
+        rec_copy['decision'] = 'CANDIDATE'
+        beh = behavior or 'uncertain'
+
+        def _work():
+            if clip_snap is not None:
+                try:
+                    self._export_alert_clip(clip_snap, 'CANDIDATE', beh)
+                except Exception:
+                    pass
+            if hook is not None:
+                try:
+                    hook(self, task_copy, rec_copy, beh, conf)
+                except Exception:
+                    pass
+
+        self._submit_clip_job(_work)
 
     def export_null_vlm_clip(self, task):
         """Export alert clip asynchronously when VLM is disabled (tracking / tracking_seg modes)."""
         with self.pending_clips_lock:
             clip_snap = self.pending_clips.pop(task['task_id'], None)
-        if clip_snap is None:
-            return
-
-        def _work():
-            if self.stop.is_set():
-                return
-            try:
-                self._export_alert_clip(clip_snap, 'CANDIDATE', 'uncertain')
-            except Exception:
-                pass
-            hook = self.rt.get('alert_hook')
-            if hook is not None:
-                try:
-                    hook(self, task, {'parsed': {}, 'decision': 'CANDIDATE', 't_done': time.perf_counter()},
-                         'uncertain', None)
-                except Exception:
-                    pass
-
-        self._submit_clip_job(_work)
+        self._emit_candidate_alert(
+            task,
+            {'parsed': {}, 'decision': 'CANDIDATE', 't_done': time.perf_counter()},
+            'uncertain',
+            None,
+            clip_snap=clip_snap,
+        )
 
     def drain_clips(self):
         with self.pending_clips_lock:
@@ -742,7 +771,7 @@ class VideoRun:
 
         self._submit_clip_job(_work)
 
-    def _flush_pending_still_alarms(self, cur_frame):
+    def _flush_pending_still_alarms(self, cur_frame, force_expire=False):
         """Kiểm tra lại các cảnh báo touching tạm giữ bởi still_gate khi event tiếp tục kéo dài trên luồng live."""
         lock = getattr(self, '_pending_still_lock', None)
         pending = getattr(self, '_pending_still_alarms', None)
@@ -757,7 +786,7 @@ class VideoRun:
                     return
                 items = list(pending)
                 pending.clear()
-        keep, to_activate = [], []
+        keep, to_activate, expired = [], [], []
         for item in items:
             g = item['g']
             a1_limit = item['expire_frame']
@@ -768,8 +797,10 @@ class VideoRun:
             if res is not None and res != -1:
                 item['rec']['decision'] = 'ANOMALY'
                 to_activate.append(item)
-            elif int(cur_frame) < a1_limit:
+            elif not force_expire and int(cur_frame) < a1_limit:
                 keep.append(item)
+            else:
+                expired.append(item)
         if keep:
             if lock is None:
                 pending.extend(keep)
@@ -779,12 +810,18 @@ class VideoRun:
         for item in to_activate:
             self._activate_vlm_alarm(item['task'], item['rec'], item['behavior'], item['conf'], item['g'],
                                      shown_from=cur_frame, clip_snap=item.get('clip_snap'))
+        for item in expired:
+            item['rec']['decision'] = 'CANDIDATE'
+            self._emit_candidate_alert(item['task'], item['rec'], 'uncertain', item['conf'],
+                                       clip_snap=item.get('clip_snap'))
 
     # ---- callback từ VLMWorker (thread VLM) ----
     def on_vlm_result(self, task, rec):
         if not self.rt.get('vlm_enabled', True):
             with self.pending_clips_lock:
-                self.pending_clips.pop(task['task_id'], None)
+                clip_snap = self.pending_clips.pop(task['task_id'], None)
+            rec['decision'] = 'CANDIDATE'
+            self._emit_candidate_alert(task, rec, 'uncertain', None, clip_snap=clip_snap)
             return
         decision, behavior, conf = decide(rec)
         if hasattr(self.inter, 'on_vlm_decision'):
@@ -826,13 +863,13 @@ class VideoRun:
                 )
                 with lock:
                     self._pending_still_alarms.append(item)
-            elif clip_snap is not None:
-                self._submit_clip_job(lambda cs=clip_snap: self._export_alert_clip(cs, 'CANDIDATE', 'uncertain'))
+            else:
+                self._emit_candidate_alert(task, rec, 'uncertain', conf, clip_snap=clip_snap)
             return
         if decision == 'ANOMALY':
             self._activate_vlm_alarm(task, rec, behavior, conf, g, clip_snap=clip_snap)
-        elif decision == 'CANDIDATE' and clip_snap is not None:
-            self._submit_clip_job(lambda cs=clip_snap, d=decision, b=behavior: self._export_alert_clip(cs, d, b))
+        elif decision == 'CANDIDATE':
+            self._emit_candidate_alert(task, rec, behavior or 'uncertain', conf, clip_snap=clip_snap)
 
 
 def _stage_fns(ctx):
@@ -1173,6 +1210,7 @@ def run_video(exp, key, d, M, vlm, art, mode='parallel', rt=None):
     ctx.wall_with_vlm_s = ctx.t_all_done - t0
     ctx.stage_busy = {st.sname: st.busy_s for st in stages}
     ctx.gpu_peak_gb = {f'cuda:{i}': peak_mem_gb(i) for i in range(settings.N_GPU)}
+    ctx._flush_pending_still_alarms(ctx.last_frame, force_expire=True)
     ctx.drain_clips()
     if ctx.writer is not None:
         if hasattr(ctx.writer, 'close'):

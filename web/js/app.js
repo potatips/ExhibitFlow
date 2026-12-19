@@ -1241,21 +1241,24 @@ async function runLive(src){
   const alertMap=new Map();
   savedAlerts.forEach(a=>{if(a.event_id!=null)alertMap.set(String(a.event_id),a)});
 
-  const imgs={};
+  const imgs={},clips={};
   await Promise.all((res.events||[]).filter(e=>e.task||alertMap.has(String(e.event_id))).map(async e=>{
     const a=alertMap.get(String(e.event_id));
     if(a&&a.img_url)imgs[e.event_id]=await API.mediaUrl(a.img_url);
     else if(e.task)imgs[e.event_id]=await API.blob(id,`files/${key}/vlm_inputs/${e.task}/sheet.jpg`);
+    if(a&&a.clip_url)clips[e.event_id]=a.clip_url;
+    else if(e.task&&(e.decision==='ANOMALY'||e.decision==='CANDIDATE'))clips[e.event_id]=`/api/jobs/${id}/alerts/${encodeURIComponent(e.task)}/clip`;
   }));
 
   const videoURL=await resolveJobVideoURL(id);
   S.progress=100;
   await pollMap(id,()=>true,true);
-  const dataObj=fromResult(res,e=>imgs[e.event_id]);
+  const dataObj=fromResult(res,e=>imgs[e.event_id],e=>clips[e.event_id]||null);
   await Promise.all((dataObj.events||[]).map(async e=>{
     const a=alertMap.get(String(e.id));
     if(a&&a.review)e.review=a.review;
     if(a&&a.img_url&&!imgs[e.id])e.img=await API.mediaUrl(a.img_url);
+    if(a&&a.clip_url)e.clipUrl=a.clip_url;
   }));
 
   loadData(dataObj,videoURL,{liveVideo:true,name:S.file?S.file.name:(src.split(/[\/]/).pop()||undefined)});
@@ -2754,6 +2757,11 @@ async function openAlertClipModal(ev){
   if(oldU&&oldU.startsWith('blob:'))URL.revokeObjectURL(oldU);
   modal.hidden=false;
 
+  if(ev.provisional&&!ev.clipUrl&&!ev.task){
+    msg.textContent='Clip is being recorded — wait a moment for analysis to finish.';
+    return;
+  }
+
   const ref=ev.task||(ev.seq!=null?ev.seq:ev.id);
   const rawPath=ev.clipUrl||((S.jobId&&ref!=null)?`/api/jobs/${S.jobId}/alerts/${encodeURIComponent(ref)}/clip`:null);
   if(!rawPath){
@@ -2838,6 +2846,24 @@ $('#alerts').onclick=async e=>{
         }
       }
     }
+    return;
+  }
+  const sk=e.target.closest('[data-seek]')||(!e.target.closest('button,a')?e.target.closest('.al'):null);
+  if(sk){
+    const alEl=sk.closest('.al');
+    const ev=alEl&&DATA&&DATA.events?DATA.events.find(x=>String(x.id)===String(alEl.dataset.id)):null;
+    const isSite=(typeof SITEDATA!=='undefined'&&SITEDATA);
+    const hasBackendClip=!!(ev&&!isSite&&(ev.clipUrl||(API.isReady()&&S.jobId&&(ev.task||ev.seq!=null||ev.id!=null))));
+    if(ev&&(hasBackendClip||S.mode==='rt'||LIVE||(DATA&&DATA.isRealtime)||!S.videoURL)){
+      openAlertClipModal(ev);
+      return;
+    }
+    const t0=ev?eventStart(ev):+sk.dataset.seek;
+    if(Number.isFinite(t0))seek(t0);
+    const stage=$('.stage-wrap')||$('#vid');
+    if(stage&&typeof stage.scrollIntoView==='function')stage.scrollIntoView({behavior:'smooth',block:'center'});
+    if(S.videoURL&&!S.playing)setPlaying(true);
+    return;
   }
 };
 

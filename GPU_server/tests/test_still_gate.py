@@ -192,3 +192,129 @@ def test_online_still_gate_activates_pending_alarm_when_visitor_keeps_standing()
     assert len(vr.board.alarms) == 1
     assert vr.board.alarms[0]['behavior'] == 'touching'
     assert vr._pending_still_alarms == []
+
+
+def test_expired_pending_still_alarm_emits_candidate_clip_and_hook():
+    import threading
+    from types import SimpleNamespace
+    from exhibitflow_gpu.engine import VideoRun
+
+    hook_calls = []
+    exported = []
+
+    vr = VideoRun.__new__(VideoRun)
+    vr.fps = FPS
+    vr.last_frame = 24
+    vr.tracks = {f: [{'id': 3, 'box': [x - 20.0, 100.0, x + 20.0, 200.0]}] for f, x in enumerate(WALK_THEN_STAND[:25])}
+    vr.pending_clips = {'t1': {'gdir': '/tmp/unused', 'frames': []}}
+    vr.pending_clips_lock = threading.Lock()
+    vr._clip_exec = None
+    vr._pending_still_alarms = []
+    vr._pending_still_lock = threading.Lock()
+    vr.board = SimpleNamespace(add=lambda _item: None)
+    vr.rt = {'alert_hook': lambda _vr, task, rec, beh, conf: hook_calls.append((task['task_id'], rec['decision'], beh, conf))}
+    vr._export_alert_clip = lambda snap, dec, beh: exported.append((dec, beh))
+    vr.inter = SimpleNamespace(
+        tasks=[{
+            'task_id': 't1',
+            'tid': 3,
+            'artifact_ids': [1],
+            'window': [5, 24],
+            'samples': [10, 15, 20],
+            'events': [{'start_frame': 5, 'end_frame': 24, 'contact_frames': [10, 15, 20]}],
+        }]
+    )
+
+    task = {'task_id': 't1', 'tid': 3, 'segment': 'seg_000'}
+    rec = {'status': 'ok', 'label': 'touching', 'parsed': {'label': 'touching', 'confidence': 0.9, 'contact_frames': [1, 2]}, 't_done': 1.0}
+    VideoRun.on_vlm_result(vr, task, rec)
+    assert len(vr._pending_still_alarms) == 1
+    VideoRun._flush_pending_still_alarms(vr, 24, force_expire=True)
+    VideoRun.drain_clips(vr)
+    assert vr._pending_still_alarms == []
+    assert exported == [('CANDIDATE', 'uncertain')]
+    assert hook_calls == [('t1', 'CANDIDATE', 'uncertain', 0.9)]
+
+
+def test_select_peak_samples_preserves_f_post_when_peak_interior():
+    import numpy as np
+    from types import SimpleNamespace
+    import exhibitflow_gpu.interaction as ei
+
+    frame = np.zeros((180, 320, 3), dtype=np.uint8)
+    store = SimpleNamespace(oldest=lambda: 0, get=lambda f: frame if 67 <= f <= 120 else None)
+    ctx = SimpleNamespace(Sst=1.0, fps=24.0, store=store, tracks={}, artifact_by_id={})
+    g = {
+        'tid': 6,
+        'artifact_ids': [19],
+        'start': 91,
+        'end': 120,
+        'peak': 107,
+        'window': [67, 120],
+        'events': [{'contact_frames': list(range(91, 121))}],
+    }
+    samples = ei._select_peak_samples(ctx, g, 67, 120, n_seq=5)
+    assert len(samples) == 5
+    assert 107 in samples
+    assert samples[-1] == 120
+
+
+def test_vlm_disabled_still_exports_null_vlm_clip_and_prompt_validates():
+    import numpy as np
+    from types import SimpleNamespace
+    import exhibitflow_gpu.interaction as ei
+    from exhibitflow_gpu import runner as er, settings as es, vlm as evlm
+
+    exported_tasks = []
+    frame = np.zeros((180, 320, 3), dtype=np.uint8)
+    ctx = SimpleNamespace(
+        exp='exp',
+        key='cam1',
+        dir=SimpleNamespace(__truediv__=lambda self, other: self),
+        fps=24.0,
+        Sst=1.0,
+        last_frame=30,
+        rt={'vlm_enabled': False, 'export_alert_clips': True},
+        store=SimpleNamespace(oldest=lambda: 0, get=lambda f: frame if 0 <= f <= 30 else None),
+        tracks={f: [{'id': 1, 'box': [50.0, 20.0, 120.0, 160.0]}] for f in range(31)},
+        artifact_by_id={1: {'id': 1, 'box': [125.0, 40.0, 160.0, 140.0]}},
+        art=SimpleNamespace(contours={1: []}),
+        vlm=SimpleNamespace(is_null=False, async_export=False, spec={}, submit=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError('should not submit to VLM'))),
+        export_null_vlm_clip=lambda task: exported_tasks.append(task),
+        on_vlm_result=lambda *_a, **_kw: None,
+        pending_clips={},
+    )
+    inter = ei.OnlineInteraction(ctx)
+    g = {
+        'tid': 1,
+        'artifact_ids': [1],
+        'start': 10,
+        'end': 25,
+        'peak': 18,
+        'window': [5, 30],
+        'events': [{'eid': 0, 'start_frame': 10, 'end_frame': 25, 'contact_frames': [15, 18, 20]}],
+        'missing': False,
+    }
+    # Stub prepare_task_for_vlm so no disk write is needed
+    orig_prep = ei.prepare_task_for_vlm
+    try:
+        ei.prepare_task_for_vlm = lambda _ctx, grp, async_export=False: {
+            'task_id': f"exp/cam1/{grp['name']}",
+            'segment': grp['name'],
+            'tid': grp['tid'],
+            'artifact_ids': list(grp['artifact_ids']),
+            't_emit': 1.0,
+        }
+        inter._submit(g)
+    finally:
+        ei.prepare_task_for_vlm = orig_prep
+
+    assert g['vlm_status'] == 'skipped_vlm_disabled'
+    assert len(exported_tasks) == 1
+
+    # Prompt template validation and hoisted split
+    tmpl = er.validate_prompt(es.PROMPT_TEMPLATE)
+    rendered = tmpl.format(n=6, dt=0.23, tid=6, before_note='Image 1 is BEFORE.\n')
+    new_prompt, new_sys = evlm._split_hoisted_prompt(rendered, es.SYSTEM_PROMPT, missing=False)
+    assert 'Important rules:' in new_sys
+    assert 'Answer JSON only' in new_prompt

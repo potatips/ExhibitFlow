@@ -758,7 +758,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/jobs/{job_id}/live/events", dependencies=hdr_auth)
     async def live_events(job_id: str, after: int = 0) -> dict[str, Any]:
         job = _get_job_or_404(job_id)
-        if job.get("status") == "running":
+        if job.get("status") in ("running", "syncing"):
             res = await gpu.live_events(job_id, after=after)
             if res is not None:
                 return res
@@ -915,7 +915,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return cache_key
 
         src_key = None
-        for cand_vid in (f"jobs/{job_id}/live.mp4", job.get("upload_key")):
+        for cand_vid in (
+            f"jobs/{job_id}/live.mp4",
+            f"jobs/{job_id}/raw.mp4",
+            f"jobs/{job_id}/raw_live.mp4",
+            job.get("upload_key"),
+        ):
             if cand_vid and artifacts.exists(cand_vid):
                 src_key = cand_vid
                 break
@@ -999,10 +1004,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 None,
             )
             if matched is None and alert_ref.isdigit():
-                anoms = [a for a in alerts_list if str(a.get("decision") or "").upper() == "ANOMALY"]
                 idx_1 = int(alert_ref) - 1
-                if 0 <= idx_1 < len(anoms):
-                    matched = anoms[idx_1]
+                review_alerts = [
+                    a
+                    for a in alerts_list
+                    if str(a.get("decision") or "").upper() in ("ANOMALY", "CANDIDATE")
+                ]
+                if 0 <= idx_1 < len(review_alerts):
+                    matched = review_alerts[idx_1]
+                else:
+                    anoms = [a for a in alerts_list if str(a.get("decision") or "").upper() == "ANOMALY"]
+                    if 0 <= idx_1 < len(anoms):
+                        matched = anoms[idx_1]
+                    elif 0 <= idx_1 < len(alerts_list):
+                        matched = alerts_list[idx_1]
             if matched:
                 task_name = matched.get("task")
                 if task_name and key:
@@ -1032,7 +1047,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     )
             raise HTTPException(404, f"Không tìm thấy {filename} cho cảnh báo này")
 
-        if job.get("status") == "running":
+        if job.get("status") in ("running", "syncing"):
             raw = await (
                 gpu.alert_clip(job_id, alert_ref)
                 if filename == "clip.mp4"
@@ -1525,7 +1540,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 return _serve_artifact(upload_key, media_type="video/mp4")
             raise HTTPException(404, "Không có video kết quả")
 
-        if job.get("status") == "running":
+        if job.get("status") in ("running", "syncing"):
             raw = await gpu.fetch_artifact_bytes(job_id, "live.mp4")
             if raw is not None:
                 return Response(raw, media_type="video/mp4")
@@ -1547,7 +1562,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     headers={"Cache-Control": "no-store"},
                 )
             raise HTTPException(404, "Không có ảnh map")
-        if job.get("status") == "running":
+        if job.get("status") in ("running", "syncing"):
             png = await gpu.live_map(job_id)
             if png:
                 return Response(
@@ -1564,7 +1579,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if not full and isinstance(data, dict) and "frames" in data:
                 data = {k: v for k, v in data.items() if k != "frames"}
             return data
-        if job.get("status") == "running":
+        if job.get("status") in ("running", "syncing"):
             live_md = await gpu.live_map_data(job_id, full=full)
             if live_md is not None:
                 return live_md
@@ -1593,7 +1608,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 return _serve_artifact(cand2)
             raise HTTPException(404, "Không tìm thấy file")
 
-        if job.get("status") == "running":
+        if job.get("status") in ("running", "syncing"):
             raw = await gpu.fetch_artifact_bytes(job_id, f"files/{rel}")
             if raw is None:
                 raw = await gpu.fetch_artifact_bytes(job_id, rel)

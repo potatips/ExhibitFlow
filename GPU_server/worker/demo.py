@@ -701,7 +701,7 @@ class DemoRuntime:
                             (tdir / "sheet.jpg").write_bytes(
                                 _render_evidence_sheet_jpeg(tname, ev["behavior"], ev["track"], art_id)
                             )
-                            if ev["decision"] == "ANOMALY":
+                            if ev["decision"] in ("ANOMALY", "CANDIDATE"):
                                 (tdir / "clip.mp4").write_bytes(minimal_mp4_bytes())
                         job["events"].append(ev)
                         job["log"].append(f"[demo] event #{ev['seq']}: {ev['decision']} {ev['behavior']}")
@@ -740,7 +740,7 @@ class DemoRuntime:
                         "behavior": "touching",
                         "vlm_confidence": 0.62,
                         "vlm_evidence": "Hand entered contact zone near Bronze Statue",
-                        "task": None,
+                        "task": "t000",
                         "alarm_spans": [],
                         "alarm_onset_source": None,
                     }
@@ -748,6 +748,11 @@ class DemoRuntime:
                 if vlm_enabled
                 else []
             )
+            if vlm_enabled:
+                t000_dir = job_dir / "files" / key / "vlm_inputs" / "t000"
+                t000_dir.mkdir(parents=True, exist_ok=True)
+                (t000_dir / "sheet.jpg").write_bytes(_render_evidence_sheet_jpeg("t000", "touching", 1, 1))
+                (t000_dir / "clip.mp4").write_bytes(minimal_mp4_bytes())
             alerts_out = []
 
             for idx_t, (tname, tid, art_ids, win, dec, beh, conf, evid) in enumerate(tasks_spec, start=1):

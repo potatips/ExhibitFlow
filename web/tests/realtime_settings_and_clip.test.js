@@ -48,6 +48,23 @@ test("app.js wires realtime GPU preview, CLI-dependent VLM mode, and popup alert
   assert.match(js, /S\.rtVlm/);
 });
 
+test("app.js opens alert clip modal for batch backend jobs and handles card clicks without triggering on review", () => {
+  const js = fs.readFileSync(path.join(__dirname, "..", "js", "app.js"), "utf8");
+  const runLiveMatch = js.match(/async function runLive\([\s\S]*?\n\}\n/);
+  assert.ok(runLiveMatch, "Expected runLive in app.js");
+  assert.match(runLiveMatch[0], /fromResult\(res,\s*e=>imgs\[e\.event_id\],\s*e=>clips\[e\.event_id\]\|\|null\)/);
+
+  const alertsClickMatch = js.match(/\$\('#alerts'\)\.onclick=async e=>\{[\s\S]*?\n\};/);
+  assert.ok(alertsClickMatch, "Expected $('#alerts').onclick handler in app.js");
+  const handler = alertsClickMatch[0];
+  const idxRv = handler.indexOf("e.target.closest('[data-rv]')");
+  const idxSk = handler.indexOf("e.target.closest('[data-seek]')");
+  assert.ok(idxRv > -1 && idxSk > idxRv, "Expected [data-rv] to be handled before [data-seek]/card click");
+  assert.match(handler, /!e\.target\.closest\('button,a'\)\?e\.target\.closest\('\.al'\):null/);
+  assert.match(handler, /hasBackendClip/);
+  assert.match(handler, /openAlertClipModal\(ev\)/);
+});
+
 test("index.html and app.js support live SAM mask editing and safe stop/force-cancel", () => {
   const html = fs.readFileSync(path.join(__dirname, "..", "index.html"), "utf8");
   const js = fs.readFileSync(path.join(__dirname, "..", "js", "app.js"), "utf8");
