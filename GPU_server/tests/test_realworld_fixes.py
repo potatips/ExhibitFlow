@@ -2424,6 +2424,46 @@ def test_render_crop_corner_box_bottom_id_and_clear_blue_outline(monkeypatch):
     assert int(out[50, 275, 0]) > 200
 
 
+def test_render_crop_upscaled_enhancement_and_compact_corners():
+    import cv2
+    import exhibitflow_gpu.interaction as ei
+    import exhibitflow_gpu.runner as er
+    import exhibitflow_gpu.settings as es
+    import exhibitflow_gpu.vlm as evlm
+
+    # 1. Compact corner brackets (frac=0.12) keep shoulder/arm level (20% down from top) free of red
+    img_raw = np.full((180, 320, 3), 210, dtype=np.uint8)
+    # Faint bright hand/sleeve patch (225 vs 210) that benefits from upscaled contrast/sharpening
+    img_raw[60:80, 220:245] = 225
+    ctx = types.SimpleNamespace(
+        Sst=1.0,
+        fps=15.0,
+        tracks={10: [{'id': 2, 'box': [150.0, 40.0, 250.0, 160.0]}]},
+        artifact_by_id={26: {'id': 26, 'box': [230.0, 50.0, 290.0, 100.0]}},
+        art=types.SimpleNamespace(contours={26: [np.array([[230, 50], [290, 50], [290, 100], [230, 100]])]}),
+    )
+    g_no_up = {'tid': 2, 'artifact_ids': [26], 'window': [5, 15], 'crop': [0, 0, 320, 180], 'scale': 1.0}
+    out_1x = ei.render_crop(img_raw, 10, g_no_up, ctx, marked=True, before=False)
+    # Shoulder/arm level at y = 40 + 0.20 * 120 = 64 -> must have zero red corner line on right edge x=250
+    assert int(out_1x[64, 250, 2]) < 220
+
+    # 2. Upscaled crop (sc=2.0 > 1.5) increases local contrast on faint bright-on-bright region
+    g_up = {'tid': 2, 'artifact_ids': [26], 'window': [5, 15], 'crop': [0, 0, 320, 180], 'scale': 2.0}
+    out_2x_clean = ei.render_crop(img_raw, 10, g_up, ctx, marked=False, before=False)
+    plain_2x = cv2.resize(img_raw, (640, 360), interpolation=cv2.INTER_CUBIC)
+    assert float(out_2x_clean.std()) > float(plain_2x.std())
+
+    # 3. Updated prompts pass validation/hoisting and contain wall/baseboard guidance without "low resolution"
+    assert 'low resolution' not in es.PROMPT_TEMPLATE.lower()
+    assert 'low resolution' not in es.SYSTEM_PROMPT.lower()
+    assert 'flush against the wall/baseboard' in es.PROMPT_TEMPLATE
+    assert 'flush against the wall baseboard' in es.SYSTEM_PROMPT
+    tmpl = er.validate_prompt(es.PROMPT_TEMPLATE)
+    rendered = tmpl.format(n=6, dt=0.4, tid=2, before_note=es.BEFORE_NOTE)
+    new_p, new_s = evlm._split_hoisted_prompt(rendered, es.SYSTEM_PROMPT, missing=False)
+    assert 'touching' in new_s and 'Answer JSON only' in new_p
+
+
 
 
 

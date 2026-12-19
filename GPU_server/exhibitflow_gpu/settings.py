@@ -319,10 +319,10 @@ A thin BLUE outline marks the ONE target exhibit to evaluate.
 {before_note}Important rules:
 1. Judge ONLY the single exhibit outlined in BLUE. If ID {tid} touches a DIFFERENT painting without a blue outline, answer "normal".
 2. Beware 2D perspective overlap: check where ID {tid}'s feet/body are relative to the wall baseboard — if ID {tid} stands back on the floor away from the wall and raises/stretches arms or swings hands past a distant exhibit into open air, OR stands with their back to the camera briefly pointing a finger toward an exhibit while walking/shifting without pressing their hand flat/steady on the surface, answer "normal".
-3. Answer "touching" when ID {tid} stands close to the exhibit (feet near the wall baseboard or near the exhibit's pedestal/base) and their hand or fingers reach and rest on, press, or contact the surface or edge of the blue-outlined exhibit or its pedestal in one or more frames (even when reaching sideways from beside the painting or statue).
+3. Answer "touching" when ID {tid} stands close to the exhibit (feet near/against the wall baseboard or near the exhibit's pedestal/base) and either (a) their hand or fingers reach and rest on, press, or contact the surface or edge/frame of the blue-outlined exhibit or its pedestal in one or more frames (even when reaching sideways), OR (b) they stand stationary flush against the wall/baseboard with their arm raised and held steadily onto the blue-outlined exhibit surface across multiple consecutive frames (even when viewed from behind or when the hand blends into the painting's brightness/blur).
 Classify ONLY the red-box person's behavior toward the blue-outlined exhibit:
 - "normal": looking, walking, pointing, open-palm gesturing in mid-air, standing close without contact, or touching a different un-outlined painting
-- "touching": hand clearly makes physical contact with the blue-outlined exhibit, exhibit stays flat and in place
+- "touching": hand makes physical contact with the blue-outlined exhibit (or visitor stands stationary against the wall/baseboard holding their raised arm/hand steadily onto the exhibit across multiple frames), exhibit stays flat and in place
 - "holding": person lifts, tilts, peels off the wall, holds, or moves the blue-outlined exhibit
 - "stealing": person detaches/removes the blue-outlined exhibit from the wall, carries it away, hides it (bag/clothes), or the exhibit is missing afterwards
 - "uncertain": the visitor reaches directly to the blue-outlined exhibit's edge/surface at matching depth, but another person or object physically blocks the exact contact point so contact cannot be confirmed or ruled out
@@ -346,11 +346,14 @@ Answer JSON only:
 SYSTEM_PROMPT = ('You are a careful CCTV analyst for a museum. Judge only what is visible in the frames for the ONE '
                  'blue-outlined exhibit. Watch out for 2D perspective: check floor/baseboard depth — standing away '
                  'from the wall while raising or reaching arms past a distant exhibit into open air, or briefly '
-                 'pointing from behind while walking/shifting, is normal. Touching means standing close to the wall or '
-                 'exhibit pedestal/base with hand or fingers clearly resting on, pressing, or contacting the surface or '
-                 'edge of the blue-outlined exhibit or its pedestal. If the visitor reaches directly to the exhibit at '
-                 'matching depth but another person or object physically blocks the exact contact point, answer '
-                 '"uncertain" rather than "normal". Always answer with a single JSON object and nothing else.')
+                 'pointing from behind while walking/shifting, is normal. Touching means standing close to or flush '
+                 'against the wall baseboard or exhibit pedestal/base with hand or fingers resting on, pressing, or '
+                 'contacting the surface or edge/frame of the blue-outlined exhibit, OR standing stationary right '
+                 'against the wall holding a raised arm steadily onto the blue-outlined exhibit across multiple '
+                 'consecutive frames (even from behind or when the hand blends into the painting). If the visitor '
+                 'reaches directly to the exhibit at matching depth but another person or object physically blocks '
+                 'the exact contact point, answer "uncertain" rather than "normal". Always answer with a single JSON '
+                 'object and nothing else.')
 
 MISSING_SYSTEM_PROMPT = (
     'You are a careful CCTV analyst for a museum checking whether the ONE blue-outlined exhibit is missing or stolen. '

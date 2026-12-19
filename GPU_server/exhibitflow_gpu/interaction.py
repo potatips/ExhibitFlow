@@ -335,7 +335,7 @@ def plan_crop(g, ctx):
     return b, EXPORT['crop_out_long'] / max(b[2] - b[0], b[3] - b[1], 1)
 
 
-def _draw_corner_box(img, pt1, pt2, color, thickness, frac=0.22):
+def _draw_corner_box(img, pt1, pt2, color, thickness, frac=0.12):
     """Vẽ 4 góc khung L mảnh để giữ thông thoáng vùng mép trên và 2 cạnh nơi tay có thể vươn ra."""
     ih, iw = img.shape[:2]
     x1 = max(0, min(iw - 1, int(pt1[0])))
@@ -355,11 +355,27 @@ def _draw_corner_box(img, pt1, pt2, color, thickness, frac=0.22):
         cv2.line(img, p_a, p_b, color, thickness, cv2.LINE_AA)
 
 
+def _enhance_upscaled_crop(img):
+    """Tăng tương phản cục bộ nhẹ (CLAHE trên kênh L) + làm nét nhẹ cho ảnh crop nhỏ bị phóng to."""
+    if img is None or img.ndim != 3 or img.shape[2] != 3 or img.size == 0:
+        return img
+    lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB)
+    l_ch, a_ch, b_ch = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(8, 8))
+    l_eq = clahe.apply(l_ch)
+    l_blend = cv2.addWeighted(l_eq, 0.6, l_ch, 0.4, 0)
+    out = cv2.cvtColor(cv2.merge((l_blend, a_ch, b_ch)), cv2.COLOR_LAB2BGR)
+    blur = cv2.GaussianBlur(out, (0, 0), 1.0)
+    return cv2.addWeighted(out, 1.25, blur, -0.25, 0)
+
+
 def render_crop(img_store, fi, g, ctx, marked=True, before=False):
     x1, y1, x2, y2 = g['crop']
     sc = g['scale']
     img = cv2.resize(img_store[y1:y2, x1:x2], (max(1, int((x2 - x1) * sc)), max(1, int((y2 - y1) * sc))),
                      interpolation=cv2.INTER_CUBIC if sc > 1 else cv2.INTER_AREA)
+    if sc > 1.5:
+        img = _enhance_upscaled_crop(img)
     if not marked:
         return img
     T = lambda pts: (np.asarray(pts, np.float32) * ctx.Sst - np.array([x1, y1], np.float32)) * sc
