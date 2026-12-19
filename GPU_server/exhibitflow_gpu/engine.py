@@ -782,6 +782,10 @@ class VideoRun:
 
     # ---- callback từ VLMWorker (thread VLM) ----
     def on_vlm_result(self, task, rec):
+        if not self.rt.get('vlm_enabled', True):
+            with self.pending_clips_lock:
+                self.pending_clips.pop(task['task_id'], None)
+            return
         decision, behavior, conf = decide(rec)
         if hasattr(self.inter, 'on_vlm_decision'):
             decision, behavior = self.inter.on_vlm_decision(task, rec, decision, behavior)

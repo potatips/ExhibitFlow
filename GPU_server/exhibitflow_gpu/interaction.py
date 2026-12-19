@@ -2300,6 +2300,10 @@ class OnlineInteraction:
             g['vlm_status'] = 'skipped_max_tasks'
             self._reject(g['start'], g['tid'], 'skipped_max_tasks')
             return
+        if not self.ctx.rt.get('vlm_enabled', True):
+            g['vlm_status'] = 'skipped_vlm_disabled'
+            self._reject(g['start'], tid, 'vlm_disabled')
+            return
         task = prepare_task_for_vlm(self.ctx, g, async_export=bool(getattr(self.ctx.vlm, 'async_export', False)))
         if is_missing and len(aids) == 1 and aids[0] in self._pending_missing_aids:
             self._pending_missing_aids[aids[0]].add(task['task_id'])

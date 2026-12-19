@@ -420,6 +420,7 @@ class DemoRuntime:
         self.cli_mode = self.mode
         self.det_conf = det_conf
         self.vlm_sync = False
+        self.vlm_enabled = True
         self._lock = threading.RLock()
         self._jobs: dict[str, dict[str, Any]] = {}
         self._site_jobs: dict[str, dict[str, Any]] = {}
@@ -433,11 +434,23 @@ class DemoRuntime:
             "det_conf_default": 0.01,
             "det_conf_effective": 0.01 if self.det_conf is None else self.det_conf,
             "vlm_sync": bool(self.vlm_sync),
+            "vlm_enabled": bool(self.vlm_enabled),
         }
 
     def set_vlm_sync(self, enabled: bool) -> dict[str, Any]:
         self.vlm_sync = bool(enabled)
         return {**self.det_conf_state(), "applied_now": True}
+
+    def set_vlm_enabled(self, enabled: bool) -> dict[str, Any]:
+        self.vlm_enabled = bool(enabled)
+        applied_now = True
+        with self._lock:
+            active_id = self._active_job_id
+            if active_id and active_id in self._jobs:
+                job = self._jobs[active_id]
+                if job.get("status") == "running" and self.vlm_enabled and job.get("pipeline_mode", "full") != "full":
+                    applied_now = False
+        return {**self.det_conf_state(), "applied_now": applied_now}
 
     def set_det_conf(self, conf: Optional[float]) -> dict[str, Any]:
         self.det_conf = conf
@@ -572,7 +585,7 @@ class DemoRuntime:
         else:
             live_mp4.write_bytes(minimal_mp4_bytes())
 
-        vlm_enabled = job.get("pipeline_mode", "full") == "full"
+        vlm_enabled = (job.get("pipeline_mode", "full") == "full") and bool(self.vlm_enabled)
         scripted_events = (
             {
                 3: {

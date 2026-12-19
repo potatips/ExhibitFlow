@@ -55,7 +55,7 @@ DEFAULT_SETTINGS = dict(
     pose_gpu_preproc=True,
     pose_process=False,
     tracker_process=False,
-    realtime=False, drop_frames=True, vlm_sync=False, render_live=True,
+    realtime=False, drop_frames=True, vlm_sync=False, vlm_enabled=True, render_live=True,
     weights_dir='', work_dir='work', use_cpu=False,
     pipeline_mode='full',
     scene_mode='first',
@@ -106,6 +106,7 @@ def overrides_from_settings(s):
                           limit_cpu_threads=bool(s.get('limit_cpu_threads')),
                           drop_frames=bool(s.get('drop_frames', True)),
                           vlm_sync=bool(s.get('vlm_sync', False)),
+                          vlm_enabled=bool(s.get('vlm_enabled', True)),
                           render_live=bool(s.get('render_live', True))))
     t_map = s.get('tuning') if isinstance(s.get('tuning'), dict) else {}
     if s.get('pose_gate_floor_enabled') is not None and 'pose_gate_floor_enabled' not in t_map:

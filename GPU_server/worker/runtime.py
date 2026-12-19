@@ -167,6 +167,7 @@ class RealRuntime:
         self._preload_enabled = bool(preload)
         self._parallel_vram_yielded = False
         self.vlm_sync = False
+        self.vlm_enabled = True
 
         if mode and mode in PIPE_MODES:
             self.cli_mode = mode
@@ -182,6 +183,7 @@ class RealRuntime:
                 "hand_batch": True,
                 "drop_frames": True,
                 "vlm_sync": False,
+                "vlm_enabled": True,
                 "render_live": True,
                 "pose_gpu_preproc": True,
             }
@@ -250,6 +252,7 @@ class RealRuntime:
             "det_conf_default": default,
             "det_conf_effective": default if cur is None else cur,
             "vlm_sync": bool(self.vlm_sync),
+            "vlm_enabled": bool(self.vlm_enabled),
         }
 
     def set_vlm_sync(self, enabled: bool) -> dict[str, Any]:
@@ -262,6 +265,23 @@ class RealRuntime:
         if ctx is not None:
             ctx.rt["vlm_sync"] = self.vlm_sync
         return {**self.det_conf_state(), "applied_now": True}
+
+    def set_vlm_enabled(self, enabled: bool) -> dict[str, Any]:
+        from exhibitflow_gpu import settings as efs
+
+        self.vlm_enabled = bool(enabled)
+        self.state.save_settings({"vlm_enabled": self.vlm_enabled})
+        efs.RT["vlm_enabled"] = self.vlm_enabled
+        ctx = getattr(self.runner, "ctx", None)
+        applied_now = True
+        if ctx is not None:
+            ctx.rt["vlm_enabled"] = self.vlm_enabled
+            vlm_obj = getattr(ctx, "vlm", None)
+            if not self.vlm_enabled and vlm_obj is not None:
+                vlm_obj.cancel_pending()
+            elif self.vlm_enabled and bool(getattr(vlm_obj, "is_null", False)):
+                applied_now = False
+        return {**self.det_conf_state(), "applied_now": applied_now}
 
     def set_det_conf(self, conf: Optional[float]) -> dict[str, Any]:
         self.det_conf = conf
@@ -431,12 +451,19 @@ class RealRuntime:
             from exhibitflow_gpu import settings as efs
 
             efs.RT["stream_max_sec"] = max(10.0, float(options.get("camera_max_min") or 30) * 60)
+        job_vlm_enabled = (
+            bool(options["vlm_enabled"])
+            if options.get("vlm_enabled") is not None
+            else (eff_mode == "full")
+        )
+        self.vlm_enabled = job_vlm_enabled
         self.state.save_settings(
             dict(
                 pipe,
                 pipeline_mode=self.cli_mode,
                 realtime=realtime,
                 drop_frames=drop_frames,
+                vlm_enabled=job_vlm_enabled,
                 render_live=True,
                 make_map=MAKE_MAP,
                 map_image="auto",

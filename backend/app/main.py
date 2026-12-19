@@ -326,6 +326,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "det_conf_default": det_default,
             "det_conf_effective": det_effective,
             "vlm_sync": vlm_sync,
+            "vlm_enabled": bool(cached_gpu.get("vlm_enabled", True)) if cached_gpu.get("online") else True,
             "queue_length": store.queue_length(),
             "store": store_kind,
             "artifact_store": cfg.artifact_store,
@@ -439,6 +440,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             vlm_sync = body["vlm_sync"]
             store.set_setting("vlm_sync", vlm_sync)
             forward["vlm_sync"] = vlm_sync
+        cached_gpu = store.get_setting("gpu_health")
+        vlm_enabled = bool(cached_gpu.get("vlm_enabled", True)) if isinstance(cached_gpu, dict) else True
+        if "vlm_enabled" in body:
+            if not isinstance(body["vlm_enabled"], bool):
+                raise HTTPException(400, "vlm_enabled phải là boolean")
+            vlm_enabled = body["vlm_enabled"]
+            forward["vlm_enabled"] = vlm_enabled
 
         applied_now = False
         det_default = 0.01
@@ -450,6 +458,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 det_default = float(res.get("det_conf_default") or 0.01)
                 det_effective = float(res.get("det_conf_effective") or det_effective)
                 vlm_sync = bool(res.get("vlm_sync", vlm_sync))
+                vlm_enabled = bool(res.get("vlm_enabled", vlm_enabled))
                 gpu_health = store.get_setting("gpu_health")
                 if isinstance(gpu_health, dict):
                     gpu_health = {
@@ -458,6 +467,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         "det_conf_default": det_default,
                         "det_conf_effective": det_effective,
                         "vlm_sync": vlm_sync,
+                        "vlm_enabled": vlm_enabled,
                     }
                     store.set_setting("gpu_health", gpu_health)
             except GPUClientError:
@@ -467,6 +477,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "det_conf_default": det_default,
             "det_conf_effective": det_effective,
             "vlm_sync": vlm_sync,
+            "vlm_enabled": vlm_enabled,
             "applied_now": applied_now,
         }
 

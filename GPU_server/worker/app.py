@@ -433,6 +433,7 @@ def create_worker_app(
             "det_conf_default": h.get("det_conf_default", 0.01),
             "det_conf_effective": h.get("det_conf_effective", 0.01 if h.get("det_conf") is None else h.get("det_conf")),
             "vlm_sync": bool(h.get("vlm_sync", False)),
+            "vlm_enabled": bool(h.get("vlm_enabled", True)),
             "capabilities": {
                 "single_cam": True,
                 "multi_cam": True,
@@ -463,6 +464,11 @@ def create_worker_app(
                 raise HTTPException(400, "vlm_sync phải là boolean")
             res2 = runtime.set_vlm_sync(body["vlm_sync"])
             res = {**res, **res2, "applied_now": bool(res.get("applied_now", True)) and bool(res2.get("applied_now", True))}
+        if "vlm_enabled" in body:
+            if not isinstance(body["vlm_enabled"], bool):
+                raise HTTPException(400, "vlm_enabled phải là boolean")
+            res3 = runtime.set_vlm_enabled(body["vlm_enabled"])
+            res = {**res, **res3, "applied_now": bool(res.get("applied_now", True)) and bool(res3.get("applied_now", True))}
         return res
 
     @app.get("/internal/system", dependencies=auth_dep)
