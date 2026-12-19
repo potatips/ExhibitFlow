@@ -366,3 +366,52 @@ def test_site_max_seconds_unlimited_and_missing_samples_and_prompts():
     m_prompt, m_sys = evlm._split_hoisted_prompt(mrendered, es.MISSING_SYSTEM_PROMPT, missing=True)
     assert 'FINAL frame' in m_sys
     assert 'Answer JSON only' in m_prompt
+
+
+def test_online_still_gate_ignores_stopping_after_event_ends():
+    import threading
+    from types import SimpleNamespace
+    from exhibitflow_gpu.engine import VideoRun
+
+    hook_calls = []
+    # Visitor walks during f=0..18 (event f=5..16), then stops still at f=19..55 AFTER event ended
+    xs = [100 + 8 * min(f, 19) for f in range(56)]
+    vr = VideoRun.__new__(VideoRun)
+    vr.fps = FPS
+    vr.last_frame = 20
+    vr.tracks = {f: [{'id': 8, 'box': [x - 20.0, 100.0, x + 20.0, 200.0]}] for f, x in enumerate(xs[:21])}
+    vr.pending_clips = {}
+    vr.pending_clips_lock = threading.Lock()
+    vr._clip_exec = None
+    vr._pending_still_alarms = []
+    vr._pending_still_lock = threading.Lock()
+    vr.board = SimpleNamespace(alarms=[], add=lambda item: vr.board.alarms.append(item))
+    vr.rt = {'alert_hook': lambda _vr, task, rec, beh, conf: hook_calls.append((task['task_id'], rec['decision'], beh))}
+    vr.inter = SimpleNamespace(
+        tasks=[{
+            'task_id': 't_walk_post_stop',
+            'tid': 8,
+            'artifact_ids': [5],
+            'window': [0, 16],
+            'samples': [8, 12, 16],
+            'events': [{'start_frame': 5, 'end_frame': 16, 'contact_frames': [8, 12, 16]}],
+        }]
+    )
+
+    task = {'task_id': 't_walk_post_stop', 'tid': 8, 'segment': 'seg_005'}
+    rec = {'status': 'ok', 'label': 'touching', 'parsed': {'label': 'touching', 'confidence': 0.9, 'contact_frames': [1, 2]}, 't_done': 1.0}
+    VideoRun.on_vlm_result(vr, task, rec)
+    assert rec['decision'] == 'CANDIDATE'
+    assert vr.board.alarms == []
+
+    # Advance frames with visitor standing still AFTER event end (f=21..55); event end stays at 16
+    for f in range(21, 56):
+        vr.last_frame = f
+        vr.tracks[f] = [{'id': 8, 'box': [xs[f] - 20.0, 100.0, xs[f] + 20.0, 200.0]}]
+        VideoRun._flush_pending_still_alarms(vr, f)
+
+    VideoRun.drain_clips(vr)
+    assert rec['decision'] == 'CANDIDATE'
+    assert vr.board.alarms == []
+    assert vr._pending_still_alarms == []
+    assert hook_calls == [('t_walk_post_stop', 'CANDIDATE', 'uncertain')]

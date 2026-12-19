@@ -843,15 +843,17 @@ class VideoRun:
         keep, to_activate, expired = [], [], []
         for item in items:
             g = item['g']
-            a1_limit = item['expire_frame']
+            event_end = int(item.get('a1', item['a0']))
             if g and g.get('events'):
-                a1_limit = max(a1_limit, max(int(e['end_frame']) for e in g['events']))
-            check_end = min(int(cur_frame), a1_limit)
+                event_end = max(event_end, max(int(e['end_frame']) for e in g['events']))
+            check_end = min(int(cur_frame), event_end)
             res = still_gate.still_from_tracks(self.tracks, self.fps, int(item['task']['tid']), item['a0'], check_end)
+            tail_pad = int(round((still_gate.WINDOW_S * 0.5 + still_gate.MIN_STILL_S + 0.3) * max(float(self.fps or 25.0), 1e-3)))
+            wait_until = max(int(item['expire_frame']), event_end + tail_pad)
             if res is not None and res != -1:
                 item['rec']['decision'] = 'ANOMALY'
                 to_activate.append(item)
-            elif not force_expire and int(cur_frame) < a1_limit:
+            elif not force_expire and int(cur_frame) < wait_until:
                 keep.append(item)
             else:
                 expired.append(item)
@@ -897,12 +899,13 @@ class VideoRun:
                 a0, a1 = int(g['window'][0]), int(g['window'][1])
             if a0 is not None and a1 is not None:
                 fps_v = max(float(self.fps or 25.0), 1e-3)
-                last_f = int(getattr(self, 'last_frame', a1))
-                a1_check = max(a1, min(last_f, a1 + int(round(2.0 * fps_v))))
-                still_res = still_gate.still_from_tracks(self.tracks, self.fps, int(task['tid']), a0, a1_check)
+                still_res = still_gate.still_from_tracks(self.tracks, self.fps, int(task['tid']), a0, a1)
                 if still_res is None or still_res == -1:
                     decision, behavior = 'CANDIDATE', 'uncertain'
-                    deferred_pending = True
+                    tail_pad = int(round((still_gate.WINDOW_S * 0.5 + still_gate.MIN_STILL_S + 0.3) * fps_v))
+                    last_f = int(getattr(self, 'last_frame', a1))
+                    if still_res == -1 or last_f < a1 + tail_pad:
+                        deferred_pending = True
         rec['decision'] = decision
         with self.pending_clips_lock:
             clip_snap = self.pending_clips.pop(task['task_id'], None)
@@ -910,10 +913,10 @@ class VideoRun:
             lock = getattr(self, '_pending_still_lock', None)
             if lock is not None:
                 fps_v = max(float(self.fps or 25.0), 1e-3)
-                last_f = int(getattr(self, 'last_frame', a1))
+                tail_pad = int(round((still_gate.WINDOW_S * 0.5 + still_gate.MIN_STILL_S + 0.3) * fps_v))
                 item = dict(
                     task=task, rec=rec, behavior='touching', conf=conf, g=g, clip_snap=clip_snap,
-                    a0=a0, expire_frame=max(a1_check, last_f) + int(round(2.5 * fps_v)),
+                    a0=a0, a1=a1, expire_frame=a1 + tail_pad,
                 )
                 with lock:
                     self._pending_still_alarms.append(item)
