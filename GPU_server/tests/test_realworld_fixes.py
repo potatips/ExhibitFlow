@@ -2386,6 +2386,44 @@ def test_fast_mask_restore_revokes_missing_only_stealing_and_preserves_slow_or_c
     assert ctx_d.board.flagged[11]['behavior'] == 'touching'
 
 
+def test_render_crop_corner_box_bottom_id_and_clear_blue_outline(monkeypatch):
+    import exhibitflow_gpu.interaction as ei
+
+    label_calls = []
+    orig_put_label = ei.put_label
+    monkeypatch.setattr(
+        ei,
+        'put_label',
+        lambda img, text, org, *a, **k: label_calls.append((text, tuple(map(int, org)))) or orig_put_label(img, text, org, *a, **k),
+    )
+
+    ctx = types.SimpleNamespace(
+        Sst=1.0,
+        fps=15.0,
+        tracks={10: [{'id': 16, 'box': [150.0, 40.0, 250.0, 160.0]}]},
+        artifact_by_id={5: {'id': 5, 'box': [250.0, 50.0, 300.0, 110.0]}},
+        art=types.SimpleNamespace(contours={5: [np.array([[250, 50], [300, 50], [300, 110], [250, 110]])]}),
+    )
+    g = {'tid': 16, 'artifact_ids': [5], 'window': [5, 15], 'crop': [0, 0, 320, 180], 'scale': 1.0}
+    img = np.zeros((180, 320, 3), dtype=np.uint8)
+    out = ei.render_crop(img, 10, g, ctx, marked=True, before=False)
+
+    # 1. Corner brackets drawn at corners, while middle of top & right edges are unobstructed (no red)
+    assert out[40, 154, 2] > 150  # top-left corner red
+    assert out[40, 246, 2] > 150  # top-right corner red
+    assert out[160, 246, 2] > 150  # bottom-right corner red
+    assert int(out[40, 200, 2]) == 0  # middle of top edge unobstructed
+    assert int(out[120, 250, 2]) == 0  # middle of right edge below exhibit unobstructed
+
+    # 2. "ID 16" label placed at bottom of person box (y near 160, not top y=40)
+    id_calls = [org for org in label_calls if org[0] == 'ID 16']
+    assert len(id_calls) == 1
+    assert id_calls[0][1][1] >= 150
+
+    # 3. Target exhibit blue contour clearly drawn
+    assert int(out[50, 275, 0]) > 200
+
+
 
 
 

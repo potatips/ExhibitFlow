@@ -335,6 +335,26 @@ def plan_crop(g, ctx):
     return b, EXPORT['crop_out_long'] / max(b[2] - b[0], b[3] - b[1], 1)
 
 
+def _draw_corner_box(img, pt1, pt2, color, thickness, frac=0.22):
+    """Vẽ 4 góc khung L mảnh để giữ thông thoáng vùng mép trên và 2 cạnh nơi tay có thể vươn ra."""
+    ih, iw = img.shape[:2]
+    x1 = max(0, min(iw - 1, int(pt1[0])))
+    y1 = max(0, min(ih - 1, int(pt1[1])))
+    x2 = max(0, min(iw - 1, int(pt2[0])))
+    y2 = max(0, min(ih - 1, int(pt2[1])))
+    if x2 <= x1 or y2 <= y1:
+        return
+    lx = min(max(8, int(round((x2 - x1) * frac))), max(1, (x2 - x1) // 2))
+    ly = min(max(8, int(round((y2 - y1) * frac))), max(1, (y2 - y1) // 2))
+    for p_a, p_b in (
+        ((x1, y1), (x1 + lx, y1)), ((x1, y1), (x1, y1 + ly)),
+        ((x2, y1), (x2 - lx, y1)), ((x2, y1), (x2, y1 + ly)),
+        ((x1, y2), (x1 + lx, y2)), ((x1, y2), (x1, y2 - ly)),
+        ((x2, y2), (x2 - lx, y2)), ((x2, y2), (x2, y2 - ly)),
+    ):
+        cv2.line(img, p_a, p_b, color, thickness, cv2.LINE_AA)
+
+
 def render_crop(img_store, fi, g, ctx, marked=True, before=False):
     x1, y1, x2, y2 = g['crop']
     sc = g['scale']
@@ -343,22 +363,25 @@ def render_crop(img_store, fi, g, ctx, marked=True, before=False):
     if not marked:
         return img
     T = lambda pts: (np.asarray(pts, np.float32) * ctx.Sst - np.array([x1, y1], np.float32)) * sc
-    th = max(2, EXPORT['crop_out_long'] // 300)
-    art_th = max(1, EXPORT['crop_out_long'] // 450)
+    th = max(2, EXPORT['crop_out_long'] // 350)
+    art_th = max(2, EXPORT['crop_out_long'] // 280)
     fs = max(0.7, EXPORT['crop_out_long'] / 900)
     for aid in g['artifact_ids']:
         if aid not in ctx.artifact_by_id:
             continue
         for c in ctx.art.contours.get(aid, []):
-            cv2.polylines(img, [T(c).astype(np.int32)], True, (255, 90, 0), art_th)
+            cv2.polylines(img, [T(c).astype(np.int32)], True, (255, 110, 0), art_th, cv2.LINE_AA)
     if before:
         put_label(img, 'BEFORE', (6, int(28 * fs) + 6), (40, 40, 40), fs)
         return img
     r = next((r for r in ctx.tracks.get(fi, []) if r['id'] == g['tid']), None)
     if r is not None:
         b = T([r['box'][:2], r['box'][2:]]).astype(int)
-        cv2.rectangle(img, tuple(map(int, b[0])), tuple(map(int, b[1])), (0, 0, 255), th)
-        put_label(img, f"ID {g['tid']}", (b[0][0], b[0][1]), (0, 0, 200), fs, 2)
+        _draw_corner_box(img, b[0], b[1], (0, 0, 255), th)
+        ih, iw = img.shape[:2]
+        id_x = max(2, min(int(b[0][0]), max(2, iw - 2)))
+        id_y = min(max(ih - 4, 0), max(int(b[1][1]), 0))
+        put_label(img, f"ID {g['tid']}", (id_x, id_y), (0, 0, 200), fs, 2)
     else:
         put_label(img, f"ID {g['tid']} (lost)", (8, img.shape[0] - 8), (0, 0, 200), fs)
     put_label(img, f"t={(fi - g['window'][0]) / ctx.fps:+.2f}s", (6, int(28 * fs) + 6), (40, 40, 40), fs)
