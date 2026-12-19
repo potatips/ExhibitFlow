@@ -914,7 +914,7 @@ def _short_template(missing=False, early_stop_label=True):
     reason_hint = (
         'reason <= 15 words comparing whether the blue-outlined exhibit from BEFORE is still intact or missing/carried'
         if missing else
-        'reason <= 15 words describing hand position vs blue-outlined exhibit surface'
+        'reason <= 15 words stating feet vs wall distance and whether arm/hand reaches onto the blue-outlined exhibit'
     )
     if early_stop_label:
         return (prefix

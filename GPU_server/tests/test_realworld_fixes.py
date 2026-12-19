@@ -2447,17 +2447,23 @@ def test_render_crop_upscaled_enhancement_and_compact_corners():
     # Shoulder/arm level at y = 40 + 0.20 * 120 = 64 -> must have zero red corner line on right edge x=250
     assert int(out_1x[64, 250, 2]) < 220
 
-    # 2. Upscaled crop (sc=2.0 > 1.5) increases local contrast on faint bright-on-bright region
+    # 2. Upscaled crop (sc=2.0 > 1.5) increases local contrast and sharpness on faint bright-on-bright region
     g_up = {'tid': 2, 'artifact_ids': [26], 'window': [5, 15], 'crop': [0, 0, 320, 180], 'scale': 2.0}
     out_2x_clean = ei.render_crop(img_raw, 10, g_up, ctx, marked=False, before=False)
     plain_2x = cv2.resize(img_raw, (640, 360), interpolation=cv2.INTER_CUBIC)
     assert float(out_2x_clean.std()) > float(plain_2x.std())
+    lap_enh = float(cv2.Laplacian(cv2.cvtColor(out_2x_clean, cv2.COLOR_BGR2GRAY), cv2.CV_64F).var())
+    lap_plain = float(cv2.Laplacian(cv2.cvtColor(plain_2x, cv2.COLOR_BGR2GRAY), cv2.CV_64F).var())
+    assert lap_enh > lap_plain * 2.0
 
-    # 3. Updated prompts pass validation/hoisting and contain wall/baseboard guidance without "low resolution"
+    # 3. Updated prompts pass validation/hoisting, avoid "blur"/"low resolution", and align reason_hint
+    assert 'blur' not in es.PROMPT_TEMPLATE.lower()
+    assert 'blur' not in es.SYSTEM_PROMPT.lower()
     assert 'low resolution' not in es.PROMPT_TEMPLATE.lower()
     assert 'low resolution' not in es.SYSTEM_PROMPT.lower()
-    assert 'flush against the wall/baseboard' in es.PROMPT_TEMPLATE
+    assert 'sharp individual fingers are not required' in es.PROMPT_TEMPLATE
     assert 'flush against the wall baseboard' in es.SYSTEM_PROMPT
+    assert 'feet vs wall' in evlm._short_template(missing=False)
     tmpl = er.validate_prompt(es.PROMPT_TEMPLATE)
     rendered = tmpl.format(n=6, dt=0.4, tid=2, before_note=es.BEFORE_NOTE)
     new_p, new_s = evlm._split_hoisted_prompt(rendered, es.SYSTEM_PROMPT, missing=False)

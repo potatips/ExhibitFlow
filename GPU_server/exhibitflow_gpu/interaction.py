@@ -356,17 +356,17 @@ def _draw_corner_box(img, pt1, pt2, color, thickness, frac=0.12):
 
 
 def _enhance_upscaled_crop(img):
-    """Tăng tương phản cục bộ nhẹ (CLAHE trên kênh L) + làm nét nhẹ cho ảnh crop nhỏ bị phóng to."""
+    """Tăng tương phản cục bộ (CLAHE kênh L) + làm nét rõ (unsharp mask) cho ảnh crop nhỏ bị phóng to."""
     if img is None or img.ndim != 3 or img.shape[2] != 3 or img.size == 0:
         return img
     lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB)
     l_ch, a_ch, b_ch = cv2.split(lab)
-    clahe = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(8, 8))
+    clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
     l_eq = clahe.apply(l_ch)
-    l_blend = cv2.addWeighted(l_eq, 0.6, l_ch, 0.4, 0)
+    l_blend = cv2.addWeighted(l_eq, 0.75, l_ch, 0.25, 0)
     out = cv2.cvtColor(cv2.merge((l_blend, a_ch, b_ch)), cv2.COLOR_LAB2BGR)
-    blur = cv2.GaussianBlur(out, (0, 0), 1.0)
-    return cv2.addWeighted(out, 1.25, blur, -0.25, 0)
+    blur = cv2.GaussianBlur(out, (0, 0), 2.0)
+    return cv2.addWeighted(out, 1.85, blur, -0.85, 0)
 
 
 def render_crop(img_store, fi, g, ctx, marked=True, before=False):
