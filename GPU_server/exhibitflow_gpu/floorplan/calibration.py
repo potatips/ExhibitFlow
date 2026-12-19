@@ -379,7 +379,7 @@ def appearance_embedding(img, box):
 class GlobalIdLabeler:
     """Ánh xạ ID cục bộ theo từng camera sang ID chung của map ghép dựa trên vị trí sàn và đặc trưng ngoại hình chia sẻ."""
 
-    def __init__(self, frames, to_floor, fps, video_wh, gate_m=1.5, max_dt=1.0, gallery=None, app_weight=0.8, app_max=0.6, room_bounds=None):
+    def __init__(self, frames, to_floor, fps, video_wh, gate_m=1.5, max_dt=1.0, gallery=None, app_weight=0.8, app_max=0.6, room_bounds=None, lock_votes=5, switch_confirm=10, sticky_bonus=0.25):
         self.frames = [f for f in frames if f.get('people')]
         self.times = np.array([f['t'] for f in self.frames], float)
         self.to_floor, self.fps, self.vw, self.vh = to_floor, float(fps or 25.0), float(video_wh[0]), float(video_wh[1])
@@ -387,6 +387,16 @@ class GlobalIdLabeler:
         self.gallery = gallery if gallery is not None else {}
         self.app_weight, self.app_max = app_weight, app_max
         self.room_bounds = room_bounds
+        self.lock_votes = max(1, int(lock_votes))
+        self.switch_confirm = max(1, int(switch_confirm))
+        self.sticky_bonus = float(sticky_bonus)
+        self.votes = {}
+        self.locked = {}
+        self._switch_streak = {}
+        self._known_gids = {
+            int(p['id']) for f in self.frames for p in (f.get('people') or []) if p.get('id') is not None
+        }
+        self._alias = {}
 
     def labels(self, idx, recs, work_wh, image=None):
         """Trả {id cục bộ: ID chung} cho một khung hình."""
@@ -410,38 +420,128 @@ class GlobalIdLabeler:
                     xy[i] = clamp_to_room(xy[i, 0], xy[i, 1], self.room_bounds, inset=0.20)
         embs = [appearance_embedding(image, r['box']) if image is not None else None for r in recs]
         pairs = []
+        cand_cost = {}
         for i, r in enumerate(recs):
             if not np.isfinite(xy[i]).all():
                 continue
+            tid = int(r['id'])
+            pref = self.locked.get(tid, self.last.get(tid))
             for q in people:
+                gid = int(q['id'])
                 d = math.hypot(xy[i][0] - q['x'], xy[i][1] - q['y'])
                 if d > self.gate:
                     continue
-                g = self.gallery.get(q['id'])
+                g = self.gallery.get(gid)
                 da = float(1.0 - embs[i] @ g) if embs[i] is not None and g is not None else None
                 if da is not None and da > self.app_max:
                     continue
-                pairs.append((d / self.gate + (self.app_weight * da if da is not None else 0.0), i, q['id']))
+                raw_cost = d / self.gate + (self.app_weight * da if da is not None else 0.0)
+                cand_cost[(tid, gid)] = raw_cost
+                cost = max(0.0, raw_cost - (self.sticky_bonus if pref == gid else 0.0))
+                pairs.append((cost, i, gid))
         pairs.sort()
-        out, used = {}, set()
+
+        inst = {}
+        used_inst = set()
         for _, i, gid in pairs:
-            tid = recs[i]['id']
+            tid = int(recs[i]['id'])
+            if tid not in inst and gid not in used_inst:
+                inst[tid] = gid
+                used_inst.add(gid)
+
+        out, used = {}, set()
+        for r in recs:
+            tid = int(r['id'])
+            if tid not in self.locked:
+                continue
+            lgid = self.locked[tid]
+            igid = inst.get(tid)
+            if igid is not None and igid != lgid:
+                cur_c = cand_cost.get((tid, lgid))
+                new_c = cand_cost.get((tid, igid))
+                strong = (cur_c is None) or (new_c is not None and new_c + 0.15 < cur_c)
+                if strong:
+                    prev_cand, streak = self._switch_streak.get(tid, (None, 0))
+                    streak = streak + 1 if prev_cand == igid else 1
+                    if streak >= self.switch_confirm:
+                        self.locked.pop(tid, None)
+                        self._switch_streak.pop(tid, None)
+                    else:
+                        self._switch_streak[tid] = (igid, streak)
+                else:
+                    self._switch_streak.pop(tid, None)
+            else:
+                self._switch_streak.pop(tid, None)
+            if tid in self.locked and lgid not in used:
+                out[tid] = lgid
+                used.add(lgid)
+
+        for _, i, gid in pairs:
+            tid = int(recs[i]['id'])
             if tid not in out and gid not in used:
                 out[tid] = gid
                 used.add(gid)
         for r in recs:
-            tid = r['id']
+            tid = int(r['id'])
             if tid not in out and self.last.get(tid) is not None and self.last[tid] not in used:
                 out[tid] = self.last[tid]
                 used.add(self.last[tid])
+
+        for tid, gid in out.items():
+            if inst.get(tid) == gid:
+                v = self.votes.setdefault(int(tid), {})
+                v[int(gid)] = v.get(int(gid), 0) + 1
+            if int(tid) not in self.locked and int(tid) in self.votes:
+                v = self.votes[int(tid)]
+                tot = sum(v.values())
+                best_g = max(v, key=v.get)
+                best_c = v[best_g]
+                if best_c >= self.lock_votes and best_c >= 0.6 * tot:
+                    owner = next((k for k, val in self.locked.items() if val == best_g and k != int(tid)), None)
+                    if owner is None or sum(self.votes.get(owner, {}).values()) < best_c:
+                        if owner is not None:
+                            self.locked.pop(owner, None)
+                        self.locked[int(tid)] = int(best_g)
+
         for i, r in enumerate(recs):
-            gid = out.get(r['id'])
+            gid = out.get(int(r['id']))
             if gid is not None and embs[i] is not None:
                 g = self.gallery.get(gid)
                 m = embs[i] if g is None else 0.9 * g + 0.1 * embs[i]
                 self.gallery[gid] = m / max(float(np.linalg.norm(m)), 1e-9)
         self.last.update(out)
+        self._known_gids.update(int(g) for g in out.values())
         return out
+
+    def display_map(self, recs, mapped=None):
+        """Trả map hiển thị {tid cục bộ: ID hiển thị} đảm bảo không bao giờ trùng số trên cùng 1 khung hình."""
+        gm = {int(k): int(v) for k, v in (mapped or {}).items()}
+        disp = {}
+        used = set()
+        for r in recs or ():
+            tid = int(r['id'])
+            if tid in gm and tid not in disp:
+                gid = gm[tid]
+                disp[tid] = gid
+                used.add(gid)
+                self._alias.pop(tid, None)
+        rec_tids = {int(r['id']) for r in (recs or ())}
+        for r in recs or ():
+            tid = int(r['id'])
+            if tid in disp:
+                continue
+            if tid not in used:
+                disp[tid] = tid
+                used.add(tid)
+            else:
+                cand = self._alias.get(tid)
+                if cand is None or cand in used:
+                    pool = used | self._known_gids | rec_tids
+                    cand = (max(pool) + 1) if pool else 1
+                    self._alias[tid] = cand
+                disp[tid] = cand
+                used.add(cand)
+        return disp
 
 
 def make_site_frame_projector(to_floor, video_wh, id_map_fn=None):
@@ -1092,4 +1192,75 @@ def backfill_site_frames_from_engine(frames, timelines, id_maps, mappers, room_b
             people.append(dict(id=int(gid), x=round(float(cx), 3), y=round(float(cy), 3), cams=active_cams))
             present.add(gid)
         out.append(dict(fr, people=people))
+    return smooth_tracks(out, room_bounds=rb, wall_inset=wall_inset)
+
+
+def rebuild_single_cam_frames_from_engine(frames, cam, tl, mapper, room_bounds=None, wall_inset=0.20, margin=1.0):
+    """Dựng lại quỹ đạo sàn 2D cho site 1 camera trực tiếp từ track ByteTrack-DMA-LTC để giữ nguyên ID ổn định."""
+    if not tl or mapper is None or np is None:
+        return frames
+    tl_frames = tl.get('frames') or {}
+    if not tl_frames:
+        return frames
+    fps = max(float(tl.get('fps') or 25.0), 1.0)
+    W = float(tl.get('width') or 1.0)
+    H = float(tl.get('height') or 1.0)
+
+    fi_pairs = []
+    for k in tl_frames:
+        try:
+            fi_pairs.append((int(k), k))
+        except (TypeError, ValueError):
+            continue
+    if not fi_pairs:
+        return frames
+    fi_pairs.sort()
+    fi_vals = np.array([p[0] for p in fi_pairs], int)
+
+    if frames:
+        ts_list = [float(fr.get('t', 0.0)) for fr in frames]
+    else:
+        max_fi = fi_pairs[-1][0]
+        n_steps = max(1, int(math.ceil((max_fi / fps) * 4.0)) + 1)
+        ts_list = [round(k * 0.25, 4) for k in range(n_steps)]
+
+    rb = room_bounds if (room_bounds and len(room_bounds) >= 4) else None
+    max_df = max(2, int(round(0.35 * fps)))
+    out = []
+    for t in ts_list:
+        target_fi = int(round(t * fps))
+        pos_idx = int(np.searchsorted(fi_vals, target_fi))
+        best_pair = None
+        best_df = max_df + 1
+        for cand_i in (pos_idx - 1, pos_idx):
+            if 0 <= cand_i < len(fi_pairs):
+                df = abs(fi_pairs[cand_i][0] - target_fi)
+                if df < best_df:
+                    best_df = df
+                    best_pair = fi_pairs[cand_i]
+        people = []
+        if best_pair is not None and best_df <= max_df:
+            boxes = (tl_frames[best_pair[1]] or [[]])[0]
+            seen_tids = set()
+            for b in boxes:
+                if not isinstance(b, (list, tuple)) or len(b) < 5:
+                    continue
+                tid = int(b[0])
+                if tid in seen_tids:
+                    continue
+                x1, y1, x2, y2 = float(b[1]) * W, float(b[2]) * H, float(b[3]) * W, float(b[4]) * H
+                xy = np.asarray(mapper([(0.5 * (x1 + x2), y2)]), float).reshape(-1, 2)[0]
+                if not np.isfinite(xy).all():
+                    continue
+                px, py = float(xy[0]), float(xy[1])
+                if rb is not None:
+                    bw = max(x2 - x1, 1.0)
+                    bh = max(y2 - y1, 1.0)
+                    in_margin = (rb[0] - margin) <= px <= (rb[2] + margin) and (rb[1] - margin) <= py <= (rb[3] + margin)
+                    if not in_margin and (bh / bw >= 1.65):
+                        continue
+                    px, py = clamp_to_room(px, py, rb, inset=wall_inset)
+                people.append(dict(id=tid, x=round(px, 3), y=round(py, 3), cams=[cam]))
+                seen_tids.add(tid)
+        out.append(dict(t=round(float(t), 4), people=people))
     return smooth_tracks(out, room_bounds=rb, wall_inset=wall_inset)

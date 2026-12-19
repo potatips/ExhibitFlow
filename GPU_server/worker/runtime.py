@@ -35,6 +35,7 @@ from exhibitflow_gpu.floorplan import (  # noqa: E402
     homography_mapper,
     make_site_frame_projector,
     normalize_calibration,
+    rebuild_single_cam_frames_from_engine,
     room_bounds_from,
     select_single_cam_calibration,
     site_fusion,
@@ -164,7 +165,7 @@ class RealRuntime:
         self._cur: dict[str, Optional[str]] = {"id": None}
         self._site_jobs: dict[str, dict[str, Any]] = {}
         self._multis: dict[str, Any] = {}
-        self._app_site_ids: dict[str, Any] = {"labeler": None, "map": {}, "votes": {}}
+        self._app_site_ids: dict[str, Any] = {"labeler": None, "map": {}, "display_map": {}, "votes": {}}
         self._preload_enabled = bool(preload)
         self._parallel_vram_yielded = False
         self.vlm_sync = False
@@ -208,20 +209,19 @@ class RealRuntime:
             def _render_live_global_ids(ctx, p, *a, **k):
                 lab = self._app_site_ids.get("labeler")
                 self._app_site_ids["map"] = {}
+                self._app_site_ids["display_map"] = {}
                 if lab is not None:
                     try:
                         h, w = p.work.shape[:2]
-                        self._app_site_ids["map"] = lab.labels(
-                            p.idx,
-                            [{"id": r["id"], "box": r["box"]} for r in (p.tracks or [])],
-                            (w, h),
-                            image=p.work,
-                        )
+                        recs_now = [{"id": r["id"], "box": r["box"]} for r in (p.tracks or [])]
+                        self._app_site_ids["map"] = lab.labels(p.idx, recs_now, (w, h), image=p.work)
+                        self._app_site_ids["display_map"] = lab.display_map(recs_now, self._app_site_ids["map"])
                         for tid, gid in self._app_site_ids["map"].items():
                             v = self._app_site_ids.setdefault("votes", {}).setdefault(int(tid), {})
                             v[gid] = v.get(gid, 0) + 1
                     except Exception:  # noqa: BLE001
                         self._app_site_ids["map"] = {}
+                        self._app_site_ids["display_map"] = {}
                 return orig_render_live(ctx, p, *a, **k)
 
             eng_mod.render_live = _render_live_global_ids
@@ -231,7 +231,7 @@ class RealRuntime:
             def _put_label_no_hud(img, text, *a, **k):
                 if isinstance(text, str) and text.startswith(("frame ", "pipeline ", "VLM queue")):
                     return None
-                gm = self._app_site_ids.get("map")
+                gm = self._app_site_ids.get("display_map") or self._app_site_ids.get("map")
                 if gm and isinstance(text, str):
                     m = re.match(r"ID (\d+)(.*)$", text)
                     if m and int(m.group(1)) in gm:
@@ -1319,6 +1319,7 @@ class RealRuntime:
                 if self._preload_enabled and self.runner.engine is None:
                     self.runner.preload()
 
+        single_cam_site = len(job["videos"]) == 1
         if not tls:
             import exhibitflow_gpu.settings as efs
 
@@ -1331,26 +1332,39 @@ class RealRuntime:
                     job["cur_cam"] = cam
                     job["log"].append(f"[events] {site['cameras'][cam].get('label', cam)}: analyzing...")
                     try:
-                        self._app_site_ids["labeler"], self._app_site_ids["votes"] = None, {}
+                        self._app_site_ids["labeler"] = None
+                        self._app_site_ids["map"] = {}
+                        self._app_site_ids["display_map"] = {}
+                        self._app_site_ids["votes"] = {}
                         try:
                             vi, spec0, H0 = cam_ctx(cam, path)
                             job["cur_fps"] = vi["fps"]
                             mp0 = cam_mapper(spec0, H0)
-                            self._app_site_ids["labeler"] = GlobalIdLabeler(
-                                result.get("frames", []),
-                                mp0,
-                                vi["fps"],
-                                (vi["width"], vi["height"]),
-                                gallery=gallery,
-                                room_bounds=site.get("room_bounds"),
-                            )
-                            self.runner.frame_projector = make_site_frame_projector(
-                                mp0, (vi["width"], vi["height"]), lambda: self._app_site_ids.get("map") or {}
-                            )
+                            if single_cam_site:
+                                self.runner.frame_projector = make_site_frame_projector(
+                                    mp0, (vi["width"], vi["height"]), None
+                                )
+                                job["log"].append(
+                                    f"[events] {cam}: giữ nguyên ID ổn định của tracker (site 1 camera)"
+                                )
+                            else:
+                                self._app_site_ids["labeler"] = GlobalIdLabeler(
+                                    result.get("frames", []),
+                                    mp0,
+                                    vi["fps"],
+                                    (vi["width"], vi["height"]),
+                                    gallery=gallery,
+                                    room_bounds=site.get("room_bounds"),
+                                )
+                                self.runner.frame_projector = make_site_frame_projector(
+                                    mp0,
+                                    (vi["width"], vi["height"]),
+                                    lambda: self._app_site_ids.get("display_map") or self._app_site_ids.get("map") or {},
+                                )
                         except Exception as exc:  # noqa: BLE001
                             job["log"].append(f"[events] {cam}: không đổi được sang ID chung ({exc})")
                         tls[cam] = self._analyze_video(path, realtime=True) if live_mode else self._analyze_video(path)
-                        id_maps[cam] = {
+                        id_maps[cam] = {} if single_cam_site else {
                             t: max(v, key=v.get) for t, v in self._app_site_ids.get("votes", {}).items() if v
                         }
                     except Exception as exc:  # noqa: BLE001
@@ -1365,6 +1379,8 @@ class RealRuntime:
                 job.pop("cur_cam", None)
                 job.pop("cur_fps", None)
                 self._app_site_ids["labeler"] = None
+                self._app_site_ids["map"] = {}
+                self._app_site_ids["display_map"] = {}
                 self.state.save_settings({"realtime": False, "drop_frames": True, "max_frames": 0})
 
         for cam, tl in tls.items():
@@ -1458,13 +1474,25 @@ class RealRuntime:
                 _, spec_bf, H_bf = cam_ctx(cam, job["videos"][cam])
                 spec_bf = fit_to_video(site["cameras"][cam], int(tl["width"]), int(tl["height"]))
                 mappers_bf[cam] = cam_mapper(spec_bf, H_bf)
-            result["frames"] = backfill_site_frames_from_engine(
-                result.get("frames", []),
-                tls,
-                id_maps,
-                mappers_bf,
-                room_bounds=site.get("room_bounds"),
-            )
+            if single_cam_site and len(tls) == 1:
+                only_cam, only_tl = next(iter(tls.items()))
+                rebuilt = rebuild_single_cam_frames_from_engine(
+                    result.get("frames", []),
+                    only_cam,
+                    only_tl,
+                    mappers_bf[only_cam],
+                    room_bounds=site.get("room_bounds"),
+                )
+                if rebuilt:
+                    result["frames"] = rebuilt
+            else:
+                result["frames"] = backfill_site_frames_from_engine(
+                    result.get("frames", []),
+                    tls,
+                    id_maps,
+                    mappers_bf,
+                    room_bounds=site.get("room_bounds"),
+                )
         except Exception as exc:  # noqa: BLE001
             job["log"].append(f"[events] bỏ qua bù khung hình từ tracker ({type(exc).__name__}: {exc})")
 

@@ -30,6 +30,7 @@ from .calibration import (  # noqa: F401
     normalize_calibration,
     offset_floor_elevation,
     project_rays_to_floor,
+    rebuild_single_cam_frames_from_engine,
     room_bounds_from,
     select_single_cam_calibration,
     smooth_tracks,

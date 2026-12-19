@@ -613,3 +613,73 @@ def test_global_id_labeler_matches_seated_desk_person_and_backfill_prevents_ghos
     }
     filled = backfill_site_frames_from_engine(bf_frames, {"C1": tl}, {"C1": {5: 5}}, {"C1": mp}, room_bounds=[0.0, 0.0, 9.2, 10.6])
     assert [p["id"] for p in filled[1]["people"]] == [6]
+
+
+def test_global_id_labeler_sticky_lock_and_no_duplicate_display_ids() -> None:
+    from exhibitflow_gpu.floorplan import GlobalIdLabeler, floor_mapper
+
+    R = [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]]
+    spec = {
+        "K": [[800.0, 0.0, 480.0], [0.0, 800.0, 270.0], [0.0, 0.0, 1.0]],
+        "R_world_to_camera": R,
+        "t_world_to_camera": [0.0, 0.0, 4.0],
+    }
+    mp = floor_mapper(spec)
+    # Person gid=5 at x=0.0, y=0.0 (maps to u=480, v=270); gid=9 at x=0.5, y=0.0 (u=580, v=270)
+    frames = [
+        {"t": float(k) * 0.1, "people": [{"id": 5, "x": 0.0, "y": 0.0}, {"id": 9, "x": 0.5, "y": 0.0}]}
+        for k in range(10)
+    ]
+    lab = GlobalIdLabeler(frames, mp, 10.0, (960, 540), lock_votes=3, switch_confirm=5)
+
+    # Local tid=2 stays at gid=5 for 3 frames -> becomes locked to gid=5
+    rec_t2 = {"id": 2, "box": [460, 150, 500, 270]}
+    for f in range(3):
+        m = lab.labels(f, [rec_t2], (960, 540))
+        assert m.get(2) == 5
+    assert lab.locked.get(2) == 5
+
+    # Noisy 1-frame jump toward gid=9 (e.g. u=580) must NOT flicker locked tid=2 away from gid=5
+    noisy_t2 = {"id": 2, "box": [560, 150, 600, 270]}
+    m_noisy = lab.labels(3, [noisy_t2], (960, 540))
+    assert m_noisy.get(2) == 5
+
+    # Collision avoidance: local tid=2 maps to gid=5 while unmapped local tid=5 is far away on same frame
+    unmapped_t5 = {"id": 5, "box": [860, 150, 900, 270]}
+    recs = [rec_t2, unmapped_t5]
+    mapped = lab.labels(4, recs, (960, 540))
+    assert mapped.get(2) == 5
+    assert 5 not in mapped
+    disp = lab.display_map(recs, mapped)
+    assert disp[2] == 5
+    assert disp[5] != 5
+    assert len(set(disp.values())) == 2
+
+
+def test_rebuild_single_cam_frames_from_engine_preserves_native_ids() -> None:
+    from exhibitflow_gpu.floorplan import floor_mapper, rebuild_single_cam_frames_from_engine
+
+    R = [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]]
+    spec = {
+        "K": [[800.0, 0.0, 480.0], [0.0, 800.0, 270.0], [0.0, 0.0, 1.0]],
+        "R_world_to_camera": R,
+        "t_world_to_camera": [0.0, 0.0, 4.0],
+    }
+    mp = floor_mapper(spec)
+    noisy_stage1 = [
+        {"t": 0.0, "people": [{"id": 91, "x": 0.0, "y": 0.0, "cams": ["C1"]}]},
+        {"t": 0.25, "people": [{"id": 92, "x": 0.0, "y": 0.0, "cams": ["C1"]}]},
+    ]
+    tl = {
+        "fps": 4.0,
+        "width": 960,
+        "height": 540,
+        "frames": {
+            "0": [[[3, 460 / 960.0, 150 / 540.0, 500 / 960.0, 270 / 540.0, 0]]],
+            "1": [[[3, 460 / 960.0, 150 / 540.0, 500 / 960.0, 270 / 540.0, 0]]],
+        },
+    }
+    rebuilt = rebuild_single_cam_frames_from_engine(noisy_stage1, "C1", tl, mp, room_bounds=[-2.0, -2.0, 2.0, 2.0])
+    assert len(rebuilt) == 2
+    assert [p["id"] for p in rebuilt[0]["people"]] == [3]
+    assert [p["id"] for p in rebuilt[1]["people"]] == [3]

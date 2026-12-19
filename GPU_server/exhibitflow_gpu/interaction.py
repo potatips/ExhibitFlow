@@ -932,6 +932,7 @@ class MissingArtifactDetector:
         st['approached'] = False
         st['anchor_aid'] = None
         st['anchor_xy'] = None
+        st['anchor_frame'] = None
         st['min_nd'] = None
         st['streak_start'] = None
         st['checks'] = 0
@@ -1164,6 +1165,7 @@ class MissingArtifactDetector:
                     approached=False,
                     anchor_xy=None,
                     anchor_aid=None,
+                    anchor_frame=None,
                     min_nd=None,
                     dwell_xy=(cx, cy),
                     dwell_frames=1,
@@ -1201,10 +1203,14 @@ class MissingArtifactDetector:
                     st['approached'] = True
                     st['anchor_xy'] = (cx, cy)
                     st['anchor_aid'] = aid
+                    st['anchor_frame'] = int(frame_idx)
                     st['min_nd'] = nd
+                elif st.get('anchor_aid') == aid:
+                    st['anchor_frame'] = int(frame_idx)
             elif not self.masks and not st['approached'] and st['dwell_frames'] >= max(3, int(round(0.5 * self.fps))):
                 st['approached'] = True
                 st['anchor_xy'] = st['dwell_xy']
+                st['anchor_frame'] = int(frame_idx)
 
     def step(self, frame_idx, recs, work=None, dist_maps=None):
         cfg = _missing_detect_cfg()
@@ -1387,6 +1393,9 @@ class MissingArtifactDetector:
 
         if cfg.get('carry_detect', True):
             carry_thr = float(cfg.get('carry_change_thr', 0.42))
+            approach_ttl_frames = max(1, int(round(float(cfg.get('carry_approach_ttl_sec', 15.0)) * fps)))
+            intact_recent_frames = max(1, int(round(float(cfg.get('carry_intact_recent_sec', 3.0)) * fps)))
+            intact_thr = change_thr * float(cfg.get('carry_intact_ratio', 0.75))
             for rec in recs:
                 tid = int(rec['id'])
                 st = self.carry_tracks.get(tid)
@@ -1396,6 +1405,18 @@ class MissingArtifactDetector:
                 if aid_cand is not None and int(aid_cand) in self.removed_aids:
                     self._clear_carry_anchor(st)
                     continue
+                anchor_frame = st.get('anchor_frame')
+                if anchor_frame is not None and (frame_idx - int(anchor_frame)) > approach_ttl_frames:
+                    self._clear_carry_anchor(st)
+                    continue
+                if aid_cand is not None:
+                    unocc = self.last_unoccluded.get(int(aid_cand))
+                    if unocc is not None:
+                        u_frame, u_score = unocc
+                        if (frame_idx - int(u_frame)) <= intact_recent_frames and float(u_score) <= intact_thr:
+                            st['streak_start'] = None
+                            st['checks'] = 0
+                            continue
                 last_tid = self.last_emit_tid.get(tid)
                 if last_tid is not None and (frame_idx - last_tid) < cooldown_frames:
                     st['streak_start'] = None
@@ -1477,6 +1498,7 @@ class OnlineInteraction:
         self._track_suppressed_aid = {}
         self._track_stealing_aids = defaultdict(set)
         self._track_contact_aids = {}
+        self._removed_at_frame = {}
 
     def _scene_id(self, frame_idx=None):
         if frame_idx is not None and hasattr(self.ctx, 'scene_index'):
@@ -1498,6 +1520,7 @@ class OnlineInteraction:
             self.dist_maps = dict(self._all_dist_maps)
             self.active_aids = set(self._all_masks.keys())
             self.removed_aids = set()
+            self._removed_at_frame = {}
         self.pedestal_ids = {a['id'] for a in artifacts if a.get('pedestal')}
         self.pedestal_foot = {a['id']: a['box'][3] for a in artifacts if a.get('pedestal') and a.get('box') is not None}
         self.missing_detector.reset_scene(artifacts, masks, ref_idx=ref_idx, scene_start=scene_start, ref_frame=ref_frame)
@@ -1569,6 +1592,7 @@ class OnlineInteraction:
                 return False
             self.active_aids.discard(aid)
             self.removed_aids.add(aid)
+            self._removed_at_frame[aid] = max(0, int(getattr(self.ctx, 'last_frame', 0) or 0))
             self.dist_maps.pop(aid, None)
             active_copy = set(self.active_aids)
             rem_open = [self.open_ev.pop(p) for p in [p for p in self.open_ev if p[1] == aid]]
@@ -1587,11 +1611,65 @@ class OnlineInteraction:
                 return False
             self.active_aids.add(aid)
             self.removed_aids.discard(aid)
+            self._removed_at_frame.pop(aid, None)
             self.dist_maps[aid] = self._all_dist_maps[aid]
             active_copy = set(self.active_aids)
         if hasattr(self.ctx, 'update_scene_masks'):
             self.ctx.update_scene_masks(getattr(self.ctx, 'cur_scene', 0), active_copy)
         return True
+
+    def _revoke_restored_stealing(self, aid, frame_idx):
+        """Hạ cảnh báo stealing từ suspect_missing/suspect_carry về NORMAL nếu mask khôi phục nguyên vẹn trong <= 5s."""
+        aid = int(aid)
+        fps = max(float(self.fps or 25.0), 1e-3)
+        max_restore_frames = int(round(float(_missing_detect_cfg().get('fast_restore_revoke_sec', 5.0)) * fps))
+        vlm_results = getattr(getattr(self.ctx, 'vlm', None), 'results', None)
+        board = getattr(self.ctx, 'board', None)
+        to_revoke = []
+        with self._state_lock:
+            removed_f = self._removed_at_frame.pop(aid, None)
+            if removed_f is None or (int(frame_idx) - int(removed_f)) > max_restore_frames:
+                return 0
+            contact_anomaly_tids = {
+                int(t['tid'])
+                for t in self.tasks
+                if not t.get('missing')
+                and t.get('vlm_decision') == 'ANOMALY'
+                and aid in [int(a) for a in (t.get('artifact_ids') or ()) if int(a) >= 0]
+            }
+            for g in self.tasks:
+                aids = [int(a) for a in (g.get('artifact_ids') or ()) if int(a) >= 0]
+                if aid not in aids or not g.get('missing'):
+                    continue
+                if not (g.get('vlm_decision') == 'ANOMALY' and g.get('vlm_behavior') == 'stealing'):
+                    continue
+                tid = int(g['tid'])
+                if tid in contact_anomaly_tids:
+                    continue
+                g['revoked_normal'] = True
+                g['vlm_decision'] = 'NORMAL'
+                g['vlm_behavior'] = 'normal'
+                g.pop('promoted_behavior', None)
+                if isinstance(vlm_results, dict) and g.get('task_id') in vlm_results:
+                    r = vlm_results[g['task_id']]
+                    r['label'] = 'normal'
+                    r['decision'] = 'NORMAL'
+                    r['revoked_by_mask_restore'] = True
+                    if isinstance(r.get('parsed'), dict):
+                        r['parsed']['label'] = 'normal'
+                        r['parsed']['is_anomaly'] = False
+                        ev = str(r['parsed'].get('evidence') or '').strip()
+                        note = '[Revoked: exhibit mask restored intact]'
+                        if note not in ev:
+                            r['parsed']['evidence'] = f'{ev} {note}'.strip()
+                self._track_stealing_aids[tid].discard(aid)
+                if self._track_suppressed_aid.get(tid, (None,))[0] == aid:
+                    self._track_suppressed_aid.pop(tid, None)
+                to_revoke.append((tid, g.get('name'), aid))
+        if board is not None and hasattr(board, 'revoke'):
+            for tid, seg_name, a_id in to_revoke:
+                board.revoke(tid=tid, segment=seg_name, artifact_id=a_id)
+        return len(to_revoke)
 
     def _promote_existing_to_stealing(self, aid, frame_idx):
         aid = int(aid)
@@ -1941,6 +2019,7 @@ class OnlineInteraction:
         newly_removed, newly_restored = self.missing_detector.consume_mask_updates()
         for aid in newly_restored:
             self._pending_missing_aids.pop(int(aid), None)
+            self._revoke_restored_stealing(aid, i)
             self.reactivate_artifact(aid)
         fps = max(float(self.fps or 25.0), 1e-3)
         lookback = max(1, int(round(15.0 * fps)))

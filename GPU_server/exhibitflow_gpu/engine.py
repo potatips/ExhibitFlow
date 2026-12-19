@@ -85,6 +85,60 @@ class AlarmBoard:
                 prev['first_frame'] = min(prev['first_frame'], shown_from)
             self.flag_roots.setdefault(tid, tid)
 
+    def revoke(self, tid=None, segment=None, artifact_id=None):
+        """Gỡ các báo động khớp điều kiện và dựng lại bảng cờ (bao gồm cả track kế thừa)."""
+        with self.lock:
+            kept = []
+            removed = 0
+            for a in self.alarms:
+                match = True
+                if tid is not None and int(a.get('tid', -1)) != int(tid):
+                    match = False
+                if match and segment is not None and a.get('segment') != segment:
+                    match = False
+                if match and artifact_id is not None:
+                    aids = [int(x) for x in (a.get('artifact_ids') or ())]
+                    if int(artifact_id) not in aids:
+                        match = False
+                if match:
+                    removed += 1
+                else:
+                    kept.append(a)
+            if removed == 0:
+                return 0
+            self.alarms = kept
+            new_flagged = {}
+            for a in self.alarms:
+                a_tid = a['tid']
+                shown_from = int(a.get('shown_from', 0))
+                behavior = a.get('behavior')
+                prev = new_flagged.get(a_tid)
+                if prev is None:
+                    new_flagged[a_tid] = dict(behavior=behavior, first_frame=shown_from)
+                else:
+                    if behavior:
+                        cur_r = self._SEVERITY.get(str(prev.get('behavior') or '').lower(), -1)
+                        new_r = self._SEVERITY.get(str(behavior).lower(), -1)
+                        if new_r >= cur_r:
+                            prev['behavior'] = behavior
+                    prev['first_frame'] = min(prev['first_frame'], shown_from)
+            for child_tid in list(self.inherited_from.keys()):
+                root = self.flag_roots.get(child_tid)
+                if root in new_flagged:
+                    if child_tid not in new_flagged:
+                        old_ff = self.flagged.get(child_tid, {}).get('first_frame', new_flagged[root]['first_frame'])
+                        new_flagged[child_tid] = dict(behavior=new_flagged[root].get('behavior'), first_frame=old_ff)
+                elif child_tid not in new_flagged:
+                    self.inherited_from.pop(child_tid, None)
+                    self.flag_roots.pop(child_tid, None)
+            for t in list(self.flag_roots.keys()):
+                if t not in new_flagged:
+                    self.flag_roots.pop(t, None)
+            for t in new_flagged:
+                self.flag_roots.setdefault(t, t)
+            self.flagged = new_flagged
+            return removed
+
     def inherit(self, new_tid, src_tid, frame):
         """Kế thừa cờ ANOMALY từ src_tid sang new_tid tại frame (giữ nguyên self.alarms cho báo động gốc)."""
         new_tid, src_tid, frame = int(new_tid), int(src_tid), int(frame)
@@ -1254,6 +1308,9 @@ def finalize_video(ctx):
         if g.get('promoted_behavior'):
             decision = 'ANOMALY'
             behavior = g['promoted_behavior']
+        if g.get('revoked_normal'):
+            decision = 'NORMAL'
+            behavior = 'normal'
         parsed = (r or {}).get('parsed') or {}
         g.update(decision=decision, behavior=behavior, vlm_conf=conf, vlm_evidence=parsed.get('evidence'),
                  vlm_status=(r or {}).get('status', g.get('vlm_status', 'not_run')), t_alarm=(r or {}).get('t_done'))

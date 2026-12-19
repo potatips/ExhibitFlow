@@ -38,7 +38,7 @@ def setup(args, cam):
     lab = site_events.GlobalIdLabeler(
         args.get('frames') or [], mapper, args['fps'], tuple(args['wh']), gallery={}, room_bounds=args.get('room_bounds')
     )
-    ids = dict(map={}, votes={})
+    ids = dict(map={}, display_map={}, votes={})
     root = Path(args['root'])
 
     orig_run_video = svc.run_video
@@ -51,7 +51,7 @@ def setup(args, cam):
         _apply_det_conf(runner, args.get('det_conf'))
         if runner is not None:
             runner.frame_projector = site_events.make_site_frame_projector(
-                mapper, args['wh'], lambda: {int(k): int(v) for k, v in ids['map'].items()}
+                mapper, args['wh'], lambda: {int(k): int(v) for k, v in (ids.get('display_map') or ids.get('map') or {}).items()}
             )
         prev_cal = svc.RT.get('pose_gate_calibration')
         if args.get('spec') and args.get('room_bounds'):
@@ -85,14 +85,18 @@ def setup(args, cam):
 
     def render_live(ctx, p, *a, **k):
         ids['map'] = {}
+        ids['display_map'] = {}
         try:
             h, w = p.work.shape[:2]
-            ids['map'] = lab.labels(p.idx, [dict(id=r['id'], box=r['box']) for r in (p.tracks or [])], (w, h), image=p.work)
+            recs_now = [dict(id=r['id'], box=r['box']) for r in (p.tracks or [])]
+            ids['map'] = lab.labels(p.idx, recs_now, (w, h), image=p.work)
+            ids['display_map'] = lab.display_map(recs_now, ids['map'])
             for tid, gid in ids['map'].items():
                 v = ids['votes'].setdefault(str(int(tid)), {})
                 v[str(gid)] = v.get(str(gid), 0) + 1
         except Exception:  # noqa: BLE001
             ids['map'] = {}
+            ids['display_map'] = {}
         return orig_render(ctx, p, *a, **k)
 
     eng_mod.render_live = render_live
@@ -102,10 +106,11 @@ def setup(args, cam):
     def put_label(img, text, *a, **k):
         if isinstance(text, str) and text.startswith(('frame ', 'pipeline ', 'VLM queue')):
             return None
-        if ids['map'] and isinstance(text, str):
+        gm = ids.get('display_map') or ids.get('map')
+        if gm and isinstance(text, str):
             m = re.match(r'ID (\d+)(.*)$', text)
-            if m and int(m.group(1)) in ids['map']:
-                text = f'ID {ids["map"][int(m.group(1))]}' + m.group(2)
+            if m and int(m.group(1)) in gm:
+                text = f'ID {gm[int(m.group(1))]}' + m.group(2)
         return orig_put(img, text, *a, **k)
 
     eng_mod.put_label = put_label

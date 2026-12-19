@@ -2206,6 +2206,186 @@ def test_bystander_missing_stealing_downgraded_while_real_suspect_promoted(tmp_p
     assert 7 in inter5._track_stealing_aids[6]
 
 
+def test_carry_detect_blocked_when_exhibit_intact_or_approach_expired():
+    import exhibitflow_gpu.interaction as ei
+
+    H, W = 180, 320
+    mk0 = np.zeros((H, W), dtype=bool)
+    mk0[30:70, 40:90] = True
+    art0 = {'id': 5, 'box': [40.0, 30.0, 90.0, 70.0], 'label': 'painting'}
+    img_intact = _painting_frame(has_painting=True)
+    img_empty = _painting_frame(has_painting=False)
+
+    md = ei.MissingArtifactDetector(fps=10.0)
+    md.reset_scene([art0], {5: mk0}, ref_idx=0, ref_frame=img_intact)
+    # Build dist_map for artifact 5
+    import cv2
+    dm = {5: cv2.distanceTransform((1 - mk0.astype(np.uint8)), cv2.DIST_L2, 5)}
+
+    # Frame 10: person 1 approaches exhibit 5 (near) -> anchored at f=10
+    rec_near = {'id': 1, 'box': [35.0, 25.0, 95.0, 150.0]}
+    md.step(10, [rec_near], work=img_intact, dist_maps=dm)
+    assert md.carry_tracks[1]['approached'] is True
+    assert md.carry_tracks[1]['anchor_aid'] == 5
+    assert md.carry_tracks[1]['anchor_frame'] == 10
+
+    # Frame 20..50: person 1 moves away with changed foreground appearance, but exhibit 5 is INTACT on wall
+    rec_far_changed = {'id': 1, 'box': [260.0, 30.0, 310.0, 100.0]}
+    work_changed_person = img_intact.copy()
+    work_changed_person[30:100, 260:310] = (10, 200, 10)  # big patch change on person only
+    for f in range(20, 55, 5):
+        evs = md.step(f, [rec_far_changed], work=work_changed_person, dist_maps=dm)
+        assert not [e for e in evs if e.get('carry')], f'Should not emit carry while exhibit intact at f={f}'
+
+    # Frame 200 (>15s after anchor_frame=10 at 10fps): even if exhibit becomes occluded/stale, TTL expires anchor
+    md.last_unoccluded.pop(5, None)
+    evs_ttl = md.step(200, [rec_far_changed], work=work_changed_person, dist_maps=dm)
+    assert not [e for e in evs_ttl if e.get('carry')]
+    assert md.carry_tracks[1]['approached'] is False
+
+    # Re-approach at f=210, then exhibit is occluded (unverified on wall) -> carry_detect DOES fire
+    md.step(210, [rec_near], work=img_intact, dist_maps=dm)
+    assert md.carry_tracks[1]['approached'] is True
+    rec_occ = {'id': 99, 'box': [38.0, 28.0, 92.0, 72.0]}
+    fired = []
+    for f in range(215, 245, 5):
+        fired.extend(md.step(f, [rec_far_changed, rec_occ], work=work_changed_person, dist_maps=dm))
+    assert any(e.get('carry') and e.get('artifact_id') == 5 for e in fired)
+
+
+def test_fast_mask_restore_revokes_missing_only_stealing_and_preserves_slow_or_contact(tmp_path: Path):
+    import exhibitflow_gpu.engine as ee
+    import exhibitflow_gpu.interaction as ei
+
+    def _setup(removed_at=100, with_contact=False, other_alarm=False):
+        H, W = 180, 320
+        mk5 = np.zeros((H, W), dtype=bool)
+        mk5[30:70, 40:90] = True
+        art5 = {'id': 5, 'box': [40.0, 30.0, 90.0, 70.0], 'label': 'painting'}
+        img_intact = _painting_frame(has_painting=True)
+        run_dir = tmp_path / f'run_{removed_at}_{with_contact}_{other_alarm}'
+        run_dir.mkdir(parents=True, exist_ok=True)
+        ctx = types.SimpleNamespace(
+            dir=run_dir,
+            exp='exp',
+            key='cam1',
+            Sst=1.0,
+            fps=10.0,
+            n=400,
+            cur_scene=0,
+            last_frame=removed_at,
+            store=types.SimpleNamespace(size=(W, H), oldest=lambda: 0, get=lambda _f: img_intact),
+            tracks={},
+            artifact_by_id={5: art5},
+            art=types.SimpleNamespace(contours={5: []}),
+            get_ref_frame=lambda _idx: (0, img_intact),
+            board=ee.AlarmBoard(),
+            vlm=types.SimpleNamespace(is_null=False, async_export=False, results={}, submit=lambda *_a, **_k: None),
+            on_vlm_result=lambda *_a, **_k: None,
+            d={'H': H, 'W': W},
+            scenes=[{'start': 0, 'ref_idx': 0, 'artifacts': [art5], 'masks': {5: mk5}, 'union': mk5, 'dist': None}],
+            _scene_mask_lock=__import__('threading').Lock(),
+        )
+        ctx.update_scene_masks = types.MethodType(ee.VideoRun.update_scene_masks, ctx)
+        inter = ei.OnlineInteraction(ctx)
+        ctx.inter = inter
+        inter.set_artifacts([art5], {5: mk5}, ref_idx=0, ref_frame=img_intact)
+
+        g_carry = {
+            'name': 'seg_carry',
+            'task_id': 'exp/cam1/seg_carry',
+            'tid': 1,
+            'artifact_ids': [5],
+            'start': removed_at - 10,
+            'end': removed_at,
+            'peak': removed_at - 5,
+            'window': [removed_at - 15, removed_at],
+            'missing': True,
+            'carry': True,
+            'samples': [removed_at - 5],
+            'events': [{'eid': 0, 'track_id': 1, 'artifact_id': 5, 'hand': 'suspect_carry', 'start_frame': removed_at - 10, 'end_frame': removed_at}],
+        }
+        inter.events.extend(g_carry['events'])
+        inter.tasks.append(g_carry)
+        ctx.vlm.results['exp/cam1/seg_carry'] = {
+            'status': 'ok',
+            'label': 'stealing',
+            'parsed': {'label': 'stealing', 'is_anomaly': True, 'evidence': 'suspect carry'},
+            't_done': 1.0,
+        }
+        inter.on_vlm_decision(
+            {'task_id': 'exp/cam1/seg_carry', 'tid': 1, 'artifact_ids': [5], 'missing': True, 'carry': True},
+            ctx.vlm.results['exp/cam1/seg_carry'],
+            'ANOMALY',
+            'stealing',
+        )
+        ctx.board.add(dict(tid=1, behavior='stealing', conf=0.9, segment='seg_carry', shown_from=removed_at, artifact_ids=[5]))
+        ctx.board.inherit(11, 1, removed_at + 2)
+
+        if with_contact:
+            g_touch = {
+                'name': 'seg_touch',
+                'task_id': 'exp/cam1/seg_touch',
+                'tid': 1,
+                'artifact_ids': [5],
+                'start': removed_at - 20,
+                'end': removed_at - 12,
+                'peak': removed_at - 15,
+                'window': [removed_at - 25, removed_at - 10],
+                'missing': False,
+                'vlm_decision': 'ANOMALY',
+                'vlm_behavior': 'touching',
+                'samples': [removed_at - 15],
+                'events': [{'eid': 1, 'track_id': 1, 'artifact_id': 5, 'hand': 'right', 'start_frame': removed_at - 20, 'end_frame': removed_at - 12}],
+            }
+            inter.events.extend(g_touch['events'])
+            inter.tasks.append(g_touch)
+            ctx.vlm.results['exp/cam1/seg_touch'] = {'status': 'ok', 'label': 'touching', 'parsed': {'label': 'touching', 'is_anomaly': True}, 't_done': 0.5}
+            ctx.board.add(dict(tid=1, behavior='touching', conf=0.85, segment='seg_touch', shown_from=removed_at - 12, artifact_ids=[5]))
+
+        if other_alarm:
+            ctx.board.add(dict(tid=1, behavior='touching', conf=0.8, segment='seg_other', shown_from=removed_at - 30, artifact_ids=[9]))
+
+        return ctx, inter, g_carry
+
+    # Case A: Fast restore (<= 5s -> 30 frames @ 10fps) revokes missing-only stealing & clears inherited red box
+    ctx_a, inter_a, g_a = _setup(removed_at=100)
+    inter_a.missing_detector._newly_restored.append(5)
+    inter_a._update_missing_detect(130, [])
+    assert g_a['revoked_normal'] is True
+    assert g_a['vlm_decision'] == 'NORMAL'
+    assert ctx_a.vlm.results['exp/cam1/seg_carry']['label'] == 'normal'
+    assert 5 not in inter_a._track_stealing_aids[1]
+    assert 1 not in ctx_a.board.flagged
+    assert 11 not in ctx_a.board.flagged
+    ee.finalize_video(ctx_a)
+    assert g_a['decision'] == 'NORMAL'
+    assert g_a['behavior'] == 'normal'
+
+    # Case B: Slow restore (> 5s -> 80 frames @ 10fps) keeps stealing alert
+    ctx_b, inter_b, g_b = _setup(removed_at=100)
+    inter_b.missing_detector._newly_restored.append(5)
+    inter_b._update_missing_detect(180, [])
+    assert not g_b.get('revoked_normal')
+    assert g_b['vlm_decision'] == 'ANOMALY'
+    assert 1 in ctx_b.board.flagged
+
+    # Case C: Fast restore with separate real hand-contact ANOMALY on exhibit 5 keeps alert
+    ctx_c, inter_c, g_c = _setup(removed_at=100, with_contact=True)
+    inter_c.missing_detector._newly_restored.append(5)
+    inter_c._update_missing_detect(130, [])
+    assert not g_c.get('revoked_normal')
+    assert 1 in ctx_c.board.flagged
+
+    # Case D: Fast restore when track also has touching on another exhibit (#9) downgrades board severity to touching
+    ctx_d, inter_d, g_d = _setup(removed_at=100, other_alarm=True)
+    inter_d.missing_detector._newly_restored.append(5)
+    inter_d._update_missing_detect(130, [])
+    assert g_d['revoked_normal'] is True
+    assert ctx_d.board.flagged[1]['behavior'] == 'touching'
+    assert ctx_d.board.flagged[11]['behavior'] == 'touching'
+
+
 
 
 
