@@ -73,7 +73,8 @@ PIPE_OPTS = {
     "tuning": _tuning.validate_tuning,
 }
 MAKE_MAP = os.environ.get("EXHIBITFLOW_MAKE_MAP", "1") != "0"
-SITE_MAX_SECONDS = float(os.environ.get("EXHIBITFLOW_SITE_MAX_SECONDS", "30"))
+_raw_site_max = float(os.environ.get("EXHIBITFLOW_SITE_MAX_SECONDS", "0") or 0)
+SITE_MAX_SECONDS: Optional[float] = _raw_site_max if _raw_site_max > 0 else None
 
 
 _VLM_SKIP_DIRS = {"clean", "marked", "marked_512"}
@@ -1155,7 +1156,7 @@ class RealRuntime:
                 "render_live": True,
                 "make_map": False,
                 "map_image": "auto",
-                "max_frames": int(SITE_MAX_SECONDS * info["fps"]),
+                "max_frames": int(SITE_MAX_SECONDS * info["fps"]) if SITE_MAX_SECONDS else 0,
                 "vlm_sync": self.vlm_sync,
             }
         )
@@ -1257,7 +1258,11 @@ class RealRuntime:
                     st_vlm = SharedVLMServer.instance().status()
                     if st_vlm.get("state") == "ready" and st_vlm.get("url"):
                         vlm_url = st_vlm["url"]
-                maxf = int(SITE_MAX_SECONDS * max(_video_info(p)["fps"] for p in job["videos"].values()))
+                maxf = (
+                    int(SITE_MAX_SECONDS * max(_video_info(p)["fps"] for p in job["videos"].values()))
+                    if SITE_MAX_SECONDS
+                    else 0
+                )
                 job["log"].append(f"[events] chạy song song {len(job['videos'])} camera...")
 
                 def _on_par_frame(cam_id, fps_v, fi_v, seq_v, jpg_v, ppl_v, alerts_v):

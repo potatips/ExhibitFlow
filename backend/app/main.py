@@ -1865,6 +1865,160 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return _serve_artifact(key)
         raise HTTPException(404, "Không có file")
 
+    @app.get("/api/site-jobs/{job_id}/cams/{cam}/alerts/{alert_ref}/clip", dependencies=media_auth)
+    async def site_job_cam_alert_clip(job_id: str, cam: str, alert_ref: str) -> Response:
+        job = _get_job_or_404(job_id)
+        if job.get("job_type") != "site":
+            raise HTTPException(404, "Không tìm thấy site-job này")
+        try:
+            safe_cam = validate_key(cam)
+        except ValueError as exc:
+            raise HTTPException(400, f"Tên camera không hợp lệ: {exc}") from exc
+        if "/" in safe_cam:
+            raise HTTPException(400, "Tên camera không hợp lệ")
+        if (
+            not alert_ref
+            or any(c in alert_ref for c in ("/", "\\", "\x00"))
+            or alert_ref in (".", "..")
+        ):
+            raise HTTPException(400, "Mã cảnh báo không hợp lệ")
+        if not job.get("artifacts_synced"):
+            raise HTTPException(404, "Chưa đồng bộ clip cảnh báo cho site-job này")
+
+        cam_prefix = f"site_jobs/{job_id}/cams/{safe_cam}"
+        task_name: str | None = None
+        start_s: Any = None
+        end_s: Any = None
+
+        cam_res_key = f"{cam_prefix}/result.json"
+        if artifacts.exists(cam_res_key):
+            try:
+                cam_res = json.loads(artifacts.get_bytes(cam_res_key).decode("utf-8"))
+                for idx, ev in enumerate(cam_res.get("events") or []):
+                    ev_id_str = str(ev.get("event_id") if ev.get("event_id") is not None else "")
+                    norm_ev_id = str(ev.get("event_id") or f"e{idx + 1}")
+                    ev_task = str(ev.get("task") or "")
+                    if alert_ref in (ev_id_str, norm_ev_id, ev_task):
+                        task_name = ev_task or None
+                        start_s = ev.get("start_time_s", ev.get("start_s"))
+                        end_s = ev.get("end_time_s", ev.get("end_s"))
+                        break
+            except Exception:  # noqa: BLE001
+                pass
+
+        if start_s is None and end_s is None:
+            site_res_key = f"site_jobs/{job_id}/site_result.json"
+            if artifacts.exists(site_res_key):
+                try:
+                    site_res = json.loads(artifacts.get_bytes(site_res_key).decode("utf-8"))
+                    for ev in site_res.get("events") or []:
+                        if str(ev.get("id")) == alert_ref:
+                            start_s = ev.get("t0")
+                            end_s = ev.get("t1")
+                            break
+                except Exception:  # noqa: BLE001
+                    pass
+
+        cands = [f"{cam_prefix}/vlm_inputs/{alert_ref}/clip.mp4"]
+        if task_name:
+            cands.append(f"{cam_prefix}/vlm_inputs/{task_name}/clip.mp4")
+        cands.append(f"{cam_prefix}/alerts/{alert_ref}/clip.mp4")
+        for cand in cands:
+            if artifacts.exists(cand):
+                return _serve_artifact(
+                    cand, media_type="video/mp4", headers={"Cache-Control": "no-store"}
+                )
+
+        ffmpeg_exe = shutil.which("ffmpeg")
+        if ffmpeg_exe and (start_s is not None or end_s is not None):
+            s_val = float(start_s if start_s is not None else end_s)
+            e_val = float(end_s if end_s is not None else start_s)
+            if e_val < s_val:
+                s_val, e_val = e_val, s_val
+            t0 = max(0.0, s_val - 0.5)
+            dur = max(1.5, min(30.0, (e_val - s_val) + 1.0))
+
+            src_key: str | None = None
+            vid_cands = [f"{cam_prefix}/live.mp4", f"site_jobs/{job_id}/videos/{safe_cam}.mp4"]
+            for k in artifacts.list_keys(f"site_jobs/{job_id}/videos/"):
+                if Path(k).stem == safe_cam:
+                    vid_cands.append(k)
+            cam_videos = job.get("cam_videos") or {}
+            if safe_cam in cam_videos:
+                vid_cands.append(cam_videos[safe_cam])
+            for vc in vid_cands:
+                if vc and artifacts.exists(vc):
+                    src_key = vc
+                    break
+
+            if src_key:
+                cache_key = (
+                    f"{cam_prefix}/vlm_inputs/{task_name}/clip.mp4"
+                    if task_name
+                    else f"{cam_prefix}/alerts/{alert_ref}/clip.mp4"
+                )
+                local_src = artifacts.local_path(src_key)
+                with tempfile.TemporaryDirectory(prefix="ef_site_clip_") as td:
+                    td_p = Path(td)
+                    if local_src is None or not local_src.is_file():
+                        in_path = td_p / "input.mp4"
+                        in_path.write_bytes(artifacts.get_bytes(src_key))
+                    else:
+                        in_path = local_src
+                    out_path = td_p / "clip.mp4"
+                    cmd = [
+                        ffmpeg_exe,
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-ss",
+                        f"{t0:.3f}",
+                        "-i",
+                        str(in_path),
+                        "-t",
+                        f"{dur:.3f}",
+                        "-an",
+                        "-c:v",
+                        "libx264",
+                        "-preset",
+                        "ultrafast",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-movflags",
+                        "+faststart",
+                        "-y",
+                        str(out_path),
+                    ]
+                    proc = await asyncio.create_subprocess_exec(
+                        *cmd,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                    try:
+                        await asyncio.wait_for(proc.communicate(), timeout=20.0)
+                    except asyncio.TimeoutError:
+                        with contextlib.suppress(ProcessLookupError):
+                            proc.kill()
+                        with contextlib.suppress(Exception):
+                            await proc.wait()
+                        proc = None
+                    if (
+                        proc is not None
+                        and proc.returncode == 0
+                        and out_path.is_file()
+                        and out_path.stat().st_size > 0
+                    ):
+                        artifacts.put_bytes(
+                            cache_key, out_path.read_bytes(), content_type="video/mp4"
+                        )
+                        return _serve_artifact(
+                            cache_key,
+                            media_type="video/mp4",
+                            headers={"Cache-Control": "no-store"},
+                        )
+
+        raise HTTPException(404, "Không tìm thấy clip.mp4 cho cảnh báo này")
+
     @app.get("/api/site-jobs/{job_id}/live", dependencies=media_auth)
     async def site_live_frame(job_id: str) -> Response:
         job = _get_job_or_404(job_id)

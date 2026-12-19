@@ -325,7 +325,7 @@ Classify ONLY the red-box person's behavior toward the blue-outlined exhibit:
 - "touching": hand clearly makes physical contact with the blue-outlined exhibit, exhibit stays flat and in place
 - "holding": person lifts, tilts, peels off the wall, holds, or moves the blue-outlined exhibit
 - "stealing": person detaches/removes the blue-outlined exhibit from the wall, carries it away, hides it (bag/clothes), or the exhibit is missing afterwards
-- "uncertain": the visitor reaches directly to the blue-outlined exhibit's edge/surface at matching depth, but another person, body part, or low resolution occludes the exact contact point so physical contact cannot be confirmed or ruled out
+- "uncertain": the visitor reaches directly to the blue-outlined exhibit's edge/surface at matching depth, but another person or object physically blocks the exact contact point so contact cannot be confirmed or ruled out
 Answer JSON only:
 {{"label": "...", "confidence": 0.0, "contact_frames": [], "evidence": "<one sentence>"}}
 "contact_frames" = the Frame numbers (1..{n}) in which the red-box person's hand is VISIBLY touching/holding the exhibit (empty list if never). Do not include frames where the hand is only approaching or gesturing.''')
@@ -333,7 +333,7 @@ MISSING_PROMPT_TEMPLATE = _PromptTemplate('''You are a museum security analyst. 
 (about {dt:.2f}s apart, in order) cropped around ONE visitor marked with a RED box labeled "ID {tid}". \
 A thin BLUE outline marks the ONE target exhibit to evaluate.
 {before_note}IMPORTANT: Image 1 is BEFORE (the exhibit inside the BLUE outline is intact on the wall/pedestal). \
-Compare Image 1 against the later frames for ONLY the single exhibit inside the BLUE outline: if that exhibit is now MISSING/removed from its spot or being taken/carried away by ID {tid}, answer "stealing" (even if ID {tid} is touching a nearby area, if the outlined exhibit disappeared after ID {tid} interacted with it, answer "stealing").
+Compare Image 1 (BEFORE) directly against the FINAL frame (Image {n}) for ONLY the single exhibit inside the BLUE outline: even if the exhibit is still visible in middle frames while being detached or pulled, if the exhibit inside the BLUE outline is MISSING/removed (empty wall) in the FINAL frame or being taken/carried away by ID {tid}, answer "stealing" (even if ID {tid} is touching a nearby area, if the outlined exhibit disappeared after ID {tid} interacted with it, answer "stealing").
 Classify ONLY the red-box person's behavior toward the blue-outlined exhibit:
 - "normal": blue-outlined exhibit is still intact in place and person does not touch or take it
 - "touching": hand clearly makes physical contact with the blue-outlined exhibit, exhibit stays in place
@@ -349,15 +349,15 @@ SYSTEM_PROMPT = ('You are a careful CCTV analyst for a museum. Judge only what i
                  'pointing from behind while walking/shifting, is normal. Touching means standing close to the wall or '
                  'exhibit pedestal/base with hand or fingers clearly resting on, pressing, or contacting the surface or '
                  'edge of the blue-outlined exhibit or its pedestal. If the visitor reaches directly to the exhibit at '
-                 'matching depth but another person or low resolution occludes the exact contact point, answer '
+                 'matching depth but another person or object physically blocks the exact contact point, answer '
                  '"uncertain" rather than "normal". Always answer with a single JSON object and nothing else.')
 
 MISSING_SYSTEM_PROMPT = (
     'You are a careful CCTV analyst for a museum checking whether the ONE blue-outlined exhibit is missing or stolen. '
-    'Compare Image 1 (BEFORE, exhibit intact on the wall/pedestal) against the later frames for ONLY the blue-outlined spot. '
-    'If the exhibit that was inside the blue outline in Image 1 is now missing/empty wall in later frames, or the red-box '
+    'Compare Image 1 (BEFORE, exhibit intact on the wall/pedestal) directly against the FINAL frame for ONLY the blue-outlined spot. '
+    'Even if the exhibit is still visible in middle frames while being detached or pulled, if the spot inside the blue outline in Image 1 is now missing/empty wall in the final frame, or the red-box '
     'visitor is holding/carrying/removing it — even if the visitor has already stepped away from the wall — answer "stealing". '
-    'If the exhibit is still intact in place or only temporarily occluded by a person without being removed, answer "normal". '
+    'If the exhibit is still intact in place in the final frame or only temporarily occluded by a person without being removed, answer "normal". '
     'Always answer with a single JSON object and nothing else.'
 )
 

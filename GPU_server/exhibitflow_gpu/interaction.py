@@ -521,7 +521,7 @@ def _min_dist_to_artifacts(rec, art_boxes):
 
 
 def _select_missing_samples(ctx, g, ws, we, n_seq=3):
-    """Chọn 2-3 frame đại diện cho suspect_missing (gần/chạm nhất + ngữ cảnh + AFTER) -> tổng 3-4 ảnh gồm BEFORE."""
+    """Chọn 1 frame tiếp xúc/tiếp cận + các frame AFTER khi hiện vật đã biến mất -> ưu tiên thấy rõ trạng thái mất ở cuối."""
     avail = [fi for fi in range(ws, we + 1) if ctx.store.get(fi) is not None]
     if not avail:
         return []
@@ -529,32 +529,41 @@ def _select_missing_samples(ctx, g, ws, we, n_seq=3):
     if len(avail) <= n_seq:
         return avail
     tid = g['tid']
+    ev_start = int(g.get('start', avail[0]))
     peak = int(g.get('peak') if g.get('peak') is not None else avail[len(avail) // 2])
     art_boxes = [ctx.artifact_by_id[a]['box'] for a in g.get('artifact_ids', []) if a in ctx.artifact_by_id]
     tracked = []
     for fi in avail:
         rec = next((r for r in ctx.tracks.get(fi, []) if r['id'] == tid), None)
         if rec is not None:
-            tracked.append((_min_dist_to_artifacts(rec, art_boxes), abs(fi - peak), fi))
+            tracked.append((_min_dist_to_artifacts(rec, art_boxes), abs(fi - ev_start), fi))
     after_fi = avail[-1]
-    if tracked:
+    pre_tracked = [t for t in tracked if t[2] <= ev_start]
+    if pre_tracked:
+        closest_fi = min(pre_tracked)[2]
+    elif tracked:
         closest_fi = min(tracked)[2]
     else:
-        closest_fi = min(avail, key=lambda f: abs(f - peak))
+        closest_fi = min(avail, key=lambda f: abs(f - ev_start))
     picked = {closest_fi, after_fi}
     if len(picked) < n_seq:
-        cands = [t[2] for t in sorted(tracked) if t[2] not in picked]
-        # Ưu tiên frame tiếp cận/chạm thứ hai cách closest_fi >= 3 frame nếu có, giúp thấy chuyển động trước khi rời đi
-        far_enough = [f for f in cands if abs(f - closest_fi) >= 3 and abs(f - after_fi) >= 3]
-        if far_enough:
-            picked.add(far_enough[0])
-        elif cands:
-            picked.add(cands[0])
-        else:
-            mid = avail[len(avail) // 2]
-            picked.add(mid if mid not in picked else avail[0])
-    if len(picked) < min(2, len(avail)):
-        picked.add(avail[0])
+        after_pool = [f for f in avail if f >= ev_start and f not in picked]
+        target_mid = peak if ev_start <= peak < after_fi else (ev_start + after_fi) // 2
+        if after_pool:
+            unocc_far = [
+                f for f in after_pool
+                if abs(f - closest_fi) >= 3 and abs(f - after_fi) >= 3
+                and not _exhibit_occluded_by_other(ctx, f, tid, art_boxes)
+            ]
+            far_pool = unocc_far or [f for f in after_pool if abs(f - closest_fi) >= 3 and abs(f - after_fi) >= 3]
+            pool = far_pool or after_pool
+            best_after = min(pool, key=lambda f: (abs(f - target_mid), -f))
+            picked.add(best_after)
+    while len(picked) < n_seq:
+        rem = [f for f in avail if f not in picked]
+        if not rem:
+            break
+        picked.add(rem[-1])
     return sorted(picked)[:n_seq]
 
 

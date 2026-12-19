@@ -1247,7 +1247,7 @@ async function runLive(src){
     if(a&&a.img_url)imgs[e.event_id]=await API.mediaUrl(a.img_url);
     else if(e.task)imgs[e.event_id]=await API.blob(id,`files/${key}/vlm_inputs/${e.task}/sheet.jpg`);
     if(a&&a.clip_url)clips[e.event_id]=a.clip_url;
-    else if(e.task&&(e.decision==='ANOMALY'||e.decision==='CANDIDATE'))clips[e.event_id]=`/api/jobs/${id}/alerts/${encodeURIComponent(e.task)}/clip`;
+    else if(e.task||e.event_id!=null)clips[e.event_id]=`/api/jobs/${id}/alerts/${encodeURIComponent(e.task||e.event_id)}/clip`;
   }));
 
   const videoURL=await resolveJobVideoURL(id);
@@ -1622,7 +1622,7 @@ async function runRealtime(src,cam){
     if(a&&a.img_url)imgs[e.event_id]=await API.mediaUrl(a.img_url);
     else if(e.task)imgs[e.event_id]=await API.blob(id,`files/${key}/vlm_inputs/${e.task}/sheet.jpg`);
     if(a&&a.clip_url)clips[e.event_id]=a.clip_url;
-    else if(e.task&&(e.decision==='ANOMALY'||e.decision==='CANDIDATE'))clips[e.event_id]=`/api/jobs/${id}/alerts/${encodeURIComponent(e.task)}/clip`;
+    else if(e.task||e.event_id!=null)clips[e.event_id]=`/api/jobs/${id}/alerts/${encodeURIComponent(e.task||e.event_id)}/clip`;
   }));
 
   const videoURL=await API.mediaUrl(`/api/jobs/${id}/video`);
@@ -1780,12 +1780,13 @@ async function runSite(files,siteId){
   const dur=res.frames.length/(res.fps||1);
   for(const m of map){
     const evs=SITEDATA.events.filter(e=>e.cams.includes(m.cam)).map(e=>({id:e.id,track:e.person_id!=null?e.person_id:'?',art:e.artifact!=null?e.artifact:'?',start:e.t0,end:e.t1,
-      behavior:e.behavior,decision:'ANOMALY',conf:e.conf,reason:e.evidence||'Engine detected anomalous behavior.',review:null,img:null}));
+      behavior:e.behavior,decision:'ANOMALY',conf:e.conf,reason:e.evidence||'Engine detected anomalous behavior.',review:null,img:null,
+      clipUrl:`/api/site-jobs/${id}/cams/${encodeURIComponent(m.cam)}/alerts/${encodeURIComponent(e.id)}/clip`}));
     let data={real:true,raw:null,meta:{duration:dur,camera_id:m.file.name,width:1920,height:1080,nw:960},arts:[],tracks:[],events:evs};
     try{
       const camRes=await(await API.f(`/api/site-jobs/${id}/result/${m.cam}`)).json(),imgs={};
       await Promise.all((camRes.events||[]).filter(e=>e.task).map(async e=>{imgs[e.event_id]=await API.mediaUrl(`/api/site-jobs/${id}/files/${m.cam}/vlm_inputs/${e.task}/sheet.jpg`)}));
-      data=fromResult(camRes,e=>imgs[e.event_id]);
+      data=fromResult(camRes,e=>imgs[e.event_id],e=>`/api/site-jobs/${id}/cams/${encodeURIComponent(m.cam)}/alerts/${encodeURIComponent(e.task||e.event_id)}/clip`);
     }catch(err){console.warn('Could not read result.json for',m.cam,err)}
     const camVideoURL=await API.mediaUrl(`/api/site-jobs/${id}/video/${m.cam}`);
     CAMRES.push({name:m.file.name,label:site.labels[m.cam]||m.cam,cam:m.cam,data,videoURL:camVideoURL,map:MAP})}
@@ -2636,7 +2637,7 @@ async function replaySingleJob(job){
     if(a&&a.img_url)imgs[e.event_id]=await API.mediaUrl(a.img_url);
     else if(e.task)imgs[e.event_id]=await API.blob(id,`files/${job.key||(res.video&&res.video.key)}/vlm_inputs/${e.task}/sheet.jpg`);
     if(a&&a.clip_url)clips[e.event_id]=a.clip_url;
-    else if(e.task&&(e.decision==='ANOMALY'||e.decision==='CANDIDATE'))clips[e.event_id]=`/api/jobs/${id}/alerts/${encodeURIComponent(e.task)}/clip`;
+    else if(e.task||e.event_id!=null)clips[e.event_id]=`/api/jobs/${id}/alerts/${encodeURIComponent(e.task||e.event_id)}/clip`;
   }));
 
   const videoURL=await API.mediaUrl(`/api/jobs/${id}/video`);
@@ -2679,14 +2680,15 @@ async function replaySiteJob(job){
         id:e.id,track:e.person_id!=null?e.person_id:'?',art:e.artifact!=null?e.artifact:'?',
         start:e.t0,end:e.t1,behavior:e.behavior,decision:'ANOMALY',conf:e.conf,
         reason:e.evidence||'Engine detected anomalous behavior.',review:a?a.review:null,
-        img:a&&a.img_url?await API.mediaUrl(a.img_url):null
+        img:a&&a.img_url?await API.mediaUrl(a.img_url):null,
+        clipUrl:`/api/site-jobs/${id}/cams/${encodeURIComponent(camId)}/alerts/${encodeURIComponent(e.id)}/clip`
       };
     }));
     let data={real:true,raw:null,meta:{duration:dur,camera_id:cm.label||`Camera ${camId}`,width:1920,height:1080,nw:960},arts:[],tracks:[],events:evs};
     try{
       const camRes=await(await API.f(`/api/site-jobs/${id}/result/${camId}`)).json(),imgs={};
       await Promise.all((camRes.events||[]).filter(e=>e.task).map(async e=>{imgs[e.event_id]=await API.mediaUrl(`/api/site-jobs/${id}/files/${camId}/vlm_inputs/${e.task}/sheet.jpg`)}));
-      data=fromResult(camRes,e=>imgs[e.event_id]);
+      data=fromResult(camRes,e=>imgs[e.event_id],e=>`/api/site-jobs/${id}/cams/${encodeURIComponent(camId)}/alerts/${encodeURIComponent(e.task||e.event_id)}/clip`);
       data.events.forEach(ev=>{
         const a=savedAlerts.find(x=>String(x.event_id)===String(ev.id)&&(!x.cam||x.cam===camId));
         if(a&&a.review)ev.review=a.review;
@@ -2763,7 +2765,12 @@ async function openAlertClipModal(ev){
   }
 
   const ref=ev.task||(ev.seq!=null?ev.seq:ev.id);
-  const rawPath=ev.clipUrl||((S.jobId&&ref!=null)?`/api/jobs/${S.jobId}/alerts/${encodeURIComponent(ref)}/clip`:null);
+  const isSite=(typeof SITEDATA!=='undefined'&&SITEDATA);
+  const activeCam=(isSite&&typeof CAMRES!=='undefined'&&CAMRES[CAMIDX])?CAMRES[CAMIDX].cam:null;
+  const defaultClipPath=(S.jobId&&ref!=null)
+    ?(activeCam?`/api/site-jobs/${S.jobId}/cams/${encodeURIComponent(activeCam)}/alerts/${encodeURIComponent(ref)}/clip`:`/api/jobs/${S.jobId}/alerts/${encodeURIComponent(ref)}/clip`)
+    :null;
+  const rawPath=ev.clipUrl||defaultClipPath;
   if(!rawPath){
     msg.textContent='No video clip was exported for this alert.';
     return;
@@ -2852,8 +2859,7 @@ $('#alerts').onclick=async e=>{
   if(sk){
     const alEl=sk.closest('.al');
     const ev=alEl&&DATA&&DATA.events?DATA.events.find(x=>String(x.id)===String(alEl.dataset.id)):null;
-    const isSite=(typeof SITEDATA!=='undefined'&&SITEDATA);
-    const hasBackendClip=!!(ev&&!isSite&&(ev.clipUrl||(API.isReady()&&S.jobId&&(ev.task||ev.seq!=null||ev.id!=null))));
+    const hasBackendClip=!!(ev&&(ev.clipUrl||(API.isReady()&&S.jobId&&(ev.task||ev.seq!=null||ev.id!=null))));
     if(ev&&(hasBackendClip||S.mode==='rt'||LIVE||(DATA&&DATA.isRealtime)||!S.videoURL)){
       openAlertClipModal(ev);
       return;

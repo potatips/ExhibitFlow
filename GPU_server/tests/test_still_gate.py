@@ -318,3 +318,51 @@ def test_vlm_disabled_still_exports_null_vlm_clip_and_prompt_validates():
     new_prompt, new_sys = evlm._split_hoisted_prompt(rendered, es.SYSTEM_PROMPT, missing=False)
     assert 'Important rules:' in new_sys
     assert 'Answer JSON only' in new_prompt
+
+
+def test_site_max_seconds_unlimited_and_missing_samples_and_prompts():
+    import numpy as np
+    from types import SimpleNamespace
+    import exhibitflow_gpu.interaction as ei
+    from exhibitflow_gpu import runner as er, settings as es, vlm as evlm
+    from worker import runtime as wr
+
+    # 1. SITE_MAX_SECONDS defaults to None (unlimited) unless EXHIBITFLOW_SITE_MAX_SECONDS > 0
+    assert wr.SITE_MAX_SECONDS is None
+
+    # 2. _select_missing_samples picks 1 pre/contact frame + 2 AFTER-missing frames
+    frame = np.zeros((180, 320, 3), dtype=np.uint8)
+    store = SimpleNamespace(oldest=lambda: 0, get=lambda f: frame if 251 <= f <= 298 else None)
+    tracks = {
+        f: [{'id': 1, 'box': [200.0 + max(0, f - 280) * 2, 50.0, 260.0 + max(0, f - 280) * 2, 170.0]}]
+        for f in range(251, 299)
+    }
+    ctx = SimpleNamespace(
+        Sst=1.0,
+        fps=29.97,
+        store=store,
+        tracks=tracks,
+        artifact_by_id={14: {'id': 14, 'box': [230.0, 60.0, 250.0, 100.0]}},
+    )
+    g_miss = {
+        'tid': 1,
+        'artifact_ids': [14],
+        'start': 280,
+        'end': 298,
+        'peak': 292,
+        'window': [251, 298],
+        'missing': True,
+    }
+    msamples = ei._select_missing_samples(ctx, g_miss, 251, 298, n_seq=3)
+    assert len(msamples) == 3
+    assert 298 in msamples
+    assert sum(1 for f in msamples if f >= 280) >= 2
+
+    # 3. Prompt checks: no "low resolution" in touching prompt; missing prompt formats cleanly
+    assert 'low resolution' not in es.PROMPT_TEMPLATE.lower()
+    assert 'low resolution' not in es.SYSTEM_PROMPT.lower()
+    mtmpl = er.validate_prompt(es.MISSING_PROMPT_TEMPLATE)
+    mrendered = mtmpl.format(n=4, dt=0.33, tid=1, before_note=es.BEFORE_NOTE)
+    m_prompt, m_sys = evlm._split_hoisted_prompt(mrendered, es.MISSING_SYSTEM_PROMPT, missing=True)
+    assert 'FINAL frame' in m_sys
+    assert 'Answer JSON only' in m_prompt

@@ -63,6 +63,8 @@ test("app.js opens alert clip modal for batch backend jobs and handles card clic
   assert.match(handler, /!e\.target\.closest\('button,a'\)\?e\.target\.closest\('\.al'\):null/);
   assert.match(handler, /hasBackendClip/);
   assert.match(handler, /openAlertClipModal\(ev\)/);
+  assert.doesNotMatch(handler, /!isSite/);
+  assert.match(js, /\/api\/site-jobs\/\$\{[^}]+\}\/cams\/\$\{[^}]+\}\/alerts\/\$\{[^}]+\}\/clip/);
 });
 
 test("index.html and app.js support live SAM mask editing and safe stop/force-cancel", () => {
