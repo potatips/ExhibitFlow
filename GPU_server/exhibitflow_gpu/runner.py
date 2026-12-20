@@ -261,7 +261,7 @@ class State:
             self.last_tracks = []
             self.stage_ms = {}
             self._t_jpeg = 0.0
-            self.map_path, self.map_H, self.map_info, self.map_projector = None, None, None, None
+            self.map_path, self.map_H, self.map_info, self.map_projector, self.map_art_projector = None, None, None, None, None
             self.map_version += 1
             self.timeline = {}
             self.scene_contours = []
@@ -514,6 +514,11 @@ class PipelineRunner:
         with ctx._scene_mask_lock:
             for sidx, sc in enumerate(ctx.scenes):
                 active = sc.get('active_aids')
+                ped_by_id = {
+                    int(a['id']): bool(a.get('pedestal'))
+                    for a in (sc.get('artifacts') or [])
+                    if a.get('id') is not None
+                }
                 arts = []
                 for aid, mk in (sc.get('masks') or {}).items():
                     if active is not None and int(aid) not in active:
@@ -525,9 +530,15 @@ class PipelineRunner:
                     if sidx == 0:
                         ys, xs = np.nonzero(mk)
                         if len(xs):
-                            q = self._project_norm_points(st, H_mat, [[xs.mean() / W, ys.max() / Hh]])[0]
+                            u_n, vc_n, vb_n = float(xs.mean()) / W, float(ys.mean()) / Hh, float(ys.max()) / Hh
+                            is_ped = ped_by_id.get(int(aid), False)
+                            art_proj = getattr(st, 'map_art_projector', None)
+                            if art_proj is not None:
+                                q = art_proj(u_n, vc_n, vb_n, pedestal=is_ped)
+                            else:
+                                q = self._project_norm_points(st, H_mat, [[u_n, vb_n]])[0]
                             if np.isfinite(q).all():
-                                map_arts.append(dict(id=int(aid), x=float(q[0]), y=float(q[1])))
+                                map_arts.append(dict(id=int(aid), x=float(q[0]), y=float(q[1]), pedestal=is_ped))
                 scene_contours.append(dict(start=int(sc.get('start', 0)), arts=arts))
         with st.lock:
             st.scene_contours = scene_contours
@@ -864,7 +875,7 @@ class PipelineRunner:
         """Dựng map 2D mét trực tiếp từ file hiệu chuẩn camera (K, R, t)."""
         st = self.state
         try:
-            from .floorplan import FloorplanService, make_calibrated_norm_projector
+            from .floorplan import FloorplanService, make_calibrated_artifact_projector, make_calibrated_norm_projector
             t0 = time.time()
             vp = Path(video)
             out = st.root / 'maps' / f'calib_{vp.stem}_{int(t0)}'
@@ -878,10 +889,17 @@ class PipelineRunner:
                 room_bounds=calibration.get('room_bounds'),
                 floor_elevation=calibration.get('floor_elevation') or spec.get('floor_elevation'),
             )
+            art_proj = make_calibrated_artifact_projector(
+                spec,
+                info['T_world_to_norm'],
+                room_bounds=calibration.get('room_bounds'),
+                floor_elevation=calibration.get('floor_elevation') or spec.get('floor_elevation'),
+            )
             with st.lock:
                 st.map_path = out / 'map.png'
                 st.map_H = info['homography']
                 st.map_projector = proj
+                st.map_art_projector = art_proj
                 st.map_info = dict(method=info['method'], source='calibration', seconds=round(time.time() - t0, 2))
                 st.map_version += 1
             st.log('Map 2D hiệu chuẩn sẵn sàng')

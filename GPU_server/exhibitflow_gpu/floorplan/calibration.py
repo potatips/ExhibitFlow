@@ -1065,6 +1065,35 @@ def make_calibrated_norm_projector(spec, T_world_to_norm, room_bounds=None, wall
     return project
 
 
+def make_calibrated_artifact_projector(spec, T_world_to_norm, room_bounds=None, wall_inset=0.20, floor_elevation=None):
+    """Chiếu hiện vật (u_norm, v_center_norm, v_bottom_norm, pedestal) lên toạ độ map chuẩn hoá [0..1].
+    - Tranh treo tường (pedestal=False) có room_bounds: dùng giao tia 3D với tường phòng (art_match.room_point).
+    - Hiện vật đặt sàn/bệ (pedestal=True) hoặc fallback: chiếu cạnh đáy xuống sàn qua make_calibrated_norm_projector.
+    """
+    from .art_match import room_point
+
+    K = np.asarray(spec['K'], float)
+    sw = float(spec.get('width') or max(2.0 * K[0, 2], 640.0))
+    sh = float(spec.get('height') or max(2.0 * K[1, 2], 360.0))
+    T = np.asarray(T_world_to_norm, float)
+    floor_proj = make_calibrated_norm_projector(
+        spec, T_world_to_norm, room_bounds=room_bounds, wall_inset=wall_inset, floor_elevation=floor_elevation
+    )
+
+    def project_artifact(u_norm, v_center_norm, v_bottom_norm, pedestal=False):
+        if not pedestal and room_bounds is not None and len(room_bounds) >= 4:
+            p = room_point(spec, float(u_norm) * sw, float(v_center_norm) * sh, room_bounds[:4])
+            if p is not None and np.isfinite(p[:2]).all():
+                hom = T @ np.array([float(p[0]), float(p[1]), 1.0], float)
+                if abs(hom[2]) > 1e-12:
+                    uv = hom[:2] / hom[2]
+                    if np.isfinite(uv).all():
+                        return np.asarray(uv, float)
+        return np.asarray(floor_proj([[float(u_norm), float(v_bottom_norm)]])[0], float)
+
+    return project_artifact
+
+
 def backfill_site_frames_from_engine(frames, timelines, id_maps, mappers, room_bounds=None, wall_inset=0.20, margin=1.0, max_dt=0.35, dedup_m=1.0, max_jump_m=1.5):
     """Lấp khoảng trống trên map 2D bằng track từ Engine (timeline.json) khi yolo11n-pose bỏ sót người ngồi/bị che."""
     if not frames or not timelines or not id_maps:

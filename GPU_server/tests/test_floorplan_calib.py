@@ -779,3 +779,47 @@ def test_build_calibrated_map_without_room_bounds_uses_clean_open_scene(tmp_path
     # Dashed open_scene_limit border color (150, 140, 120) and clean floor (237, 231, 216)
     assert np.any(np.all(img == [237, 231, 216], axis=-1))
     assert np.any(np.all(img == [150, 140, 120], axis=-1))
+
+
+def test_calibrated_artifact_projector_maps_wall_paintings_to_back_wall(tmp_path) -> None:
+    import json
+    from pathlib import Path
+
+    np = pytest.importorskip("numpy")
+
+    from exhibitflow_gpu.floorplan import (
+        FloorplanService,
+        make_calibrated_artifact_projector,
+        select_single_cam_calibration,
+    )
+
+    calib_path = Path(__file__).resolve().parents[2] / "calibration_tapo_room.json"
+    raw = json.loads(calib_path.read_text(encoding="utf-8"))
+    spec, rb = select_single_cam_calibration(raw, label="Tapo_Room_Cam1")
+    info = FloorplanService.generate_calibrated_single_cam(
+        spec, tmp_path / "tapo_art_map", room_bounds=rb, log=lambda _m: None
+    )
+
+    art_proj = make_calibrated_artifact_projector(
+        spec,
+        info["T_world_to_norm"],
+        room_bounds=rb,
+        floor_elevation=spec["floor_elevation"],
+    )
+    T_inv = np.linalg.inv(np.asarray(info["T_world_to_norm"], float))
+
+    # Wall-mounted painting (#6 on back wall of Tapo room)
+    uv_wall = art_proj(0.49, 0.21, 0.25, pedestal=False)
+    assert np.isfinite(uv_wall).all()
+    wh = T_inv @ np.array([uv_wall[0], uv_wall[1], 1.0])
+    wx, wy = wh[0] / wh[2], wh[1] / wh[2]
+    assert 0.0 <= wx <= 9.2
+    assert abs(wy - 10.6) < 0.1
+
+    # Pedestal artifact falls back to floor projection inside room_bounds
+    uv_ped = art_proj(0.50, 0.65, 0.72, pedestal=True)
+    assert np.isfinite(uv_ped).all()
+    ph = T_inv @ np.array([uv_ped[0], uv_ped[1], 1.0])
+    px, py = ph[0] / ph[2], ph[1] / ph[2]
+    assert 0.20 - 1e-3 <= px <= 9.2 - 0.20 + 1e-3
+    assert 0.20 - 1e-3 <= py <= 10.6 - 0.20 + 1e-3
