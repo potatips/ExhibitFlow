@@ -84,11 +84,25 @@ def patch_structural_backends(preferred_device=None):
     return dev
 
 
+def _project_pts(matrix, pts):
+    import numpy as np
+
+    arr = np.asarray(pts, dtype=float).reshape(-1, 2)
+    if not len(arr):
+        return np.zeros((0, 2), dtype=float)
+    mat = np.asarray(matrix, dtype=float)
+    hom = np.c_[arr, np.ones(len(arr))] @ mat.T
+    return hom[:, :2] / hom[:, 2:3]
+
+
 def render_clean_floorplan(cfg):
     """Vẽ lại mặt bằng 2D chỉ giữ sàn, tường và cửa, bỏ toàn bộ chữ chú thích/thước đo."""
     import cv2
     import numpy as np
-    from src.geometry import project
+    try:
+        from src.geometry import project
+    except ImportError:
+        project = _project_pts
 
     width, height = cfg['canvas_size']
     matrix = cfg['T_map_to_canvas']

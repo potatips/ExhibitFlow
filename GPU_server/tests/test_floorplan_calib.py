@@ -683,3 +683,99 @@ def test_rebuild_single_cam_frames_from_engine_preserves_native_ids() -> None:
     assert len(rebuilt) == 2
     assert [p["id"] for p in rebuilt[0]["people"]] == [3]
     assert [p["id"] for p in rebuilt[1]["people"]] == [3]
+
+
+def test_tapo_calibration_select_and_clean_map_style(tmp_path) -> None:
+    import json
+    from pathlib import Path
+
+    np = pytest.importorskip("numpy")
+    cv2 = pytest.importorskip("cv2")
+
+    from exhibitflow_gpu.floorplan import (
+        FloorplanService,
+        make_calibrated_norm_projector,
+        select_single_cam_calibration,
+    )
+
+    calib_path = Path(__file__).resolve().parents[2] / "calibration_tapo_room.json"
+    raw = json.loads(calib_path.read_text(encoding="utf-8"))
+
+    spec, rb = select_single_cam_calibration(raw, label="Tapo_Room_Cam1")
+    assert rb == [0.0, 0.0, 9.2, 10.6]
+    assert isinstance(spec.get("floor_elevation"), dict)
+    assert spec["floor_elevation"]["type"] == "piecewise_x"
+
+    out_dir = tmp_path / "tapo_clean_map"
+    info = FloorplanService.generate_calibrated_single_cam(spec, out_dir, room_bounds=rb, log=lambda _m: None)
+    img = cv2.imread(str(out_dir / "map.png"))
+    assert img is not None
+    assert img.shape == (info["canvas"][1], info["canvas"][0], 3)
+
+    # Clean style from render_clean_floorplan:
+    # - background (249, 248, 244)
+    # - room floor fill (237, 231, 216)
+    # - dark walls (58, 57, 45)
+    # - NO FOV blue tint (236, 226, 208) or camera arrow (190, 110, 50)
+    bg_mask = np.all(img == [249, 248, 244], axis=-1)
+    floor_mask = np.all(img == [237, 231, 216], axis=-1)
+    wall_mask = np.all(img == [58, 57, 45], axis=-1)
+    fov_mask = np.all(img == [236, 226, 208], axis=-1)
+    arrow_mask = np.all(img == [190, 110, 50], axis=-1)
+
+    assert int(bg_mask.sum()) > 0
+    assert int(floor_mask.sum()) > 0
+    assert int(wall_mask.sum()) > 0
+    assert int(fov_mask.sum()) == 0
+    assert int(arrow_mask.sum()) == 0
+
+    # Projector uses floor_elevation and clamps into room_bounds (inset 0.20m)
+    proj_fe = make_calibrated_norm_projector(
+        spec,
+        info["T_world_to_norm"],
+        room_bounds=rb,
+        floor_elevation=spec["floor_elevation"],
+    )
+    spec_flat = {k: v for k, v in spec.items() if k != "floor_elevation"}
+    proj_flat = make_calibrated_norm_projector(spec_flat, info["T_world_to_norm"])
+
+    # Left-side door area has Z = -0.665m vs Z = 0m -> different projected norm coordinates
+    uv_fe = proj_fe([[0.15, 0.70]])
+    uv_flat = proj_flat([[0.15, 0.70]])
+    assert np.isfinite(uv_fe).all()
+    assert not np.allclose(uv_fe, uv_flat, atol=1e-3)
+
+    # Very bottom-right corner projects outside room_bounds -> must be clamped inside [0.20..9.00, 0.20..10.40]
+    uv_edge = proj_fe([[0.99, 0.99]])
+    assert np.isfinite(uv_edge).all()
+    T = np.asarray(info["T_world_to_norm"], float)
+    T_inv = np.linalg.inv(T)
+    world_hom = T_inv @ np.array([uv_edge[0, 0], uv_edge[0, 1], 1.0])
+    wx, wy = world_hom[0] / world_hom[2], world_hom[1] / world_hom[2]
+    assert 0.20 - 1e-3 <= wx <= 9.2 - 0.20 + 1e-3
+    assert 0.20 - 1e-3 <= wy <= 10.6 - 0.20 + 1e-3
+
+
+def test_build_calibrated_map_without_room_bounds_uses_clean_open_scene(tmp_path) -> None:
+    np = pytest.importorskip("numpy")
+    cv2 = pytest.importorskip("cv2")
+
+    from exhibitflow_gpu.floorplan import build_calibrated_map
+
+    R = [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]]
+    spec = {
+        "K": [[800.0, 0.0, 480.0], [0.0, 800.0, 270.0], [0.0, 0.0, 1.0]],
+        "R_world_to_camera": R,
+        "t_world_to_camera": [0.0, 0.0, 4.0],
+        "width": 960,
+        "height": 540,
+        "label": "CAM 1",
+    }
+    out_dir = tmp_path / "open_scene_map"
+    info = build_calibrated_map(spec, out_dir, room_bounds=None, log=lambda _m: None)
+    assert info["room_bounds"] is None
+    img = cv2.imread(str(out_dir / "map.png"))
+    assert img is not None
+    # Dashed open_scene_limit border color (150, 140, 120) and clean floor (237, 231, 216)
+    assert np.any(np.all(img == [237, 231, 216], axis=-1))
+    assert np.any(np.all(img == [150, 140, 120], axis=-1))

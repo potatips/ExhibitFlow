@@ -911,8 +911,35 @@ def select_single_cam_calibration(raw, label='CAM 1', cam_key='', filename=''):
             picked = items[0][1]
 
     spec = normalize_calibration(picked, label)
+    fe = floor_elevation_from(picked) or floor_elevation_from(raw)
+    if fe is not None:
+        spec['floor_elevation'] = fe
     room_bounds = room_bounds_from(raw) or room_bounds_from(picked)
     return spec, room_bounds
+
+
+def _rect_walls(x0, y0, x1, y1, kind='observed_wall', prefix='room'):
+    """Tạo 4 tường hình chữ nhật [x0, y0, x1, y1] theo schema của render_clean_floorplan."""
+    dx, dy = float(x1 - x0), float(y1 - y0)
+    specs = [
+        (f'{prefix}_wall_0', [x0, y0], [x1, y0], dx, [0.0, -1.0]),
+        (f'{prefix}_wall_1', [x1, y0], [x1, y1], dy, [1.0, 0.0]),
+        (f'{prefix}_wall_2', [x1, y1], [x0, y1], dx, [0.0, 1.0]),
+        (f'{prefix}_wall_3', [x0, y1], [x0, y0], dy, [-1.0, 0.0]),
+    ]
+    return [
+        dict(
+            id=wid,
+            start=[float(s[0]), float(s[1])],
+            end=[float(e[0]), float(e[1])],
+            length_m=float(length),
+            outward_normal=norm,
+            thickness_m=0.16,
+            openings=[],
+            kind=kind,
+        )
+        for wid, s, e, length, norm in specs
+    ]
 
 
 def build_calibrated_map(spec, out_dir, room_bounds=None, canvas_max=900, log=print):
@@ -920,6 +947,7 @@ def build_calibrated_map(spec, out_dir, room_bounds=None, canvas_max=900, log=pr
     import json
     from pathlib import Path
     import cv2
+    from ._repo_patch import render_clean_floorplan
 
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -935,18 +963,20 @@ def build_calibrated_map(spec, out_dir, room_bounds=None, canvas_max=900, log=pr
 
     poly = visible_polygon(K, R, t, sw, sh)
     if room_bounds is not None:
-        clipped = clip_rect(poly, room_bounds)
-        if len(clipped) >= 3:
-            poly = clipped
-        rx0, ry0, rx1, ry1 = [float(v) for v in room_bounds]
-        m = max(0.5, 0.06 * max(rx1 - rx0, ry1 - ry0))
-        x0, y0, x1, y1 = min(rx0, float(C[0])) - m, min(ry0, float(C[1])) - m, max(rx1, float(C[0])) + m, max(ry1, float(C[1])) + m
+        rx0, ry0, rx1, ry1 = [float(v) for v in room_bounds[:4]]
+        wall_kind = 'observed_wall'
+        m = max(0.6, 0.08 * max(rx1 - rx0, ry1 - ry0))
+        x0 = min(rx0, float(C[0])) - m
+        y0 = min(ry0, float(C[1])) - m
+        x1 = max(rx1, float(C[0])) + m
+        y1 = max(ry1, float(C[1])) + m
     else:
         pts_all = np.vstack([poly, np.array([[C[0], C[1]]], float)]) if len(poly) else np.array([[C[0], C[1]]], float)
-        px0, py0 = pts_all.min(0)
-        px1, py1 = pts_all.max(0)
-        m = max(1.0, 0.1 * max(px1 - px0, py1 - py0, 4.0))
-        x0, y0, x1, y1 = float(px0 - m), float(py0 - m), float(px1 + m), float(py1 + m)
+        rx0, ry0 = [float(v) for v in pts_all.min(0)]
+        rx1, ry1 = [float(v) for v in pts_all.max(0)]
+        wall_kind = 'open_scene_limit'
+        m = max(1.0, 0.08 * max(rx1 - rx0, ry1 - ry0, 4.0))
+        x0, y0, x1, y1 = rx0 - m, ry0 - m, rx1 + m, ry1 + m
 
     span_x = max(x1 - x0, 1.0)
     span_y = max(y1 - y0, 1.0)
@@ -967,59 +997,20 @@ def build_calibrated_map(spec, out_dir, room_bounds=None, canvas_max=900, log=pr
     ], float)
     T_world_to_norm = np.diag([1.0 / cw, 1.0 / ch, 1.0]) @ T_world_to_canvas
 
-    img = np.full((ch, cw, 3), (244, 248, 249), np.uint8)  # #F9F8F4 in BGR
-    step = 1.0 if max(span_x, span_y) <= 18.0 else (2.0 if max(span_x, span_y) <= 45.0 else 5.0)
-    gx = math.floor(x0 / step) * step
-    while gx <= x1 + 1e-6:
-        px = int(round(T_world_to_canvas[0, 0] * gx + T_world_to_canvas[0, 2]))
-        if 0 <= px < cw:
-            cv2.line(img, (px, 0), (px, ch), (218, 224, 228), 1)
-        gx += step
-    gy = math.floor(y0 / step) * step
-    while gy <= y1 + 1e-6:
-        py = int(round(T_world_to_canvas[1, 1] * gy + T_world_to_canvas[1, 2]))
-        if 0 <= py < ch:
-            cv2.line(img, (0, py), (cw, py), (218, 224, 228), 1)
-        gy += step
-
-    def to_px(pts_xy):
-        arr = np.asarray(pts_xy, float).reshape(-1, 2)
-        hom = np.c_[arr, np.ones(len(arr))] @ T_world_to_canvas.T
-        return np.round(hom[:, :2]).astype(np.int32)
-
-    if room_bounds is not None:
-        rx0, ry0, rx1, ry1 = [float(v) for v in room_bounds]
-        rpoly = to_px([[rx0, ry0], [rx1, ry0], [rx1, ry1], [rx0, ry1]])
-        ov_r = img.copy()
-        cv2.fillPoly(ov_r, [rpoly], (238, 242, 244))
-        img = cv2.addWeighted(ov_r, 0.55, img, 0.45, 0)
-        cv2.polylines(img, [rpoly], True, (155, 162, 168), 2, cv2.LINE_AA)
-
-    if len(poly) >= 3:
-        fpoly = to_px(poly)
-        ov_f = img.copy()
-        cv2.fillPoly(ov_f, [fpoly], (236, 226, 208))  # subtle blue-tint FOV in BGR
-        img = cv2.addWeighted(ov_f, 0.42, img, 0.58, 0)
-        cv2.polylines(img, [fpoly], True, (210, 145, 90), 2, cv2.LINE_AA)
-
-    cam_px = to_px([[C[0], C[1]]])[0]
-    ray_dir = R.T @ np.array([0.0, 0.0, 1.0])
-    hor_dir = ray_dir[:2] / max(float(np.hypot(*ray_dir[:2])), 1e-9)
-    tip_px = to_px([[C[0] + hor_dir[0] * 1.2, C[1] + hor_dir[1] * 1.2]])[0]
-    cv2.arrowedLine(img, tuple(cam_px), tuple(tip_px), (190, 110, 50), 2, cv2.LINE_AA, tipLength=0.35)
-    cv2.circle(img, tuple(cam_px), 6, (215, 125, 55), -1, cv2.LINE_AA)
-    cv2.circle(img, tuple(cam_px), 6, (30, 35, 40), 1, cv2.LINE_AA)
-    cv2.putText(
-        img,
-        str(spec.get('label') or 'CAM 1')[:28],
-        (int(cam_px[0]) + 10, max(18, int(cam_px[1]) + 4)),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.48,
-        (30, 35, 40),
-        1,
-        cv2.LINE_AA,
+    room_poly = [[rx0, ry0], [rx1, ry0], [rx1, ry1], [rx0, ry1]]
+    cfg = dict(
+        canvas_size=[cw, ch],
+        T_map_to_canvas=T_world_to_canvas.tolist(),
+        rooms=[
+            dict(
+                id='room',
+                polygon=room_poly,
+                walls=_rect_walls(rx0, ry0, rx1, ry1, kind=wall_kind, prefix='room'),
+                doors=[],
+            )
+        ],
     )
-
+    img = render_clean_floorplan(cfg)
     cv2.imwrite(str(out / 'map.png'), img)
 
     H_norm = T_world_to_norm @ H_img_to_world @ np.diag([sw, sh, 1.0])
@@ -1044,12 +1035,12 @@ def build_calibrated_map(spec, out_dir, room_bounds=None, canvas_max=900, log=pr
     return info
 
 
-def make_calibrated_norm_projector(spec, T_world_to_norm):
+def make_calibrated_norm_projector(spec, T_world_to_norm, room_bounds=None, wall_inset=0.20, floor_elevation=None):
     """Tạo hàm (N,2) toạ độ ảnh chuẩn hoá [0..1] -> (N,2) toạ độ map chuẩn hoá [0..1] (hỗ trợ dist)."""
     K = np.asarray(spec['K'], float)
     sw = float(spec.get('width') or max(2.0 * K[0, 2], 640.0))
     sh = float(spec.get('height') or max(2.0 * K[1, 2], 360.0))
-    to_floor = floor_mapper(spec)
+    to_floor = floor_mapper(spec, floor_elevation=floor_elevation)
     T = np.asarray(T_world_to_norm, float)
 
     def project(pts_norm):
@@ -1061,7 +1052,11 @@ def make_calibrated_norm_projector(spec, T_world_to_norm):
         out = np.full((len(arr), 2), np.nan, float)
         ok = np.isfinite(xy).all(1)
         if ok.any():
-            hom = np.c_[xy[ok], np.ones(int(ok.sum()))] @ T.T
+            xy_ok = xy[ok].copy()
+            if room_bounds is not None:
+                for i in range(len(xy_ok)):
+                    xy_ok[i] = clamp_to_room(xy_ok[i, 0], xy_ok[i, 1], room_bounds, inset=wall_inset)
+            hom = np.c_[xy_ok, np.ones(int(ok.sum()))] @ T.T
             with np.errstate(divide='ignore', invalid='ignore'):
                 uv = hom[:, :2] / hom[:, 2:3]
             out[ok] = uv

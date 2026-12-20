@@ -186,7 +186,7 @@ def build_floor_pose_gate(calibration: Any, work_wh: tuple[int, int]) -> Optiona
     rb = calibration.get('room_bounds')
     if not spec or not rb:
         return None
-    fe = calibration.get('floor_elevation')
+    fe = calibration.get('floor_elevation') or (spec.get('floor_elevation') if isinstance(spec, dict) else None)
     try:
         return FloorPoseGate(spec, rb, work_wh, floor_elevation=fe)
     except Exception as exc:  # noqa: BLE001

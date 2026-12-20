@@ -133,12 +133,18 @@ def test_pedestal_footprint_and_segment_distance():
     gate = build_floor_pose_gate(bundle, (960, 540))
     assert gate is not None
 
-    # Chọn điểm sàn (5.0, 5.0, 0.0) rồi chiếu ngược lên ảnh work 960x540
+    # Chọn điểm sàn (5.0, 5.0, z_floor) rồi chiếu ngược lên ảnh work 960x540
     spec_w = gate.spec_work
     K = np.asarray(spec_w['K'], float)
     R = np.asarray(spec_w['R_world_to_camera'], float)
     t = np.asarray(spec_w['t_world_to_camera'], float)
-    cam_pt = R @ np.array([5.0, 5.0, 0.0]) + t
+    fe = bundle.get('floor_elevation') or {}
+    if fe.get('type') == 'piecewise_x' and fe.get('points'):
+        pts = sorted(fe['points'], key=lambda p: p[0])
+        z_floor = float(np.interp(5.0, [p[0] for p in pts], [p[1] for p in pts]))
+    else:
+        z_floor = 0.0
+    cam_pt = R @ np.array([5.0, 5.0, z_floor]) + t
     uv = (K @ cam_pt)[:2] / cam_pt[2]
     # Tạo box giả lập bệ tượng có cạnh đáy gần uv (không có distortion để kiểm tra sai số nhỏ)
     ped_art = dict(id=99, box=[uv[0] - 15, uv[1] - 60, uv[0] + 15, uv[1]], pedestal=True)

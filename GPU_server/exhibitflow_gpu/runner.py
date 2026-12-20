@@ -872,7 +872,12 @@ class PipelineRunner:
             info = FloorplanService.generate_calibrated_single_cam(
                 spec, out, room_bounds=calibration.get('room_bounds'), log=st.log
             )
-            proj = make_calibrated_norm_projector(spec, info['T_world_to_norm'])
+            proj = make_calibrated_norm_projector(
+                spec,
+                info['T_world_to_norm'],
+                room_bounds=calibration.get('room_bounds'),
+                floor_elevation=calibration.get('floor_elevation') or spec.get('floor_elevation'),
+            )
             with st.lock:
                 st.map_path = out / 'map.png'
                 st.map_H = info['homography']

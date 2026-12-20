@@ -434,7 +434,11 @@ class RealRuntime:
                     cam_key=cam_key,
                     filename=video_name or "",
                 )
-                cal_bundle = {"spec": spec, "room_bounds": room_bounds}
+                cal_bundle = {
+                    "spec": spec,
+                    "room_bounds": room_bounds,
+                    "floor_elevation": spec.get("floor_elevation"),
+                }
             except CalibrationError as exc:
                 raise ValueError(str(exc)) from exc
 
