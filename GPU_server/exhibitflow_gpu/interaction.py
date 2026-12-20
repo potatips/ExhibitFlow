@@ -1822,6 +1822,11 @@ class OnlineInteraction:
                     and int(t.get('tid', -1)) == tid
                     and aid in (t.get('artifact_ids') or ())
                     and t.get('vlm_decision') == 'ANOMALY'
+                    and (
+                        t.get('vlm_behavior') == 'stealing'
+                        or (cur_f - int(t.get('end', 0))) <= lookback
+                        or (cur_f - self._track_contact_aids.get((tid, aid), -10**9)) <= lookback
+                    )
                     for t in self.tasks
                 )
                 if not has_self_contact and not has_self_prior_anomaly:

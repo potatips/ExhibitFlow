@@ -2205,6 +2205,34 @@ def test_bystander_missing_stealing_downgraded_while_real_suspect_promoted(tmp_p
     assert 7 not in inter5._track_stealing_aids[5]
     assert 7 in inter5._track_stealing_aids[6]
 
+    # 6. Stale prior ANOMALY (touching >15s ago at f=369) must NOT block bystander downgrade at f=855
+    _, inter6 = _make_inter(last_frame=855)
+    inter6.tasks.append(_make_g6_hold())
+    inter6._track_contact_aids[(6, 7)] = 815
+    inter6._track_contact_aids[(1, 7)] = 369
+    inter6.tasks.append({
+        'name': 'seg_old_touch',
+        'task_id': 'exp/cam1/seg_old_touch',
+        'tid': 1,
+        'artifact_ids': [7],
+        'start': 355,
+        'end': 369,
+        'vlm_decision': 'ANOMALY',
+        'vlm_behavior': 'touching',
+    })
+    g_1_miss6 = {'name': 'seg_027', 'task_id': 'exp/cam1/seg_027', 'tid': 1, 'artifact_ids': [7], 'start': 840, 'end': 855, 'missing': True}
+    inter6.tasks.append(g_1_miss6)
+    inter6._pending_missing_aids[7] = {'exp/cam1/seg_027'}
+    dec6, beh6 = inter6.on_vlm_decision(
+        {'task_id': 'exp/cam1/seg_027', 'tid': 1, 'artifact_ids': [7], 'missing': True},
+        {'parsed': {'label': 'stealing'}},
+        'ANOMALY',
+        'stealing',
+    )
+    assert (dec6, beh6) == ('NORMAL', 'normal')
+    assert 7 not in inter6._track_stealing_aids[1]
+    assert 7 in inter6._track_stealing_aids[6]
+
 
 def test_carry_detect_blocked_when_exhibit_intact_or_approach_expired():
     import exhibitflow_gpu.interaction as ei
