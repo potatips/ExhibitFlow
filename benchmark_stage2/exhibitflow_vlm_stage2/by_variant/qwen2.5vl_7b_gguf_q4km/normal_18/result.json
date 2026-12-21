@@ -1,0 +1,15 @@
+{
+ "video": {
+  "key": "normal_18",
+  "fps": 14.285714285714286,
+  "n_frames": 572
+ },
+ "summary": {
+  "n_people_tracks": 5,
+  "n_events": 0,
+  "n_alerts": 0,
+  "has_anomaly": false
+ },
+ "alerts": [],
+ "events": []
+}

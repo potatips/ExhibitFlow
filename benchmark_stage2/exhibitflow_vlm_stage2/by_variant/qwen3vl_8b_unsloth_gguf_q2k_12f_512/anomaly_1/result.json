@@ -1,0 +1,100 @@
+{
+ "video": {
+  "key": "anomaly_1",
+  "fps": 24.0,
+  "n_frames": 121
+ },
+ "summary": {
+  "n_people_tracks": 8,
+  "n_events": 1,
+  "n_alerts": 1,
+  "has_anomaly": true
+ },
+ "alerts": [
+  {
+   "event_id": 0,
+   "track_id": 3,
+   "artifact_id": 3,
+   "behavior": "touching",
+   "confidence": 0.99,
+   "alarm_start_frame": 95,
+   "alarm_end_frame": 120,
+   "alarm_start_time_s": 3.958,
+   "alarm_end_time_s": 5.0,
+   "onset_source": "vlm",
+   "task": "seg_000_id3_ex3_f93-120",
+   "used_samples": [
+    81,
+    85,
+    88,
+    92,
+    95,
+    99,
+    102,
+    106,
+    109,
+    113,
+    116,
+    120
+   ]
+  }
+ ],
+ "events": [
+  {
+   "track_id": 3,
+   "artifact_id": 3,
+   "start_frame": 93,
+   "end_frame": 120,
+   "contact_frames": [
+    98,
+    99,
+    103,
+    105,
+    107,
+    109,
+    110,
+    111,
+    112,
+    113,
+    114,
+    115,
+    116,
+    117,
+    118,
+    119,
+    120
+   ],
+   "min_norm_dist": 0.0216,
+   "peak": 118,
+   "hand": "right",
+   "eid": 0,
+   "decision": "ANOMALY",
+   "behavior": "touching",
+   "vlm_conf": 0.99,
+   "vlm_evidence": "dry run",
+   "task": "seg_000_id3_ex3_f93-120",
+   "alarm_spans": [
+    [
+     95,
+     120
+    ]
+   ],
+   "alarm_onset_source": "vlm",
+   "t_alarm": 77962.900286099,
+   "used_samples": [
+    81,
+    85,
+    88,
+    92,
+    95,
+    99,
+    102,
+    106,
+    109,
+    113,
+    116,
+    120
+   ]
+  }
+ ]
+}

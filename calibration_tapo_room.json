@@ -1,0 +1,149 @@
+{
+  "coordinate_system": {
+    "units": "m",
+    "up_axis": "z",
+    "axes": "Right-handed Z-up: +X = East along painting wall (0..9.2m), +Y = North from camera toward painting wall (0..10.6m), +Z = Up (reference floor under painting area at Z=0)",
+    "projection_formula": "u_h = K @ (R @ [X, Y, Z]^T + t); u = u_h[0]/u_h[2], v = u_h[1]/u_h[2]"
+  },
+  "room_bounds": [
+    0.0,
+    0.0,
+    9.2,
+    10.6
+  ],
+  "floor_elevation": {
+    "type": "piecewise_x",
+    "description": "Stepped lecture hall floor: flat low floor under left door/desk (X <= 3.0m, Z = -0.665m) rising smoothly across seating tiers to right aisle (X >= 8.5m, Z = +0.20m)",
+    "points": [
+      [3.0, -0.665],
+      [8.5, 0.20]
+    ]
+  },
+  "room_dimensions_m": {
+    "wall_width_X": 9.2,
+    "camera_to_painting_wall_Y": 10.6,
+    "camera_to_right_wall_X": 1.5,
+    "camera_height_above_local_floor_Z": 2.0,
+    "ceiling_height_above_local_floor_Z": 2.6,
+    "reference_floor_note": "Lecture hall has ~3-4 stepped tiers rising ~0.5-0.8m from left door area toward right wall; Z=0 is the reference floor plane under the painting area."
+  },
+  "cameras": {
+    "live": {
+      "label": "Tapo_Room_Cam1",
+      "description": "Tapo 1080p mounted 1.5m from right wall, 10.6m from painting wall, 2.0m above local floor",
+      "units": "m",
+      "up_axis": "z",
+      "image_size": [
+        1920,
+        1080
+      ],
+      "image_width": 1920,
+      "image_height": 1080,
+      "camera_pos_world_m": [
+        7.7,
+        0.001,
+        2.3
+      ],
+      "hfov_deg": 69.75,
+      "vfov_deg": 42.81,
+      "yaw_pitch_roll_deg": [
+        -9.898,
+        -17.028,
+        -3.322
+      ],
+      "K": [
+        [
+          1377.48956,
+          0.0,
+          960.0
+        ],
+        [
+          0.0,
+          1377.48956,
+          540.0
+        ],
+        [
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "dist_coeffs": [
+        -0.173853,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "R": [
+        [
+          0.98054118,
+          0.18833041,
+          0.05541346
+        ],
+        [
+          0.10734656,
+          -0.27803583,
+          -0.95455372
+        ],
+        [
+          -0.16436456,
+          0.94192767,
+          -0.2928422
+        ]
+      ],
+      "t": [
+        -7.677806,
+        1.369183,
+        1.938202
+      ],
+      "H_floor_XY_to_img_uv": [
+        [
+          615.46479569,
+          600.38818323,
+          -4496.65349013
+        ],
+        [
+          30.49831721,
+          64.82785503,
+          1513.08489337
+        ],
+        [
+          -0.08480259,
+          0.48598007,
+          1.0
+        ]
+      ],
+      "H_img_uv_to_floor_XY": [
+        [
+          -0.03105836,
+          -0.1290354,
+          55.58285192
+        ],
+        [
+          -0.00735634,
+          0.01084548,
+          -49.48904049
+        ],
+        [
+          0.00094121,
+          -0.01621322,
+          1.0
+        ]
+      ],
+      "calibration_diagnostics": {
+        "reference_image_size": [
+          1024,
+          574
+        ],
+        "solver_cost": 488.606,
+        "estimated_door_Y_range_m": [
+          8.942,
+          10.322
+        ],
+        "estimated_door_height_m": 2.44,
+        "estimated_left_floor_Z_m": -0.665
+      }
+    }
+  }
+}

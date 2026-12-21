@@ -1,0 +1,115 @@
+{
+ "video": {
+  "key": "anomaly_8",
+  "fps": 25.0,
+  "n_frames": 137
+ },
+ "summary": {
+  "n_people_tracks": 3,
+  "n_events": 1,
+  "n_alerts": 1,
+  "has_anomaly": true
+ },
+ "alerts": [
+  {
+   "event_id": 0,
+   "track_id": 2,
+   "artifact_id": 10005,
+   "behavior": "stealing",
+   "confidence": 0.99,
+   "alarm_start_frame": 33,
+   "alarm_end_frame": 105,
+   "alarm_start_time_s": 1.32,
+   "alarm_end_time_s": 4.2,
+   "onset_source": "vlm",
+   "task": "seg_000_id2_ex10005_f45-93",
+   "used_samples": [
+    33,
+    46,
+    53,
+    66,
+    72,
+    85,
+    92,
+    105
+   ]
+  }
+ ],
+ "events": [
+  {
+   "track_id": 2,
+   "artifact_id": 10005,
+   "start_frame": 45,
+   "end_frame": 93,
+   "contact_frames": [
+    51,
+    52,
+    53,
+    54,
+    55,
+    56,
+    60,
+    61,
+    62,
+    63,
+    64,
+    65,
+    66,
+    67,
+    68,
+    69,
+    70,
+    71,
+    72,
+    73,
+    74,
+    75,
+    76,
+    77,
+    78,
+    79,
+    80,
+    81,
+    82,
+    83,
+    84,
+    85,
+    86,
+    87,
+    88,
+    89,
+    90,
+    91,
+    92,
+    93
+   ],
+   "min_norm_dist": 0.0,
+   "peak": 63,
+   "hand": "left+right",
+   "eid": 0,
+   "decision": "ANOMALY",
+   "behavior": "stealing",
+   "vlm_conf": 0.99,
+   "vlm_evidence": "dry run",
+   "task": "seg_000_id2_ex10005_f45-93",
+   "alarm_spans": [
+    [
+     33,
+     105
+    ]
+   ],
+   "alarm_onset_source": "vlm",
+   "t_alarm": 78445.100856148,
+   "used_samples": [
+    33,
+    46,
+    53,
+    66,
+    72,
+    85,
+    92,
+    105
+   ]
+  }
+ ]
+}

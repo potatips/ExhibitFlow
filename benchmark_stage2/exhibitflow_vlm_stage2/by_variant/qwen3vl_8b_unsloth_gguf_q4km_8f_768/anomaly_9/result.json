@@ -1,0 +1,200 @@
+{
+ "video": {
+  "key": "anomaly_9",
+  "fps": 23.976023976023978,
+  "n_frames": 288
+ },
+ "summary": {
+  "n_people_tracks": 1,
+  "n_events": 3,
+  "n_alerts": 2,
+  "has_anomaly": true
+ },
+ "alerts": [
+  {
+   "event_id": 1,
+   "track_id": 1,
+   "artifact_id": 7,
+   "behavior": "stealing",
+   "confidence": 0.99,
+   "alarm_start_frame": 152,
+   "alarm_end_frame": 173,
+   "alarm_start_time_s": 6.34,
+   "alarm_end_time_s": 7.216,
+   "onset_source": "vlm+contact_2d",
+   "task": "seg_001_id1_ex3-7_f146-173",
+   "used_samples": [
+    135,
+    144,
+    148,
+    157,
+    162,
+    171,
+    175,
+    184
+   ]
+  },
+  {
+   "event_id": 2,
+   "track_id": 1,
+   "artifact_id": 9,
+   "behavior": "stealing",
+   "confidence": 0.99,
+   "alarm_start_frame": 198,
+   "alarm_end_frame": 234,
+   "alarm_start_time_s": 8.258,
+   "alarm_end_time_s": 9.76,
+   "onset_source": "vlm",
+   "task": "seg_002_id1_ex9_f196-223",
+   "used_samples": [
+    185,
+    194,
+    198,
+    207,
+    212,
+    221,
+    225,
+    234
+   ]
+  }
+ ],
+ "events": [
+  {
+   "track_id": 1,
+   "artifact_id": 9,
+   "start_frame": 119,
+   "end_frame": 129,
+   "contact_frames": [
+    122,
+    123,
+    124,
+    126,
+    127,
+    128,
+    129
+   ],
+   "min_norm_dist": 0.0,
+   "peak": 122,
+   "hand": "left+right",
+   "eid": 0,
+   "decision": "NORMAL",
+   "behavior": null,
+   "vlm_conf": 0.99,
+   "vlm_evidence": "dry run",
+   "task": "seg_000_id1_ex9_f119-129",
+   "alarm_spans": [],
+   "alarm_onset_source": null,
+   "t_alarm": 78493.520635464,
+   "used_samples": [
+    108,
+    114,
+    117,
+    123,
+    125,
+    131,
+    134,
+    140
+   ]
+  },
+  {
+   "track_id": 1,
+   "artifact_id": 7,
+   "start_frame": 146,
+   "end_frame": 173,
+   "contact_frames": [
+    146,
+    147,
+    152,
+    153,
+    154,
+    156,
+    157,
+    158,
+    159,
+    160,
+    161,
+    162,
+    163,
+    164,
+    165,
+    166,
+    168,
+    169,
+    170,
+    172,
+    173
+   ],
+   "min_norm_dist": 0.0,
+   "peak": 146,
+   "hand": "left+right",
+   "eid": 1,
+   "decision": "ANOMALY",
+   "behavior": "stealing",
+   "vlm_conf": 0.99,
+   "vlm_evidence": "dry run",
+   "task": "seg_001_id1_ex3-7_f146-173",
+   "alarm_spans": [
+    [
+     152,
+     173
+    ]
+   ],
+   "alarm_onset_source": "vlm+contact_2d",
+   "t_alarm": 78496.644770792,
+   "used_samples": [
+    135,
+    144,
+    148,
+    157,
+    162,
+    171,
+    175,
+    184
+   ]
+  },
+  {
+   "track_id": 1,
+   "artifact_id": 9,
+   "start_frame": 196,
+   "end_frame": 223,
+   "contact_frames": [
+    201,
+    202,
+    203,
+    204,
+    205,
+    206,
+    210,
+    211,
+    223
+   ],
+   "min_norm_dist": 0.0,
+   "peak": 201,
+   "hand": "right",
+   "eid": 2,
+   "decision": "ANOMALY",
+   "behavior": "stealing",
+   "vlm_conf": 0.99,
+   "vlm_evidence": "dry run",
+   "task": "seg_002_id1_ex9_f196-223",
+   "alarm_spans": [
+    [
+     198,
+     234
+    ]
+   ],
+   "alarm_onset_source": "vlm",
+   "t_alarm": 78499.533846876,
+   "used_samples": [
+    185,
+    194,
+    198,
+    207,
+    212,
+    221,
+    225,
+    234
+   ]
+  }
+ ]
+}

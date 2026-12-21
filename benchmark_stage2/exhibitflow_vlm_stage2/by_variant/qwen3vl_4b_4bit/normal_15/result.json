@@ -1,0 +1,55 @@
+{
+ "video": {
+  "key": "normal_15",
+  "fps": 5.0,
+  "n_frames": 222
+ },
+ "summary": {
+  "n_people_tracks": 7,
+  "n_events": 1,
+  "n_alerts": 0,
+  "has_anomaly": false
+ },
+ "alerts": [],
+ "events": [
+  {
+   "track_id": 1,
+   "artifact_id": 20,
+   "start_frame": 100,
+   "end_frame": 108,
+   "contact_frames": [
+    100,
+    102,
+    104,
+    105,
+    108
+   ],
+   "min_norm_dist": 0.0795,
+   "peak": 105,
+   "hand": "left+right",
+   "eid": 0,
+   "decision": "NORMAL",
+   "behavior": null,
+   "vlm_conf": 1.0,
+   "vlm_evidence": "dry run",
+   "task": "seg_000_id1_ex20_f100-108",
+   "alarm_spans": [],
+   "alarm_onset_source": null,
+   "t_alarm": 81237.976272242,
+   "used_samples": [
+    98,
+    99,
+    100,
+    101,
+    102,
+    103,
+    105,
+    106,
+    107,
+    108,
+    109,
+    110
+   ]
+  }
+ ]
+}
