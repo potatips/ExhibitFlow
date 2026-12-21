@@ -100,3 +100,44 @@ test("replaySingleJob resets map/site state and loads result metadata before pol
   assert.ok(idxReset < idxLoad && idxLoad < idxPoll, "Expected resetMap() -> loadData() -> pollMap() order");
 });
 
+test("analyticsSec restores curatorial analytics panels with light-theme CSS", () => {
+  const html = fs.readFileSync(path.join(__dirname, "..", "index.html"), "utf8");
+  const css = fs.readFileSync(path.join(__dirname, "..", "css", "style.css"), "utf8");
+
+  const dashMatch = html.match(/<section[^>]*id=["']v-dash["'][^>]*>([\s\S]*?)<\/section>\s*<!--\s*============\s*SETTINGS/);
+  assert.ok(dashMatch, "Expected <section id='v-dash'>");
+  const dash = dashMatch[1];
+
+  const idxMapPanels = dash.indexOf('id="mapPanels"');
+  const idxAnalytics = dash.indexOf('id="analyticsSec"');
+  const idxAlerts = dash.indexOf('id="alertsCard"');
+  assert.ok(idxAnalytics !== -1, "Expected #analyticsSec inside #v-dash");
+  assert.ok(idxAnalytics > idxMapPanels && idxAnalytics < idxAlerts, "Expected #analyticsSec after #mapPanels and before #alertsCard");
+
+  const secMatch = dash.match(/<section[^>]*id=["']analyticsSec["'][^>]*>([\s\S]*?)<\/section>/);
+  assert.ok(secMatch, "Expected complete <section id='analyticsSec'>...</section>");
+  const sec = secMatch[1];
+
+  for (const id of [
+    "anMeta",
+    "anExportBtn",
+    "anMatrix",
+    "anAttrList",
+    "anArchetypes",
+    "anFatigueBadge",
+    "anFatigueChart",
+    "anTransitions",
+    "anSpaceKpis",
+    "anBottleneckList",
+  ]) {
+    assert.ok(sec.includes(`id="${id}"`), `Expected id="${id}" inside #analyticsSec`);
+  }
+
+  assert.match(css, /\.an-sec\s*\{/);
+  assert.match(css, /\.an-grid\s*\{[^}]*display:\s*grid[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/s);
+  const canvasWrapMatch = css.match(/\.an-canvas-wrap\s*\{([^}]*)\}/);
+  assert.ok(canvasWrapMatch, "Expected .an-canvas-wrap rule in style.css");
+  assert.doesNotMatch(canvasWrapMatch[1], /#0D1217/i);
+  assert.match(canvasWrapMatch[1], /var\(--panel-subtle\)/);
+});
+

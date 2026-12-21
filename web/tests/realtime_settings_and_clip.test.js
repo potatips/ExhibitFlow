@@ -67,18 +67,32 @@ test("app.js opens alert clip modal for batch backend jobs and handles card clic
   assert.match(js, /\/api\/site-jobs\/\$\{[^}]+\}\/cams\/\$\{[^}]+\}\/alerts\/\$\{[^}]+\}\/clip/);
 });
 
-test("index.html and app.js support live SAM mask editing and safe stop/force-cancel", () => {
+test("index.html and app.js support live SAM mask editing in Settings with reference frame and safe stop/force-cancel", () => {
   const html = fs.readFileSync(path.join(__dirname, "..", "index.html"), "utf8");
   const js = fs.readFileSync(path.join(__dirname, "..", "js", "app.js"), "utf8");
 
   assert.match(html, /id=["']forceCancelBtn["']/);
-  assert.match(html, /id=["']maskBar["']/);
-  assert.match(html, /id=["']maskEditBtn["']/);
-  assert.match(html, /id=["']maskSavePresetBtn["']/);
-  assert.match(html, /id=["']maskLoadPresetBtn["']/);
+
+  const dashStart = html.indexOf('id="v-dash"');
+  const setStart = html.indexOf('id="v-set"');
+  assert.ok(dashStart > -1 && setStart > dashStart);
+  const dashHtml = html.slice(dashStart, setStart);
+  const setHtml = html.slice(setStart);
+
+  assert.doesNotMatch(dashHtml, /id=["']maskBar["']/);
+  assert.match(setHtml, /id=["']maskEditorCard["']/);
+  assert.match(setHtml, /id=["']maskBar["']/);
+  assert.match(setHtml, /id=["']maskRefCanvas["']/);
+  assert.match(setHtml, /id=["']maskFreezeBtn["']/);
+  assert.match(setHtml, /id=["']maskModeAdd["']/);
+  assert.match(setHtml, /id=["']maskModeDel["']/);
+  assert.match(setHtml, /id=["']maskSavePresetBtn["']/);
+  assert.match(setHtml, /id=["']maskLoadPresetBtn["']/);
+  assert.match(setHtml, /id=["']maskChipList["']/);
 
   assert.match(js, /\/api\/jobs\/\$\{S\.jobId\}\/masks\/add/);
   assert.match(js, /\/api\/jobs\/\$\{S\.jobId\}\/masks\/preset\/save/);
+  assert.match(js, /function drawMaskEditorFrame\(/);
   assert.match(js, /if\(finishing\)\{\s*S\.cancel=false/);
 });
 
@@ -97,4 +111,12 @@ test("Realtime tab includes camera calibration file input matching Video tab UX"
   assert.match(js, /data-calclr="rt"/);
   assert.match(js, /if\(calFile\)fd\.append\('calibration',calFile\)/);
   assert.match(js, /camera_name:cam\?camChoice\(\)\.name:undefined/);
+});
+
+test("app.js updates analytics, exhibit dwell, and layout recommendations live during streaming", () => {
+  const js = fs.readFileSync(path.join(__dirname, "..", "js", "app.js"), "utf8");
+
+  assert.match(js, /function ensureRealAnalytics\(\)[\s\S]*?if\(MAP\.hist&&MAP\.hist\.length\)[\s\S]*?realHeatAt\(Infinity\)/);
+  assert.match(js, /function exData\(\)[\s\S]*?MAP\.hist&&MAP\.hist\.length&&MAP\.arts&&MAP\.arts\.length[\s\S]*?source:'live'/);
+  assert.match(js, /now-MAP\.liveAnAt>=2000[\s\S]*?renderAnalytics\(\)[\s\S]*?renderExStats\(\)/);
 });

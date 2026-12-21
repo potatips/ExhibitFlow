@@ -54,7 +54,21 @@ function eventExhibitsFromData(){
   });
 }
 function exData(){
-  if(S.running&&S.progress<100)return null;
+  if(S.running&&S.progress<100){
+    if(typeof MAP!=='undefined'&&MAP&&MAP.hist&&MAP.hist.length&&MAP.arts&&MAP.arts.length){
+      const key=`${MAP.hist.length}:${MAP.arts.length}`;
+      if(!MAP.liveEx||MAP.liveEx.key!==key){
+        const meta=exMetaById();
+        const exhibits=MAP.arts.map(a=>{const m=meta.get(a.id);return{id:a.id,label:a.label||(m&&m.name)||'',pedestal:a.pedestal!=null?!!a.pedestal:!!(m&&m.pedestal),x:a.x,y:a.y}});
+        MAP.liveEx={key,exhibits,stats:EFExhibits.stats(MAP.hist,exhibits,MAP_EX_OPTS),layoutRec:null};
+      }
+      const curAn=typeof ensureRealAnalytics==='function'?ensureRealAnalytics():null;
+      const dz=(curAn&&curAn.an&&curAn.an.space&&curAn.an.space.deadZoneClusters)||[];
+      const dur=MAP.hist[MAP.hist.length-1].t||0;
+      return{stats:MAP.liveEx.stats,isMetric:false,duration:dur,frames:MAP.hist,exhibits:MAP.liveEx.exhibits,bounds:[0,0,1,1],deadZones:dz,opts:MAP_EX_OPTS,cache:MAP.liveEx,source:'live'};
+    }
+    return null;
+  }
   if(typeof SITEDATA!=='undefined'&&SITEDATA&&SITEDATA.exhibits&&SITEDATA.exhibits.length){
     const stats=SITEDATA.exStats||(SITEDATA.exStats=EFExhibits.stats(SITEDATA.frames,SITEDATA.exhibits));
     const dz=(SITEDATA.analytics&&SITEDATA.analytics.space&&SITEDATA.analytics.space.deadZoneClusters)||[];
@@ -165,7 +179,7 @@ if($('#exCsv'))$('#exCsv').onclick=()=>{
 
 /* ---------- Convert pipeline result.json to web data ---------- */
 function fromResult(res,imgFor,clipFor){
-  const v=res.video,fps=v.fps||25,nw=Math.min((((res.config||{}).thresholds||{}).CFG||{}).width||960,v.width);
+  const v=res.video,fps=v.fps||25,nw=(((res.config||{}).thresholds||{}).CFG||{}).width||960;
   const arts=(res.artifacts||[]).map(a=>({id:a.id,name:a.label||('Exhibit '+a.id),box:a.box,pedestal:!!a.pedestal}));
   const al=Object.fromEntries((res.alerts||[]).map(a=>[a.event_id,a]));
   const why={NORMAL:'No anomalous behavior detected.',CANDIDATE:'Uncertain behavior, needs review.',ANOMALY:'Anomalous behavior detected.'};
@@ -301,7 +315,7 @@ function drawMap(c,o){
 /* ===================== Dashboard ===================== */
 const CFG=window.EF_CONFIG||{demo:false};
 const S={t:0,playing:false,speed:1,videoURL:null,file:null,filter:'all',loaded:false,running:false,cancel:false,jobId:null,
-  progress:0,srcName:'',liveStream:false,rtGpu:true,rtVlm:false,layers:{boxes:true,skel:false,labels:true,art:false},mlayers:{trails:true,zones:true,heat:false,all:false},mapTab:'events',heatMode:'presence'};
+  progress:0,srcName:'',liveStream:false,rtGpu:true,rtVlm:false,layers:{boxes:true,skel:false,labels:true,art:false},mlayers:{trails:true,zones:true,heat:false,all:false},mapTab:'events',mapViewMode:'combined',heatMode:'presence'};
 const vid=$('#vid');
 let LIVE=null;
 let JOBS_FILTER='all';
@@ -841,15 +855,29 @@ function renderTimeline(){const tl=$('#tl');tl.querySelectorAll('.seg').forEach(
   $('#occ').setAttribute('viewBox','0 0 100 100');$('#occ').innerHTML=`<polyline points="0,100 ${pts} 100,100" fill="rgba(25,35,43,.07)" stroke="rgba(25,35,43,.4)" stroke-width=".8" vector-effect="non-scaling-stroke"/>`}
 function renderAll(){renderKpis();renderAlerts();renderTimeline();renderExStats();if(typeof renderAnalytics==='function')renderAnalytics()}
 
-const MASK_EDIT={on:false,mode:'add',busy:false,arts:[],hoverId:null,drag:null,pendingPt:null,fetchedFor:null,presetCheckedFor:null};
+const MASK_EDIT={mode:'add',busy:false,arts:[],hoverId:null,drag:null,pendingPt:null,fetchedFor:null,presetCheckedFor:null,presetExists:false,presetCount:0,frozen:false,frozenCanvas:null,refRect:null};
+function isLiveMaskReady(){return !!(S.jobId&&LIVE&&!LIVE.preview)}
+function syncMaskEditorUI(){
+  const ready=isLiveMaskReady();
+  const st=$('#maskEditorStatus');
+  if(st)st.textContent=ready?(MASK_EDIT.frozen?'Frozen frame · editing enabled':'Live · editing enabled'):'No active Realtime GPU session';
+  ['#maskModeAdd','#maskModeDel','#maskFreezeBtn','#maskResegBtn','#maskClearBtn','#maskSavePresetBtn'].forEach(sel=>{
+    const el=$(sel);if(el)el.disabled=!ready;
+  });
+  if($('#maskLoadPresetBtn'))$('#maskLoadPresetBtn').disabled=!(ready&&MASK_EDIT.presetExists);
+  if($('#maskModeAdd'))$('#maskModeAdd').classList.toggle('on',MASK_EDIT.mode==='add');
+  if($('#maskModeDel'))$('#maskModeDel').classList.toggle('on',MASK_EDIT.mode==='del');
+  const fb=$('#maskFreezeBtn');
+  if(fb){fb.setAttribute('aria-pressed',MASK_EDIT.frozen?'true':'false');fb.textContent=MASK_EDIT.frozen?'Unfreeze (Live)':'Freeze Frame'}
+  const rc=$('#maskRefCanvas');
+  if(rc){rc.classList.toggle('active',ready);rc.classList.toggle('del',ready&&MASK_EDIT.mode==='del')}
+  if($('#maskCountPill'))$('#maskCountPill').textContent=`${MASK_EDIT.arts.length} exhibit${MASK_EDIT.arts.length===1?'':'s'}`;
+}
 function resetMaskEditor(){
-  MASK_EDIT.on=false;MASK_EDIT.mode='add';MASK_EDIT.busy=false;MASK_EDIT.arts=[];MASK_EDIT.hoverId=null;MASK_EDIT.drag=null;MASK_EDIT.pendingPt=null;MASK_EDIT.fetchedFor=null;MASK_EDIT.presetCheckedFor=null;
-  if($('#maskBar'))$('#maskBar').hidden=true;
-  if($('#maskEditBtn'))$('#maskEditBtn').setAttribute('aria-pressed','false');
-  if($('#maskModeAdd'))$('#maskModeAdd').hidden=true;
-  if($('#maskModeDel'))$('#maskModeDel').hidden=true;
-  if($('#maskCountPill'))$('#maskCountPill').textContent='0 exhibits';
-  if($('#scene'))$('#scene').classList.remove('mask-edit','del');
+  MASK_EDIT.mode='add';MASK_EDIT.busy=false;MASK_EDIT.arts=[];MASK_EDIT.hoverId=null;MASK_EDIT.drag=null;MASK_EDIT.pendingPt=null;MASK_EDIT.fetchedFor=null;MASK_EDIT.presetCheckedFor=null;MASK_EDIT.presetExists=false;MASK_EDIT.presetCount=0;MASK_EDIT.frozen=false;MASK_EDIT.frozenCanvas=null;MASK_EDIT.refRect=null;
+  if($('#maskLoadPresetBtn'))$('#maskLoadPresetBtn').textContent='Load Preset';
+  renderMaskChips();
+  syncMaskEditorUI();
 }
 function hideLive(){if(LIVE&&LIVE._wsClose){try{LIVE._wsClose()}catch{}}LIVE=null;resetMaskEditor();const img=$('#liveimg');img.onload=null;img.onerror=null;img.hidden=true;$('#rthud').hidden=true;const u=img.src;if(u&&u.startsWith('blob:'))URL.revokeObjectURL(u);img.removeAttribute('src')}
 function loadData(data,videoURL,opts={}){
@@ -868,7 +896,7 @@ function loadData(data,videoURL,opts={}){
 function resetData(){resetMap();hideLive();S.liveSim=false;DATA=EMPTY;D=60;derive();S.loaded=false;S.t=0;document.body.classList.remove('real');$('#map').hidden=false;$('#mapNote').hidden=true;setPlaying(false);renderAll()}
 
 /* ---------- Map 2D thật (multicam-2d-floorplan-tracker qua backend): ảnh map + vị trí người / hiện vật ---------- */
-const MAP0=()=>({ver:-1,img:null,people:[],arts:[],frames:null,keys:null,fps:25,shown:0,hist:[],flagged:new Map(),series:null,part:null,heat:null,analytics:null,exStats:null,exFrames:null,exExhibits:null,layoutRec:null,liveDots:null});
+const MAP0=()=>({ver:-1,img:null,people:[],arts:[],frames:null,keys:null,fps:25,shown:0,hist:[],flagged:new Map(),series:null,part:null,heat:null,analytics:null,exStats:null,exFrames:null,exExhibits:null,layoutRec:null,liveDots:null,liveAnAt:0,liveAnLen:0,liveEx:null});
 let MAP=MAP0();
 function resetMap(){MAP=MAP0();if(typeof SITEDATA!=='undefined')SITEDATA=null}
 const newLiveDots=()=>({cam:null,dots:new Map(),trails:new Map(),flagged:new Map(),at:0});
@@ -899,7 +927,8 @@ function liveSceneFromDots(ld){
     const a=1-Math.exp(-dt/0.075);
     d.x+=(d.tx-d.x)*a;d.y+=(d.ty-d.y)*a;
   }
-  if(ld.flagged.size){
+  const mode=S.mapViewMode||'combined';
+  if(mode==='trails'){
     const trails=[];
     for(const[id,beh]of ld.flagged){
       const d=ld.dots.get(id),tr=ld.trails.get(id)||[];
@@ -907,21 +936,36 @@ function liveSceneFromDots(ld){
       if(d)pts.push([d.x,d.y]);
       if(pts.length)trails.push({id,behavior:beh,pts});
     }
-    if(trails.length)return{filtered:true,people:[],trails};
+    return{filtered:true,people:[],trails};
   }
   const people=[];
-  for(const[id,d]of ld.dots)people.push({id,x:d.x,y:d.y});
-  return{filtered:false,people,trails:[]};
+  for(const[id,d]of ld.dots){
+    const beh=ld.flagged.get(id);
+    people.push(beh?{id,x:d.x,y:d.y,behavior:beh}:{id,x:d.x,y:d.y});
+  }
+  return{filtered:false,combined:true,people,trails:[],flaggedCount:ld.flagged.size};
 }
 async function pollMap(id,alive,full){
   try{const d=await(await API.f(`/api/jobs/${id}/map/data${full?'?full=1':''}`)).json();
     if(!alive()&&!full)return;
     if(d.has_map&&d.version!==MAP.ver){const u=await API.blob(id,'map');if(u){const im=new Image();im.onload=()=>{MAP.img=im};im.src=u;MAP.ver=d.version}}
+    const prevArts=MAP.arts.length;
     MAP.people=d.people||[];MAP.arts=d.artifacts||[];MAP.fps=d.fps||MAP.fps;
+    const artsChanged=MAP.arts.length!==prevArts;
+    if(artsChanged)MAP.part=null;
     if(!full&&d.frame>=0){const t=d.frame/MAP.fps,last=MAP.hist[MAP.hist.length-1];
       if(!last||t>last.t){MAP.hist.push({t,people:MAP.people.map(p=>({id:p.id,x:p.x,y:p.y}))});
         for(const p of MAP.people)if(p.state==='alert'&&!MAP.flagged.has(p.id))MAP.flagged.set(p.id,{id:p.id,behavior:'stealing',start:t})}
-      feedLiveDots(MAP,MAP.people,null,null,d.has_frame!==false)}
+      feedLiveDots(MAP,MAP.people,null,null,d.has_frame!==false);
+      if(MAP.hist.length>0&&(MAP.hist.length!==MAP.liveAnLen||artsChanged)){
+        const now=performance.now();
+        if(!MAP.liveAnAt||now-MAP.liveAnAt>=2000){
+          MAP.liveAnAt=now;MAP.liveAnLen=MAP.hist.length;
+          if(typeof renderAnalytics==='function')renderAnalytics();
+          if(typeof renderExStats==='function')renderExStats();
+        }
+      }
+    }
     if(full&&d.frames){MAP.frames=d.frames;MAP.keys=Object.keys(d.frames).map(Number).sort((a,b)=>a-b);MAP.series=null;MAP.part=null;MAP.heat=null;MAP.analytics=null;MAP.exStats=null;MAP.exFrames=null;MAP.exExhibits=null;MAP.layoutRec=null;if(typeof renderAnalytics==='function')renderAnalytics();if(typeof renderExStats==='function')renderExStats()}
   }catch(err){console.warn('pollMap error:',err)}}
 async function mapLoop(id,alive){while(alive()){await pollMap(id,alive,false);await sleep(LIVE?150:1000)}}
@@ -934,16 +978,34 @@ function mapScene(t){
     return{frames:MAP.series.frames,tracks:MAP.series.tracks,events,t:S.videoURL?t:Infinity,live:false}}
   const frames=MAP.hist,last=frames[frames.length-1],live=!!LIVE||S.running;
   return{frames,tracks:EFPlay.buildTracks(frames),events:[...MAP.flagged.values()],t:live||!S.videoURL?(last?last.t:0):t,live}}
-function drawScenePeople(x,scene,X,Y,ink,metricStroke){
+function smoothTrailPts(pts){
+  if(!pts||pts.length<3)return pts||[];
+  let cur=pts;
+  for(let pass=0;pass<2;pass++){
+    const nxt=[cur[0]];
+    for(let i=1;i<cur.length-1;i++){
+      nxt.push([(cur[i-1][0]+cur[i][0]*2+cur[i+1][0])/4,(cur[i-1][1]+cur[i][1]*2+cur[i+1][1])/4]);
+    }
+    nxt.push(cur[cur.length-1]);
+    cur=nxt;
+  }
+  return cur;
+}
+function drawScenePeople(x,scene,X,Y,ink,metricStroke,clipBox){
+  if(clipBox){x.save();x.beginPath();x.roundRect(clipBox[0],clipBox[1],clipBox[2],clipBox[3],6);x.clip()}
   if(!scene.filtered){
-    for(const p of scene.people){x.fillStyle='#3DDC97';x.beginPath();x.arc(X(p.x),Y(p.y),5,0,7);x.fill();
-      if(metricStroke){x.strokeStyle='#0B5D3B';x.lineWidth=1.5;x.stroke()}
-      x.fillStyle=ink;x.font='600 10px '+UI_FONT;x.textAlign='left';x.fillText('#'+p.id,X(p.x)+8,Y(p.y)+3)}
+    for(const p of scene.people){
+      const px=X(p.x),py=Y(p.y),isFlag=!!p.behavior,col=isFlag?(BEHC[p.behavior]||BEHC.stealing):'#3DDC97',r=isFlag?7:5;
+      x.fillStyle=col;x.beginPath();x.arc(px,py,r,0,7);x.fill();
+      if(isFlag){x.strokeStyle='#0B0F13';x.lineWidth=1.5;x.stroke()}
+      else if(metricStroke){x.strokeStyle='#0B5D3B';x.lineWidth=1.5;x.stroke()}
+      x.fillStyle=ink;x.font='600 10px '+UI_FONT;x.textAlign='left';x.fillText('#'+p.id,px+9,py+3)}
     MAP.shown=scene.people.length;MAP.unit='people'}
   else{
-    for(const r of scene.trails)drawPersonPath(x,r.pts.map(q=>[X(q[0]),Y(q[1])]),BEHC[r.behavior]||BEHC.stealing,
+    for(const r of scene.trails)drawPersonPath(x,smoothTrailPts(r.pts.map(q=>[X(q[0]),Y(q[1])])),BEHC[r.behavior]||BEHC.stealing,
       String(r.id).startsWith('e')?'':'#'+r.id,ink,S.mlayers.trails);
-    MAP.shown=scene.trails.length;MAP.unit='anomalies'}}
+    MAP.shown=scene.trails.length;MAP.unit='anomalies'}
+  if(clipBox)x.restore()}
 /* một người trên map: cả đường đi trong suốt video + MỘT chấm ở vị trí cuối cùng của người đó. pts = [[px,py],...] theo điểm ảnh canvas */
 function drawPersonPath(x,pts,col,label,ink,showPath){
   if(!pts.length)return;
@@ -959,9 +1021,10 @@ function drawRealBase(c){
   return{x,w,h,iw,ih,ox,oy,X:v=>ox+v*iw,Y:v=>oy+v*ih}}
 function drawRealMap(c,t){
   const b=drawRealBase(c);if(!b)return;
-  if(LIVE&&MAP.liveDots){const sc=liveSceneFromDots(MAP.liveDots);if(sc){drawScenePeople(b.x,sc,b.X,b.Y,'#111214',true);return}}
+  const X_=v=>b.X(clamp(v,0,1)),Y_=v=>b.Y(clamp(v,0,1)),clipBox=[b.ox,b.oy,b.iw,b.ih];
+  if(LIVE&&MAP.liveDots){const sc=liveSceneFromDots(MAP.liveDots);if(sc){drawScenePeople(b.x,sc,X_,Y_,'#111214',true,clipBox);return}}
   const m=mapScene(t);
-  drawScenePeople(b.x,EFPlay.sceneAt(m.tracks,m.events,m.t),b.X,b.Y,'#111214',true)}
+  drawScenePeople(b.x,EFPlay.sceneAt(m.tracks,m.events,m.t,S.mapViewMode),X_,Y_,'#111214',true,clipBox)}
 const mapOnHold=()=>S.running&&((!LIVE&&S.mode==='batch'&&!camMode())||(LIVE&&!LIVE.hasFrame)||(LIVE&&LIVE.preview));
 function drawMapHold(c){const {x,w,h}=fit(c);if(w<30||h<30)return false;x.clearRect(0,0,w,h);x.fillStyle='#F7F8F6';x.fillRect(0,0,w,h);
   drawCanvasNotice(x,w,h,(LIVE&&LIVE.preview)?'GPU Off — recording camera video (no AI analysis)':'Processing video…');MAP.shown=0;MAP.unit='people';setMapInfo('');return false}
@@ -1008,11 +1071,11 @@ function tick(now){
   }
 }
 function paint(){
-  if($('#v-dash').hidden)return;
+  if($('#v-dash').hidden){if(!$('#v-set').hidden)drawMaskEditorFrame();return}
   const t=S.t,L=$('#live'),tl=$('#tl');
   const hasTimeline=S.loaded||!!S.videoURL||!!LIVE;
   if(tl){tl.setAttribute('aria-valuemax',String(Math.round(hasTimeline?D:0)));tl.setAttribute('aria-valuenow',String(Math.round(hasTimeline?t:0)))}
-  if(LIVE){const {x,w,h}=fit($('#scene'));if(w>=30&&h>=30){x.clearRect(0,0,w,h);if(!LIVE.preview)drawLiveMaskOverlay(x,w,h)}
+  if(LIVE){const {x,w,h}=fit($('#scene'));if(w>=30&&h>=30)x.clearRect(0,0,w,h);
     $('#ph').style.left=(D?t/D*100:0)+'%';$('#time').textContent=fmt(t)+' / '+fmt(D);L.hidden=false;
     if(LIVE.banner&&performance.now()<LIVE.banner.until){L.className='live '+LIVE.banner.cls;L.textContent=LIVE.banner.text}else{L.className='live grn';L.textContent='● LIVE'}
     {const m=drawMapPanel(t);$('#mapCount').textContent=(m?MAP.shown:0)+' '+(MAP.unit||'people');drawMapPanels(t)}
@@ -1572,7 +1635,7 @@ async function runRealtime(src,cam){
       }
       if(LIVE===mine&&LIVE.hasFrame&&S.jobId===id&&MASK_EDIT.fetchedFor!==id){
         MASK_EDIT.fetchedFor=id;
-        if($('#maskBar'))$('#maskBar').hidden=false;
+        syncMaskEditorUI();
         refreshLiveMasks().catch(()=>{});
         if(src&&MASK_EDIT.presetCheckedFor!==id){MASK_EDIT.presetCheckedFor=id;checkCameraPreset(src).catch(()=>{})}
       }
@@ -1812,6 +1875,7 @@ async function siteMapLoop(id,alive){
           sd.view=computeSiteView(sd);
           try{if(sd.heat)sd.analytics=EFAnalytics.computeMuseumAnalytics({heatmap:sd.heat,cams:sd.cams,exhibits:sd.artifacts})}catch{}
           SITEDATA=sd;inited=true;
+          if(typeof renderAnalytics==='function')renderAnalytics();
           if(d.has_map)loadImg(`/api/site-jobs/${id}/map`).then(im=>{if(alive()&&SITEDATA===sd&&im){sd.mapImg=im;sd.view=computeSiteView(sd)}});
         }
         if(SITEDATA&&d.has_frame!==false){
@@ -1895,15 +1959,18 @@ function sitePeopleTouched(events){
   return[...by.values()]}
 /* map chỉ hiện NGƯỜI CHẠM hiện vật: cả đường đi trong suốt video + một chấm ở vị trí cuối */
 function drawSiteMap(c,t){
-  const B=siteBase(c);if(!B)return;const {x,w,h,X,Y,D_}=B,T=siteTime(t);
+  const B=siteBase(c);if(!B)return;const {x,w,h,X,Y,D_,ox,oy,sc}=B,T=siteTime(t);
   if(S.mapTab==='heat'){drawSiteHeat(B,T);return}
   if(S.mapTab==='bottleneck'||S.mapTab==='flow'||S.mapTab==='deadzone'){drawSiteOverlay(B,S.mapTab,T);return}
   siteCams(B,false);
-  const scene=(LIVE&&D_.liveDots)?liveSceneFromDots(D_.liveDots):EFPlay.sceneAt(D_.tracks,D_.evs,T);
-  drawScenePeople(x,scene,X,Y,B.ink,!!D_.mapImg);
+  const vb=D_.view||D_.bounds,rb=siteRoomBounds(D_);
+  const X_=v=>X(clamp(v,rb[0],rb[2])),Y_=v=>Y(clamp(v,rb[1],rb[3])),clipBox=[ox,oy,(vb[2]-vb[0])*sc,(vb[3]-vb[1])*sc];
+  const scene=(LIVE&&D_.liveDots)?liveSceneFromDots(D_.liveDots):EFPlay.sceneAt(D_.tracks,D_.evs,T,S.mapViewMode);
+  drawScenePeople(x,scene,X_,Y_,B.ink,!!D_.mapImg,clipBox);
   if(D_.err){x.fillStyle='#555E66';x.font='500 13px '+UI_FONT;x.textAlign='center';x.fillText('Behavior analysis failed, please try again',w/2,h-18)}
+  const nAnom=scene.filtered?scene.trails.length:(scene.flaggedCount||0);
   setMapInfo(scene.filtered?`${scene.trails.length} anomalies · ${D_.events.length} behaviors`
-    :D_.err?'Behavior analysis unavailable, please try again':`${scene.people.length} people${D_.events.length?'':' · no anomalous behavior'}`)}
+    :D_.err?'Behavior analysis unavailable, please try again':`${scene.people.length} people${nAnom?` · ${nAnom} anomalies`:D_.events.length?'':' · no anomalous behavior'}`)}
 
 /* ---------- Heatmap: density, visitor count & dwell analysis (see js/heatmap.js) ---------- */
 const HEATRAMP=EFHeat.HEATRAMP;
@@ -2018,10 +2085,17 @@ function ensureDemoAnalytics(){
     DATA.analytics=EFAnalytics.computeMuseumAnalytics({heatmap:DATA.heat,exhibits:DATA.arts})}
   return{heat:DATA.heat,an:DATA.analytics,label:'Sample data (demo)',isMetric:false}}
 function ensureRealAnalytics(){
-  if(!MAP.keys||!MAP.keys.length)return null;
-  if(!MAP.heat)MAP.heat=EFHeat.computeFrameHeat(MAP.frames,MAP.keys,MAP.fps);
-  if(!MAP.analytics)MAP.analytics=EFAnalytics.computeMuseumAnalytics({heatmap:MAP.heat,exhibits:MAP.arts});
-  return{heat:MAP.heat,an:MAP.analytics,label:'2D Map (1 camera)',isMetric:false}}
+  if(MAP.keys&&MAP.keys.length){
+    if(!MAP.heat)MAP.heat=EFHeat.computeFrameHeat(MAP.frames,MAP.keys,MAP.fps);
+    if(!MAP.analytics)MAP.analytics=EFAnalytics.computeMuseumAnalytics({heatmap:MAP.heat,exhibits:MAP.arts});
+    return{heat:MAP.heat,an:MAP.analytics,label:'2D Map (1 camera)',isMetric:false};
+  }
+  if(MAP.hist&&MAP.hist.length){
+    const cur=realHeatAt(Infinity);
+    if(cur&&cur.an)return{heat:cur.heat,an:cur.an,label:'2D Map (Realtime · LIVE)',isMetric:false};
+  }
+  return null;
+}
 function currentAnalytics(){
   if(typeof EFAnalytics==='undefined')return null;
   if(typeof SITEDATA!=='undefined'&&SITEDATA&&SITEDATA.heat){
@@ -2230,6 +2304,8 @@ function renderAnalytics(){
     $('#anFatigueBadge').className='an-banner';
     $('#anFatigueBadge').textContent='No data yet to evaluate museum fatigue onset & skip rate.';
     $('#anTransitions').innerHTML='';
+    if($('#anSpaceKpis'))$('#anSpaceKpis').innerHTML='<div class="an-mk"><small>Active Floor</small><b>—</b></div><div class="an-mk"><small>Dead Zones</small><b>—</b></div><div class="an-mk"><small>Bottlenecks</small><b>—</b></div>';
+    if($('#anBottleneckList'))$('#anBottleneckList').innerHTML='<p class="note empty">No space utilization or bottleneck data yet.</p>';
     drawAttractionMatrix(null);drawFatigueChart(null);return}
 
   const {an,label,isMetric}=cur;
@@ -2242,7 +2318,7 @@ function renderAnalytics(){
   drawAttractionMatrix(an);
   $('#anAttrList').innerHTML=at.items.length?at.items.map(it=>{
     const q=it.quadrantMeta;
-    return`<div class="an-row" title="${esc(q.advice)}"><b title="${esc(it.name)}">${esc(it.name)}</b><span class="num">Attract ${Math.round(it.attractionPower*100)}% (${it.stoppers}/${it.passers})</span><span class="num">Hold ${it.holdingPowerSec.toFixed(1)}s</span><span class="an-q" style="color:${q.color};border-color:${q.color}55;background:${q.color}18">${esc(q.label)}</span></div>`}).join('')
+    return`<div class="an-row" title="${esc(q.advice)}"><b title="${esc(it.name)}">${esc(it.name)}</b><span class="num">Attract ${Math.round(it.attractionPower*100)}% (${it.stoppers}/${it.passers})</span><span class="num">Hold ${it.holdingPowerSec.toFixed(1)}s</span><span class="an-q q-${esc(it.quadrant)}">${esc(q.label)}</span><span class="an-advice">${esc(q.advice)}</span></div>`}).join('')
     :'<p class="note empty">No exhibits or zones recorded.</p>';
 
   // 7. Visitor Archetypes (Verón & Levasseur)
@@ -2265,7 +2341,19 @@ function renderAnalytics(){
   drawFatigueChart(an);
   $('#anTransitions').innerHTML=fl.transitions.length
     ?fl.transitions.slice(0,5).map(t=>`<span class="an-chip">${esc(t.fromName)} → ${esc(t.toName)} (${t.count})</span>`).join('')
-    :'<span class="note" style="margin:0">No zone-to-zone transitions recorded yet.</span>';}
+    :'<span class="note" style="margin:0">No zone-to-zone transitions recorded yet.</span>';
+
+  // 2 & 5. Space Utilization + Dead Zones + Bottlenecks
+  if($('#anSpaceKpis')&&$('#anBottleneckList')){
+    const sp=an.space,bn=an.bottleneck,coordFmt=(px,py)=>isMetric?`(${px.toFixed(1)}; ${py.toFixed(1)}) m`:`(${(px*100).toFixed(0)}%, ${(py*100).toFixed(0)}%)`;
+    $('#anSpaceKpis').innerHTML=`<div class="an-mk"><small>Active Floor</small><b style="color:var(--ok)">${Math.round(sp.activeAreaRatio*100)}%</b></div><div class="an-mk"><small>Dead Zones</small><b style="color:var(--art)">${Math.round(sp.deadAreaRatio*100)}%</b></div><div class="an-mk"><small>Bottlenecks</small><b style="color:${bn.summary.count?'var(--steal)':'var(--muted)'}">${bn.summary.count}</b></div>`;
+    const rows=[];
+    bn.hotspots.forEach((b,i)=>{
+      rows.push(`<div class="an-row"><b>Bottleneck #${i+1} · ${coordFmt(b.x,b.y)}</b><span class="num">${b.peakConcurrent} visitors</span><span class="num">-${Math.round(b.speedDropPct*100)}% speed</span><span class="an-q q-cong">Congested</span></div>`)});
+    sp.deadZoneClusters.slice(0,3).forEach((cl,i)=>{
+      rows.push(`<div class="an-row"><b>Dead Zone #${i+1} · ${coordFmt(cl.cx,cl.cy)}</b><span class="num">${Math.round(cl.areaPctOfObserved*100)}% floor</span><span class="num">${cl.areaSqM!=null?cl.areaSqM.toFixed(1)+' m²':cl.cellCount+' cells'}</span><span class="an-q q-dead">0 visitors</span></div>`)});
+    $('#anBottleneckList').innerHTML=rows.length?rows.join(''):'<p class="note empty">No significant congestion bottlenecks or dead-zone clusters detected.</p>';
+  }}
 
 function redrawAnalyticsCharts(){
   const cur=currentAnalytics();
@@ -2274,7 +2362,11 @@ function redrawAnalyticsCharts(){
 let _anResizeTimer=0;
 window.addEventListener('resize',()=>{clearTimeout(_anResizeTimer);_anResizeTimer=setTimeout(()=>{if(!$('#v-dash').hidden)redrawAnalyticsCharts()},120)});
 
-$$('[data-mapjump]').forEach(btn=>{btn.onclick=()=>{const m=$(btn.dataset.mapjump==='deadzone'?'#panel-mapDead':'#panel-mapBottleneck');if(m)m.scrollIntoView({behavior:'smooth',block:'center'})}});
+$$('[data-mapjump]').forEach(btn=>{btn.onclick=()=>{
+  if(btn.dataset.mapjump==='deadzone'){
+    const hm=$('#heatModes [data-hm="deadzone"]');if(hm)hm.click();
+    const p=$('#panel-mapHeat');if(p)p.scrollIntoView({behavior:'smooth',block:'center'});
+  }}});
 if($('#anExportBtn'))$('#anExportBtn').onclick=()=>{
   const cur=currentAnalytics();if(!cur||!cur.an)return;
   const clean=JSON.parse(JSON.stringify(cur.an,(k,v)=>{
@@ -2366,35 +2458,41 @@ function hitTestMask(nx,ny){
   }
   return null;
 }
+function renderMaskChips(){
+  const box=$('#maskChipList');if(!box)return;
+  if(!MASK_EDIT.arts.length){box.innerHTML='';return}
+  box.innerHTML=MASK_EDIT.arts.map(a=>`<span class="mask-chip${a.removed?' removed':''}" data-mask-id="${a.id}">#${a.id}${a.removed?' (removed)':''}<button type="button" class="mask-chip-del" data-del-mask="${a.id}" title="Remove exhibit #${a.id}" aria-label="Remove exhibit #${a.id}">×</button></span>`).join('');
+}
 function setMaskData(data){
   MASK_EDIT.arts=(data&&Array.isArray(data.artifacts))?data.artifacts:[];
-  if($('#maskCountPill'))$('#maskCountPill').textContent=`${MASK_EDIT.arts.length} exhibit${MASK_EDIT.arts.length===1?'':'s'}`;
+  renderMaskChips();
+  syncMaskEditorUI();
 }
 async function refreshLiveMasks(){
-  if(!S.jobId||!LIVE||LIVE.preview)return;
+  if(!isLiveMaskReady())return;
   const data=await(await API.f(`/api/jobs/${S.jobId}/masks`)).json();
   setMaskData(data);
 }
 async function checkCameraPreset(src){
   const btn=$('#maskLoadPresetBtn');if(!btn)return;
   const info=await(await API.f(`/api/camera-presets?source=${encodeURIComponent(src)}`)).json();
-  btn.textContent=info&&info.exists?`Load Preset (${info.count})`:'Load Preset';
-  btn.disabled=!(info&&info.exists);
+  MASK_EDIT.presetExists=!!(info&&info.exists);
+  MASK_EDIT.presetCount=(info&&info.count)||0;
+  btn.textContent=MASK_EDIT.presetExists?`Load Preset (${MASK_EDIT.presetCount})`:'Load Preset';
+  syncMaskEditorUI();
 }
-function setMaskEditMode(on,mode){
-  MASK_EDIT.on=!!on;
-  if(mode)MASK_EDIT.mode=mode;
-  const btn=$('#maskEditBtn'),sc=$('#scene');
-  if(btn)btn.setAttribute('aria-pressed',MASK_EDIT.on?'true':'false');
-  if($('#maskModeAdd')){$('#maskModeAdd').hidden=!MASK_EDIT.on;$('#maskModeAdd').classList.toggle('on',MASK_EDIT.mode==='add')}
-  if($('#maskModeDel')){$('#maskModeDel').hidden=!MASK_EDIT.on;$('#maskModeDel').classList.toggle('on',MASK_EDIT.mode==='del')}
-  if(sc){sc.classList.toggle('mask-edit',MASK_EDIT.on);sc.classList.toggle('del',MASK_EDIT.on&&MASK_EDIT.mode==='del')}
+function setMaskEditMode(mode){
+  MASK_EDIT.mode=mode==='del'?'del':'add';
+  syncMaskEditorUI();
 }
-function drawLiveMaskOverlay(x,w,h){
-  if(!MASK_EDIT.on&&!MASK_EDIT.busy)return;
-  const img=$('#liveimg');
-  const rect=getRenderedImageRect(img,$('#scene'));
-    for(const a of MASK_EDIT.arts){
+async function deleteLiveMask(aid){
+  if(!isLiveMaskReady()||MASK_EDIT.busy)return;
+  MASK_EDIT.busy=true;
+  try{const data=await(await API.f(`/api/jobs/${S.jobId}/masks/${aid}`,{method:'DELETE'})).json();setMaskData(data);logLine(`Removed mask #${aid}.`)}
+  catch(err){logLine('Remove mask failed: '+err.message,true)}finally{MASK_EDIT.busy=false}
+}
+function drawMaskOverlayOnRect(x,rect){
+  for(const a of MASK_EDIT.arts){
     const isHover=MASK_EDIT.hoverId===a.id;
     const isRemoved=!!a.removed;
     x.save();
@@ -2437,58 +2535,109 @@ function drawLiveMaskOverlay(x,w,h){
     x.save();x.strokeStyle='#f59e0b';x.lineWidth=2;x.beginPath();x.arc(px,py,10,0,Math.PI*2);x.stroke();x.restore();
   }
 }
-if($('#maskEditBtn'))$('#maskEditBtn').onclick=async()=>{
-  setMaskEditMode(!MASK_EDIT.on);
-  if(MASK_EDIT.on){try{await refreshLiveMasks()}catch{}}
+function drawMaskEditorFrame(){
+  const rc=$('#maskRefCanvas'),empty=$('#maskRefEmpty');if(!rc)return;
+  const {x,w,h}=fit(rc);
+  if(w<30||h<30)return;
+  const liveImg=$('#liveimg');
+  const src=(MASK_EDIT.frozen&&MASK_EDIT.frozenCanvas)?MASK_EDIT.frozenCanvas:(isLiveMaskReady()&&liveImg&&liveImg.naturalWidth>0?liveImg:null);
+  if(!src){
+    x.clearRect(0,0,w,h);
+    MASK_EDIT.refRect=null;
+    if(empty)empty.hidden=false;
+    return;
+  }
+  if(empty)empty.hidden=true;
+  const sw=src.naturalWidth||src.width||w,sh=src.naturalHeight||src.height||h;
+  const scale=Math.min(w/sw,h/sh);
+  const rw=sw*scale,rh=sh*scale,ox=(w-rw)/2,oy=(h-rh)/2;
+  const rect={ox,oy,rw,rh,cw:w,ch:h};
+  MASK_EDIT.refRect=rect;
+  x.fillStyle='#0f172a';x.fillRect(0,0,w,h);
+  try{x.drawImage(src,ox,oy,rw,rh)}catch{}
+  drawMaskOverlayOnRect(x,rect);
+  if(MASK_EDIT.frozen){
+    x.save();
+    x.font='600 11px '+UI_FONT;
+    const label='FROZEN';const tw=x.measureText(label).width+12;
+    x.fillStyle='rgba(245,158,11,0.9)';x.fillRect(Math.max(0,ox+rw-tw-8),oy+8,tw,18);
+    x.fillStyle='#0f172a';x.fillText(label,Math.max(6,ox+rw-tw-2),oy+20);
+    x.restore();
+  }
+}
+if($('#maskModeAdd'))$('#maskModeAdd').onclick=()=>setMaskEditMode('add');
+if($('#maskModeDel'))$('#maskModeDel').onclick=()=>setMaskEditMode('del');
+if($('#maskFreezeBtn'))$('#maskFreezeBtn').onclick=()=>{
+  if(!isLiveMaskReady())return;
+  if(MASK_EDIT.frozen){
+    MASK_EDIT.frozen=false;MASK_EDIT.frozenCanvas=null;
+  }else{
+    const img=$('#liveimg');
+    if(!img||!img.naturalWidth){logLine('No live frame available to freeze yet.',true);return}
+    const c=document.createElement('canvas');c.width=img.naturalWidth;c.height=img.naturalHeight;
+    c.getContext('2d').drawImage(img,0,0);
+    MASK_EDIT.frozenCanvas=c;MASK_EDIT.frozen=true;
+  }
+  syncMaskEditorUI();
+  drawMaskEditorFrame();
 };
-if($('#maskModeAdd'))$('#maskModeAdd').onclick=()=>setMaskEditMode(true,'add');
-if($('#maskModeDel'))$('#maskModeDel').onclick=()=>setMaskEditMode(true,'del');
 if($('#maskResegBtn'))$('#maskResegBtn').onclick=async()=>{
-  if(!S.jobId||MASK_EDIT.busy)return;
+  if(!isLiveMaskReady()||MASK_EDIT.busy)return;
   MASK_EDIT.busy=true;logLine('Re-running auto-segmentation on current live frame…');
   try{const data=await(await API.f(`/api/jobs/${S.jobId}/masks/resegment`,{method:'POST'})).json();setMaskData(data);logLine(`Segmentation updated: ${data.count} exhibits.`)}
   catch(err){logLine('Re-segment failed: '+err.message,true)}finally{MASK_EDIT.busy=false}
 };
 if($('#maskClearBtn'))$('#maskClearBtn').onclick=async()=>{
-  if(!S.jobId||MASK_EDIT.busy)return;
+  if(!isLiveMaskReady()||MASK_EDIT.busy)return;
   MASK_EDIT.busy=true;
   try{const data=await(await API.f(`/api/jobs/${S.jobId}/masks/clear`,{method:'POST'})).json();setMaskData(data);logLine('Cleared all exhibit masks.')}
   catch(err){logLine('Clear masks failed: '+err.message,true)}finally{MASK_EDIT.busy=false}
 };
 if($('#maskSavePresetBtn'))$('#maskSavePresetBtn').onclick=async()=>{
-  if(!S.jobId||MASK_EDIT.busy)return;
+  if(!isLiveMaskReady()||MASK_EDIT.busy)return;
   MASK_EDIT.busy=true;
   try{
     const res=await(await API.f(`/api/jobs/${S.jobId}/masks/preset/save`,{method:'POST'})).json();
     logLine(`Saved camera mask preset (${res.count} exhibits).`);
-    const btn=$('#maskLoadPresetBtn');if(btn){btn.textContent=`Load Preset (${res.count})`;btn.disabled=false}
+    MASK_EDIT.presetExists=true;MASK_EDIT.presetCount=res.count||0;
+    const btn=$('#maskLoadPresetBtn');if(btn)btn.textContent=`Load Preset (${MASK_EDIT.presetCount})`;
+    syncMaskEditorUI();
   }catch(err){logLine('Save preset failed: '+err.message,true)}finally{MASK_EDIT.busy=false}
 };
 if($('#maskLoadPresetBtn'))$('#maskLoadPresetBtn').onclick=async()=>{
-  if(!S.jobId||MASK_EDIT.busy)return;
+  if(!isLiveMaskReady()||MASK_EDIT.busy)return;
   MASK_EDIT.busy=true;
   try{const data=await(await API.f(`/api/jobs/${S.jobId}/masks/preset/load`,{method:'POST'})).json();setMaskData(data);logLine(`Loaded camera preset (${data.count} exhibits).`)}
   catch(err){logLine('Load preset failed: '+err.message,true)}finally{MASK_EDIT.busy=false}
 };
+if($('#maskChipList')){
+  const cl=$('#maskChipList');
+  cl.addEventListener('mouseover',ev=>{
+    const chip=ev.target.closest('[data-mask-id]');
+    MASK_EDIT.hoverId=chip?Number(chip.dataset.maskId):null;
+  });
+  cl.addEventListener('mouseleave',()=>{MASK_EDIT.hoverId=null});
+  cl.addEventListener('click',ev=>{
+    const btn=ev.target.closest('[data-del-mask]');
+    if(btn)deleteLiveMask(Number(btn.dataset.delMask));
+  });
+}
 (function wireLiveMaskPointer(){
-  const sc=$('#scene');if(!sc)return;
+  const sc=$('#maskRefCanvas');if(!sc)return;
   const toNorm=(ev)=>{
-    const r=sc.getBoundingClientRect(),imgRect=getRenderedImageRect($('#liveimg'),sc);
+    const r=sc.getBoundingClientRect();
+    const imgRect=MASK_EDIT.refRect||{ox:0,oy:0,rw:r.width||1,rh:r.height||1};
     const cx=ev.clientX-r.left,cy=ev.clientY-r.top;
     const nx=(cx-imgRect.ox)/(imgRect.rw||1),ny=(cy-imgRect.oy)/(imgRect.rh||1);
     return{nx:clamp(nx,0,1),ny:clamp(ny,0,1),inImg:nx>=0&&nx<=1&&ny>=0&&ny<=1,cx,cy};
   };
-  sc.addEventListener('contextmenu',ev=>{if(MASK_EDIT.on&&LIVE&&!LIVE.preview)ev.preventDefault()});
+  sc.addEventListener('contextmenu',ev=>{if(isLiveMaskReady())ev.preventDefault()});
   sc.addEventListener('pointerdown',async ev=>{
-    if(!MASK_EDIT.on||!LIVE||LIVE.preview||!S.jobId||MASK_EDIT.busy)return;
+    if(!isLiveMaskReady()||MASK_EDIT.busy)return;
     const p=toNorm(ev);if(!p.inImg)return;
     if(ev.button===2||MASK_EDIT.mode==='del'){
       const hit=hitTestMask(p.nx,p.ny);
-      if(hit!=null){
-        MASK_EDIT.busy=true;
-        try{const data=await(await API.f(`/api/jobs/${S.jobId}/masks/${hit}`,{method:'DELETE'})).json();setMaskData(data);logLine(`Removed mask #${hit}.`)}
-        catch(err){logLine('Remove mask failed: '+err.message,true)}finally{MASK_EDIT.busy=false}
-      }
+      if(hit!=null)await deleteLiveMask(hit);
       return;
     }
     if(ev.button===0){
@@ -2497,16 +2646,17 @@ if($('#maskLoadPresetBtn'))$('#maskLoadPresetBtn').onclick=async()=>{
     }
   });
   sc.addEventListener('pointermove',ev=>{
-    if(!MASK_EDIT.on||!LIVE||LIVE.preview)return;
+    if(!isLiveMaskReady())return;
     const p=toNorm(ev);
     if(MASK_EDIT.drag){MASK_EDIT.drag.x1=p.nx;MASK_EDIT.drag.y1=p.ny;return}
     MASK_EDIT.hoverId=p.inImg?hitTestMask(p.nx,p.ny):null;
   });
+  sc.addEventListener('pointerleave',()=>{if(!MASK_EDIT.drag)MASK_EDIT.hoverId=null});
   sc.addEventListener('pointerup',async ev=>{
     if(!MASK_EDIT.drag)return;
     const d=MASK_EDIT.drag;MASK_EDIT.drag=null;
     try{sc.releasePointerCapture(ev.pointerId)}catch{}
-    if(!S.jobId||MASK_EDIT.busy)return;
+    if(!isLiveMaskReady()||MASK_EDIT.busy)return;
     const p=toNorm(ev);
     const distPx=Math.hypot(p.cx-d.cx0,p.cy-d.cy0);
     MASK_EDIT.busy=true;
@@ -2524,6 +2674,7 @@ if($('#maskLoadPresetBtn'))$('#maskLoadPresetBtn').onclick=async()=>{
     finally{MASK_EDIT.pendingPt=null;MASK_EDIT.busy=false}
   });
 })();
+syncMaskEditorUI();
 
 /* ---------- Analysis History & Replay ---------- */
 async function loadJobs(){
@@ -2704,7 +2855,7 @@ async function replaySiteJob(job){
 }
 
 /* ---------- UI controls ---------- */
-function setView(v){['dash','set'].forEach(k=>$('#v-'+k).hidden=k!==v);$$('#tabs .tab').forEach(b=>b.classList.toggle('on',b.dataset.view===v));const vt=$('#viewTitle');if(vt)vt.textContent=v==='set'?'System Settings':'Gallery Monitoring';window.scrollTo(0,0);if(v==='dash'){_panelsAt=0;requestAnimationFrame(()=>{paint();if(typeof redrawAnalyticsCharts==='function')redrawAnalyticsCharts()})}}
+function setView(v){['dash','set'].forEach(k=>$('#v-'+k).hidden=k!==v);$$('#tabs .tab').forEach(b=>b.classList.toggle('on',b.dataset.view===v));const vt=$('#viewTitle');if(vt)vt.textContent=v==='set'?'System Settings':'Gallery Monitoring';window.scrollTo(0,0);if(v==='dash'){_panelsAt=0;requestAnimationFrame(()=>{paint();if(typeof redrawAnalyticsCharts==='function')redrawAnalyticsCharts()})}else if(v==='set'){syncMaskEditorUI();if(isLiveMaskReady())refreshLiveMasks().catch(()=>{});requestAnimationFrame(drawMaskEditorFrame)}}
 $('#tabs').onclick=e=>{const b=e.target.closest('[data-view]');if(b)setView(b.dataset.view)};
 $('#beChip').onclick=()=>setView('set');
 $('#refreshBtn').onclick=()=>API.ping(true);
@@ -2722,6 +2873,8 @@ $('#tl').onkeydown=e=>{
 
 $('#filters').onclick=e=>{const b=e.target.closest('[data-f]');if(!b)return;S.filter=b.dataset.f;$$('#filters .tg').forEach(x=>x.classList.toggle('on',x===b));renderAlerts()};
 
+const _mvm=$('#mapViewModes');
+if(_mvm)_mvm.onclick=e=>{const b=e.target.closest('[data-mode]');if(!b)return;S.mapViewMode=b.dataset.mode==='trails'?'trails':'combined';$$('#mapViewModes .tg').forEach(x=>x.classList.toggle('on',x===b));const m=drawMapPanel(S.t);if($('#mapCount'))$('#mapCount').textContent=(m?MAP.shown:0)+' '+(MAP.unit||'people')};
 const _jf=$('#jobsFilters');
 if(_jf)_jf.onclick=e=>{const b=e.target.closest('[data-jf]');if(!b)return;JOBS_FILTER=b.dataset.jf;$$('#jobsFilters .tg').forEach(x=>x.classList.toggle('on',x===b));loadJobs()};
 const _jrb=$('#jobsRefreshBtn');
@@ -2830,20 +2983,9 @@ if($('#clipModal'))$('#clipModal').onclick=e=>{if(e.target===$('#clipModal'))clo
 document.addEventListener('keydown',e=>{if(e.key==='Escape'&&$('#clipModal')&&!$('#clipModal').hidden)closeAlertClipModal()});
 
 $('#alerts').onclick=async e=>{
-  const sk=e.target.closest('[data-seek]');
-  if(sk){
-    const alEl=sk.closest('.al');
-    const ev=alEl&&DATA&&DATA.events?DATA.events.find(x=>String(x.id)===String(alEl.dataset.id)):null;
-    if(ev&&(S.mode==='rt'||LIVE||(DATA&&DATA.isRealtime)||!S.videoURL)){
-      openAlertClipModal(ev);
-      return;
-    }
-    seek(+sk.dataset.seek);
-    return;
-  }
   const rv=e.target.closest('[data-rv]');
   if(rv){
-    const ev=DATA.events.find(x=>x.id==rv.dataset.id);
+    const ev=DATA&&DATA.events?DATA.events.find(x=>x.id==rv.dataset.id):null;
     if(ev){
       const reviewVal=rv.dataset.rv;ev.review=reviewVal;renderAlerts();
       if(API.isReady()){
@@ -3017,11 +3159,23 @@ if($('#rtGpuBtn'))$('#rtGpuBtn').onclick=()=>{
   applySourceUI();
   logLine('Realtime GPU processing: '+(S.rtGpu?'On':'Off (record only)'));
 };
-if($('#rtVlmBtn'))$('#rtVlmBtn').onclick=()=>{
-  S.rtVlm=!S.rtVlm;
+async function postVlmEnabled(v){return(await API.f('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({vlm_enabled:!!v})})).json()}
+if($('#rtVlmBtn'))$('#rtVlmBtn').onclick=async()=>{
+  const next=!S.rtVlm;
+  S.rtVlm=next;
   try{localStorage.setItem('ef_rt_vlm',S.rtVlm?'1':'0')}catch{}
   renderRealtimeSettingsUI();
-  logLine('Realtime VLM analysis: '+(S.rtVlm?'On (full)':'Off ('+(API._gpuCliMode==='tracking'?'tracking':'tracking_seg')+')'));
+  const modeLabel=S.rtVlm?'On (full)':'Off ('+(API._gpuCliMode==='tracking'?'tracking':'tracking_seg')+')';
+  if(API.isReady()&&S.running){
+    try{
+      const r=await postVlmEnabled(next);
+      logLine('Realtime VLM analysis: '+modeLabel+(r&&r.applied_now===false?' (will apply on next start)':' (applied to running stream)'));
+    }catch(err){
+      logLine('Realtime VLM analysis: '+modeLabel+' (failed to update running stream: '+err.message+')',true);
+    }
+  }else{
+    logLine('Realtime VLM analysis: '+modeLabel);
+  }
 };
 renderRealtimeSettingsUI();
 

@@ -77,3 +77,36 @@ test("alerts name the exhibit number, with the camera when there are several", (
   assert.strictEqual(P.artText(null, "name", ""), "name");
 });
 
+test("sceneAt supports combined (normal + anomaly dots) and trails (anomaly-only) modes", () => {
+  const tracks = P.buildTracks([
+    { t: 0, people: [{ id: 1, x: 0.2, y: 0.2 }, { id: 2, x: 0.5, y: 0.5 }] },
+    { t: 2, people: [{ id: 1, x: 0.3, y: 0.3 }, { id: 2, x: 0.6, y: 0.6 }] },
+  ]);
+  const events = [{ id: 2, behavior: "touching", start: 1 }];
+  const comb = P.sceneAt(tracks, events, 2, "combined");
+  assert.strictEqual(comb.filtered, false);
+  assert.strictEqual(comb.people.length, 2);
+  assert.strictEqual(comb.people.find((p) => p.id === 1).behavior, undefined);
+  assert.strictEqual(comb.people.find((p) => p.id === 2).behavior, "touching");
+  const trBefore = P.sceneAt(tracks, events, 0.5, "trails");
+  assert.strictEqual(trBefore.filtered, true);
+  assert.strictEqual(trBefore.trails.length, 0);
+  const trAfter = P.sceneAt(tracks, events, 2, "trails");
+  assert.strictEqual(trAfter.filtered, true);
+  assert.deepStrictEqual(trAfter.trails.map((x) => x.id), [2]);
+});
+
+test("sceneAt hides synthetic event tracks (e0, e2, ...) from people dots in combined mode while keeping trails", () => {
+  const tracks = P.buildTracks([
+    { t: 0, people: [{ id: 8, x: 0.4, y: 0.4 }] },
+    { t: 1, people: [{ id: 8, x: 0.45, y: 0.45 }] },
+  ]);
+  tracks.set("e2", [[0, 0.42, 0.42], [1, 0.48, 0.48]]);
+  const events = [{ id: "e2", behavior: "touching", start: 0.2 }];
+  const comb = P.sceneAt(tracks, events, 0.5, "combined");
+  assert.deepStrictEqual(comb.people.map((p) => p.id), [8]);
+  assert.strictEqual(comb.flaggedCount, 1);
+  const tr = P.sceneAt(tracks, events, 0.5, "trails");
+  assert.deepStrictEqual(tr.trails.map((x) => x.id), ["e2"]);
+});
+

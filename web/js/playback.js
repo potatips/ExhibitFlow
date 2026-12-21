@@ -69,13 +69,27 @@
     return out;
   }
 
+  const isSyntheticEventId = (id) => typeof id === "string" && /^e\d+$/.test(id);
+
   /* Cảnh trên map tại thời điểm t. flagged rỗng: people = mọi người đang có mặt. Ngược lại chỉ người bất thường,
    * mỗi người kèm vệt đi (người đã rời đi vẫn giữ vệt, chấm nằm ở vị trí cuối). */
-  function sceneAt(tracks, events, t) {
+  function sceneAt(tracks, events, t, mode) {
     const flagged = flaggedAt(events, t);
-    if (!flagged.size) {
+    if (mode === "combined") {
       const people = [];
       for (const [id, tr] of tracks) {
+        if (isSyntheticEventId(id)) continue;
+        const p = posAt(tr, t);
+        if (!p) continue;
+        const f = flagged.get(id);
+        people.push(f ? { id, x: p[0], y: p[1], behavior: f.behavior } : { id, x: p[0], y: p[1] });
+      }
+      return { filtered: false, combined: true, people, trails: [], flaggedCount: flagged.size };
+    }
+    if (mode !== "trails" && !flagged.size) {
+      const people = [];
+      for (const [id, tr] of tracks) {
+        if (isSyntheticEventId(id)) continue;
         const p = posAt(tr, t);
         if (p) people.push({ id, x: p[0], y: p[1] });
       }

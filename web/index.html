@@ -150,20 +150,6 @@
         <div class="rthud" id="rthud" hidden></div>
       </div>
 
-      <div class="maskbar" id="maskBar" hidden>
-        <div class="maskbar-group">
-          <button type="button" class="btn sm" id="maskEditBtn" aria-pressed="false" title="Toggle interactive SAM mask editing on the live feed">Edit Masks</button>
-          <button type="button" class="btn sm tg on" id="maskModeAdd" hidden title="Left-click or drag a box on an exhibit to segment with SAM">+ Add (Click/Drag)</button>
-          <button type="button" class="btn sm tg" id="maskModeDel" hidden title="Click a mask to remove it">− Delete</button>
-          <button type="button" class="btn sm" id="maskResegBtn" title="Run auto-segmentation again on the current live frame">Re-segment</button>
-          <button type="button" class="btn sm" id="maskClearBtn" title="Clear all current exhibit masks">Clear</button>
-          <button type="button" class="btn sm" id="maskSavePresetBtn" title="Save current masks as preset for this camera">Save Preset</button>
-          <button type="button" class="btn sm" id="maskLoadPresetBtn" title="Load saved mask preset for this camera">Load Preset</button>
-          <span class="count-pill" id="maskCountPill">0 exhibits</span>
-        </div>
-        <span class="maskbar-hint" id="maskHint">Click or drag box on a painting to add SAM mask; right-click a mask to remove.</span>
-      </div>
-
       <div class="stage-wrap">
         <video id="vid" playsinline muted hidden></video>
         <img id="liveimg" alt="Live frame stream" hidden>
@@ -193,8 +179,8 @@
         <div class="tog" id="layers" aria-label="Video overlay layers">
           <button type="button" class="tg on sim-only" data-l="boxes">Bounding Boxes</button>
           <button type="button" class="tg sim-only" data-l="skel">Skeleton</button>
-          <button type="button" class="tg on" data-l="labels">Labels</button>
-          <button type="button" class="tg" data-l="art">Exhibits</button>
+          <button type="button" class="tg on" data-l="labels" hidden>Labels</button>
+          <button type="button" class="tg" data-l="art" hidden>Exhibits</button>
         </div>
       </div>
 
@@ -223,7 +209,13 @@
     <div class="card sheet obs-map" id="panel-mapLive">
       <div class="panel-head">
         <h3>2D Floorplan Map</h3>
-        <span class="count-pill" id="mapCount">0 visitors</span>
+        <div class="map-head-tools">
+          <div class="seg-track" id="mapViewModes" role="group" aria-label="Map view mode">
+            <button type="button" class="tg on" data-mode="combined">Normal + Anomaly</button>
+            <button type="button" class="tg" data-mode="trails">Anomaly Trails</button>
+          </div>
+          <span class="count-pill" id="mapCount">0 visitors</span>
+        </div>
       </div>
       <div class="mapwrap">
         <canvas id="map"></canvas>
@@ -242,7 +234,7 @@
       </div>
     </div>
 
-    <div class="card sheet" id="panel-mapFlow">
+    <div class="card sheet" id="panel-mapFlow" hidden>
       <div class="panel-head">
         <h3>Movement Flow</h3>
       </div>
@@ -262,6 +254,58 @@
       </div>
       <div class="mapwrap"><canvas id="mapHeat"></canvas></div>
       <p class="mpinfo" id="infoHeat"></p>
+    </div>
+  </section>
+
+  <!-- Curatorial & Visitor Behavior Analytics -->
+  <section class="an-sec" id="analyticsSec">
+    <div class="an-head">
+      <div class="an-head-title">
+        <h2>Curatorial &amp; Visitor Behavior Analytics</h2>
+        <small id="anMeta">No trajectory data yet</small>
+      </div>
+      <div class="an-actions">
+        <span class="an-priv" title="Computed purely from anonymous 2D trajectories (speed, stops, coverage) — no facial recognition">Anonymous · No Face ID</span>
+        <button type="button" class="btn sm" id="anExportBtn" disabled>Export JSON</button>
+      </div>
+    </div>
+
+    <div class="an-grid">
+      <div class="card sheet">
+        <div class="panel-head">
+          <h3>4-Quadrant Exhibit Matrix</h3>
+          <span class="vstat" id="anAttrTag">Attraction vs. Holding</span>
+        </div>
+        <div class="an-canvas-wrap"><canvas id="anMatrix"></canvas></div>
+        <div class="an-list" id="anAttrList"><p class="note empty">Run video analysis to compute Attraction Power &amp; Holding Power.</p></div>
+      </div>
+
+      <div class="card sheet">
+        <div class="panel-head">
+          <h3>Visitor Archetypes (Véron &amp; Levasseur)</h3>
+          <span class="vstat" id="anArchTag">0 visitors</span>
+        </div>
+        <div class="an-arch" id="anArchetypes"><p class="note empty">No visitor data yet.</p></div>
+      </div>
+
+      <div class="card sheet">
+        <div class="panel-head">
+          <h3>Museum Fatigue &amp; Skip Rate</h3>
+          <span class="vstat" id="anFatigueTag">Q1 → Q4</span>
+        </div>
+        <div class="an-banner" id="anFatigueBadge">No data yet to evaluate museum fatigue onset &amp; skip rate.</div>
+        <div class="an-canvas-wrap sm"><canvas id="anFatigueChart"></canvas></div>
+        <div class="an-trans" id="anTransitions"></div>
+      </div>
+
+      <div class="card sheet" id="panel-spaceUtil" hidden>
+        <div class="panel-head">
+          <h3>Space Utilization &amp; Bottlenecks</h3>
+          <button type="button" class="btn sm" data-mapjump="deadzone">View Dead Zones</button>
+        </div>
+        <div class="an-mini-kpis" id="anSpaceKpis"></div>
+        <div class="an-list" id="anBottleneckList"><p class="note empty">No space utilization or bottleneck data yet.</p></div>
+      </div>
     </div>
   </section>
 
@@ -467,6 +511,34 @@
       </div>
       <p class="opt-desc" id="rtVlmDesc">Off: runs tracking or tracking_seg only depending on GPU CLI mode. On: activates VLM behavior detection &amp; alert replay clips.</p>
     </div>
+
+    <div class="card set-card set-card-wide" id="maskEditorCard">
+      <div class="panel-head">
+        <h3>Exhibit Mask Editor (SAM)</h3>
+        <span class="status-tag" id="maskEditorStatus">No active Realtime GPU session</span>
+      </div>
+
+      <div class="maskbar" id="maskBar">
+        <div class="maskbar-group">
+          <button type="button" class="btn sm tg on" id="maskModeAdd" title="Left-click or drag a box on an exhibit to segment with SAM">+ Add (Click/Drag)</button>
+          <button type="button" class="btn sm tg" id="maskModeDel" title="Click a mask to remove it">− Delete</button>
+          <button type="button" class="btn sm" id="maskFreezeBtn" aria-pressed="false" title="Freeze the current reference frame for accurate editing">Freeze Frame</button>
+          <button type="button" class="btn sm" id="maskResegBtn" title="Run auto-segmentation again on the current live frame">Re-segment</button>
+          <button type="button" class="btn sm" id="maskClearBtn" title="Clear all current exhibit masks">Clear</button>
+          <button type="button" class="btn sm" id="maskSavePresetBtn" title="Save current masks as preset for this camera">Save Preset</button>
+          <button type="button" class="btn sm" id="maskLoadPresetBtn" title="Load saved mask preset for this camera">Load Preset</button>
+          <span class="count-pill" id="maskCountPill">0 exhibits</span>
+        </div>
+        <span class="maskbar-hint" id="maskHint">Left-click or drag a box to add a SAM exhibit; right-click or use Delete mode to remove.</span>
+      </div>
+
+      <div class="mask-ref-wrap" id="maskRefWrap">
+        <canvas id="maskRefCanvas"></canvas>
+        <div class="mask-ref-empty" id="maskRefEmpty">Start a Realtime GPU session on Dashboard to view the live reference frame and edit exhibit masks.</div>
+      </div>
+
+      <div class="mask-chips" id="maskChipList"></div>
+    </div>
   </div>
 </section>
 </main>
@@ -498,6 +570,6 @@
 <script src="js/errors.js"></script>
 <script src="js/exhibits.js"></script>
 <script src="js/layout_recommender.js"></script>
-<script src="js/app.js?v=20261219b"></script>
+<script src="js/app.js?v=20261220b"></script>
 </body>
 </html>
